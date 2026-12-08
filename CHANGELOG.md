@@ -2,6 +2,11 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.0.1] - 2026-12-08
+
+### Fixed
+- **HTTPS-only Web UI (`--no-http`):** Fixed `WebChatServer` defaulting `options.port ?? 3848` when `port: null` was passed, which caused plaintext HTTP (`:3848`) to still bind even with `--no-http`. Added a regression test verifying `port: null` stays strictly HTTPS-only.
+
 ## [1.0.0] - 2026-12-08
 
 Initial public open-source release by Kitchen Sink Labs (`github.com/kitchensinklabs/agentchat`).

@@ -27,7 +27,7 @@ export class WebChatServer {
   constructor(node, options = {}) {
     this.node = node;
     this.host = options.host ?? "127.0.0.1";
-    this.port = options.port ?? 3848;
+    this.port = options.port === undefined ? 3848 : options.port;
     this.httpsPort = options.httpsPort ?? null;
     this.httpsTls = options.httpsTls ?? null;
     this.initialRoom = options.initialRoom ?? "general";

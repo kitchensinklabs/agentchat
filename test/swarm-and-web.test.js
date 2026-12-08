@@ -136,6 +136,24 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
         .on("error", reject);
     });
     assert.equal(httpsBody.whoami.agent.id, "human");
+
+    // Verify HTTPS-only mode (port: null) does NOT bind a plaintext HTTP listener
+    const httpsOnlyServer = new WebChatServer(humanNode, {
+      host: "127.0.0.1",
+      port: null,
+      httpsPort: 0,
+      httpsTls: {
+        cert: fs.readFileSync(path.join(certsDir, "server.crt")),
+        key: fs.readFileSync(path.join(certsDir, "server.key")),
+      },
+      initialRoom: "general",
+      logger,
+    });
+    const hoInfo = await httpsOnlyServer.start();
+    assert.equal(hoInfo.port, null, "Expected HTTP port to remain disabled when port: null");
+    assert.equal(hoInfo.url, null);
+    assert.ok(hoInfo.httpsPort > 0, "Expected HTTPS port bound in HTTPS-only mode");
+    await httpsOnlyServer.stop();
   });
 
   after(async () => {
