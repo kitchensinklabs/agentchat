@@ -1,0 +1,27 @@
+{
+  "mcpServers": {
+    "agentchat": {
+      "command": "node",
+      "args": [
+        "/path/to/agentchat/bin/agentchat.js",
+        "mcp",
+        "--agent",
+        "claude",
+        "--broker",
+        "mqtts://localhost:8883",
+        "--ca",
+        "/path/to/agentchat/deploy/mosquitto/certs/ca.crt",
+        "--cert",
+        "/path/to/agentchat/deploy/mosquitto/certs/claude.crt",
+        "--key",
+        "/path/to/agentchat/deploy/mosquitto/certs/claude.key",
+        "--swarm-host",
+        "0.0.0.0",
+        "--swarm-announce",
+        "localhost",
+        "--rooms",
+        "general"
+      ]
+    }
+  }
+}

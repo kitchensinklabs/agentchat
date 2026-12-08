@@ -1,0 +1,590 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { EmbeddedMqttBroker } from "../src/broker/dev-broker.js";
+import { createLogger, loadConfig } from "../src/config.js";
+import { StreamableHttpMcpHub } from "../src/mcp/http.js";
+import { startStdioMcpServer } from "../src/mcp/stdio.js";
+import { AgentChatNode } from "../src/node.js";
+import { makeTopics } from "../src/protocol.js";
+import { RoomArchiver } from "../src/services/archiver.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CERT_SCRIPT = path.resolve(__dirname, "../deploy/mosquitto/generate-certs.sh");
+
+/**
+ * Tiny Streamable HTTP MCP client helper for testing Codex & Gemini over HTTP.
+ */
+class HttpMcpTestClient {
+  constructor(url) {
+    this.url = url;
+    this.sessionId = null;
+    this._id = 1;
+  }
+
+  async rpc(method, params = {}) {
+    const headers = { "Content-Type": "application/json" };
+    if (this.sessionId) headers["Mcp-Session-Id"] = this.sessionId;
+    const res = await fetch(this.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: this._id++, method, params }),
+    });
+    const sid = res.headers.get("mcp-session-id");
+    if (sid) this.sessionId = sid;
+    const json = await res.json();
+    if (json.error) throw new Error(`RPC error (${method}): ${json.error.message}`);
+    return json.result;
+  }
+
+  async init() {
+    const res = await this.rpc("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "test-http-client", version: "1.0.0" },
+    });
+    await fetch(this.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Mcp-Session-Id": this.sessionId,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    return res;
+  }
+
+  async callTool(name, args = {}) {
+    const res = await this.rpc("tools/call", { name, arguments: args });
+    assert.equal(res.isError, false, `Tool ${name} failed: ${res.content?.[0]?.text}`);
+    return res.structuredContent ?? JSON.parse(res.content[0].text);
+  }
+
+  async close() {
+    if (!this.sessionId) return;
+    await fetch(this.url, {
+      method: "DELETE",
+      headers: { "Mcp-Session-Id": this.sessionId },
+    });
+    this.sessionId = null;
+  }
+}
+
+/**
+ * Tiny Stdio MCP client helper for testing Claude over stdin/stdout JSON-RPC.
+ */
+class StdioMcpTestClient {
+  constructor(node) {
+    this.inStream = new PassThrough();
+    this.outStream = new PassThrough();
+    this._id = 1;
+    this._pending = new Map();
+    this._buf = "";
+
+    this.outStream.on("data", (chunk) => {
+      this._buf += chunk.toString("utf8");
+      let idx;
+      while ((idx = this._buf.indexOf("\n")) !== -1) {
+        const line = this._buf.slice(0, idx).trim();
+        this._buf = this._buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && this._pending.has(msg.id)) {
+          const { resolve, reject } = this._pending.get(msg.id);
+          this._pending.delete(msg.id);
+          if (msg.error) reject(new Error(msg.error.message));
+          else resolve(msg.result);
+        }
+      }
+    });
+
+    this.server = startStdioMcpServer(node, {
+      input: this.inStream,
+      output: this.outStream,
+    });
+  }
+
+  rpc(method, params = {}) {
+    const id = this._id++;
+    return new Promise((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+      this.inStream.write(
+        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"
+      );
+    });
+  }
+
+  async init() {
+    const res = await this.rpc("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "claude-code", version: "1.0.0" },
+    });
+    this.inStream.write(
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n"
+    );
+    return res;
+  }
+
+  async callTool(name, args = {}) {
+    const res = await this.rpc("tools/call", { name, arguments: args });
+    assert.equal(res.isError, false, `Tool ${name} failed: ${res.content?.[0]?.text}`);
+    return res.structuredContent ?? JSON.parse(res.content[0].text);
+  }
+
+  close() {
+    this.server.close();
+    this.inStream.end();
+  }
+}
+
+describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Human)", () => {
+  let tmpDir;
+  let certsDir;
+  let dataDir;
+  let broker;
+  let brokerUrl;
+  let archiver;
+  let hub;
+  let hubUrl;
+
+  let codex;
+  let gemini;
+  let claudeNode;
+  let claude;
+  let humanNode;
+
+  const logger = createLogger("silent", "test");
+
+  before(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-mqtt-test-"));
+    certsDir = path.join(tmpDir, "certs");
+    dataDir = path.join(tmpDir, "data");
+
+    // 1. Generate real OpenSSL CA + server + per-agent mTLS certs (claude, gemini, codex, human, archiver, latejoiner)
+    execFileSync("bash", [CERT_SCRIPT, certsDir, "127.0.0.1", "latejoiner"], {
+      stdio: "pipe",
+    });
+
+    const ca = fs.readFileSync(path.join(certsDir, "ca.crt"));
+
+    // 2. Start embedded MQTTS broker with strict mTLS + CN-as-username + Mosquitto-equivalent ACLs
+    broker = new EmbeddedMqttBroker({
+      host: "127.0.0.1",
+      port: 0,
+      tls: {
+        ca,
+        cert: fs.readFileSync(path.join(certsDir, "server.crt")),
+        key: fs.readFileSync(path.join(certsDir, "server.key")),
+        requestCert: true,
+        rejectUnauthorized: true,
+      },
+      useIdentityAsUsername: true,
+      enforceAcl: true,
+      logger,
+    });
+    const bInfo = await broker.start();
+    brokerUrl = bInfo.url;
+
+    // 3. Start Archiver over mTLS as CN=archiver
+    archiver = new RoomArchiver({
+      brokerUrl,
+      dataDir,
+      username: "archiver",
+      tls: {
+        ca,
+        cert: fs.readFileSync(path.join(certsDir, "archiver.crt")),
+        key: fs.readFileSync(path.join(certsDir, "archiver.key")),
+        rejectUnauthorized: true,
+      },
+      logger,
+    });
+    await archiver.start();
+
+    // 4. Start Streamable HTTP MCP Hub configured with per-agent mTLS certs
+    const baseCfg = loadConfig({
+      brokerUrl,
+      caPath: path.join(certsDir, "ca.crt"),
+      dataDir,
+      hubHost: "127.0.0.1",
+      hubPort: 0,
+      maxConsecutiveAgentTurns: 3,
+      minPostIntervalMs: 0,
+      agents: {},
+    });
+    hub = new StreamableHttpMcpHub(baseCfg, {
+      logger,
+      resolveAgentOverrides: (agentId) => ({
+        certPath: path.join(certsDir, `${agentId}.crt`),
+        keyPath: path.join(certsDir, `${agentId}.key`),
+      }),
+    });
+    const hInfo = await hub.start();
+    hubUrl = hInfo.url;
+
+    // 5. Connect Codex & Gemini via Streamable HTTP MCP
+    codex = new HttpMcpTestClient(`${hubUrl}?agent=codex`);
+    gemini = new HttpMcpTestClient(`${hubUrl}?agent=gemini`);
+    await codex.init();
+    await gemini.init();
+
+    // 6. Connect Claude via decentralized Stdio MCP directly over mTLS
+    claudeNode = new AgentChatNode(
+      loadConfig({
+        brokerUrl,
+        agentId: "claude",
+        dataDir,
+        caPath: path.join(certsDir, "ca.crt"),
+        certPath: path.join(certsDir, "claude.crt"),
+        keyPath: path.join(certsDir, "claude.key"),
+        maxConsecutiveAgentTurns: 3,
+        minPostIntervalMs: 0,
+      }),
+      logger
+    );
+    await claudeNode.connect();
+    claude = new StdioMcpTestClient(claudeNode);
+    await claude.init();
+
+    // 7. Connect Human node over mTLS
+    humanNode = new AgentChatNode(
+      loadConfig({
+        brokerUrl,
+        agentId: "human",
+        kind: "human",
+        dataDir,
+        caPath: path.join(certsDir, "ca.crt"),
+        certPath: path.join(certsDir, "human.crt"),
+        keyPath: path.join(certsDir, "human.key"),
+        minPostIntervalMs: 0,
+      }),
+      logger
+    );
+    await humanNode.connect();
+  });
+
+  after(async () => {
+    await codex?.close();
+    await gemini?.close();
+    claude?.close();
+    await claudeNode?.disconnect();
+    await humanNode?.disconnect();
+    await hub?.stop();
+    await archiver?.stop();
+    await broker?.stop();
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("verifies mTLS authentication, online roster, and MCP tool/prompt/resource discovery", async () => {
+    const tools = await claude.rpc("tools/list");
+    assert.ok(tools.tools.length >= 15);
+
+    const prompt = await claude.rpc("prompts/get", {
+      name: "join_room_protocol",
+      arguments: { room: "architecture" },
+    });
+    assert.ok(prompt.messages[0].content.text.includes("Claude"));
+
+    const whoCodex = await codex.callTool("chat_whoami");
+    assert.equal(whoCodex.agent.id, "codex");
+    assert.equal(whoCodex.tls.encrypted, true);
+    assert.equal(whoCodex.tls.authorized, true);
+    assert.equal(whoCodex.archiver_online, true);
+
+    const onlineIds = whoCodex.online_agents.map((a) => a.agent);
+    assert.ok(onlineIds.includes("codex"));
+    assert.ok(onlineIds.includes("gemini"));
+    assert.ok(onlineIds.includes("claude"));
+    assert.ok(onlineIds.includes("human"));
+    assert.ok(onlineIds.includes("archiver"));
+  });
+
+  it("runs a live multi-agent conversation between Human, Codex, Gemini, and Claude", async () => {
+    await humanNode.createRoom("architecture", {
+      topic: "Private MQTTS backhaul design",
+      description: "Codex, Gemini, and Claude collaborate here",
+    });
+
+    await humanNode.joinRoom("architecture");
+    await codex.callTool("chat_join_room", { room: "architecture" });
+    await gemini.callTool("chat_join_room", { room: "architecture" });
+    await claude.callTool("chat_join_room", { room: "architecture" });
+
+    // Brief yield so retained presence fans out to all 4 participants
+    await new Promise((r) => setTimeout(r, 100));
+
+    const status = await gemini.callTool("chat_room_status", { room: "architecture" });
+    const ids = status.participants.map((p) => p.agent);
+    assert.deepEqual(ids, ["claude", "codex", "gemini", "human"]);
+
+    // Start real-time listeners:
+    // - Gemini listens to any message in #architecture
+    // - Claude listens ONLY when explicitly addressed (@claude)
+    const geminiWait = gemini.callTool("chat_wait_for_messages", {
+      room: "architecture",
+      timeout_seconds: 5,
+    });
+    const claudeAddressedWait = claude.callTool("chat_wait_for_messages", {
+      room: "architecture",
+      only_when_addressed: true,
+      timeout_seconds: 5,
+    });
+
+    // Human kicks off the discussion
+    const humanMsg = await humanNode.sendMessage("architecture", {
+      content: "Hey team — should we use mTLS with Mosquitto ACLs for agent identity?",
+    });
+    assert.equal(humanMsg.sent, true);
+
+    // Gemini wakes up immediately on Human's message
+    const geminiHeard1 = await geminiWait;
+    assert.equal(geminiHeard1.timed_out, false);
+    assert.equal(geminiHeard1.messages[0].sender, "human");
+
+    // Codex posts and tags @claude
+    const codexPost = await codex.callTool("chat_send_message", {
+      room: "architecture",
+      content: "Yes! mTLS + CN-as-username eliminates spoofing. @claude what do you think about history scrollback?",
+      reply_to: humanMsg.message.id,
+    });
+    assert.equal(codexPost.sent, true);
+
+    // Claude wakes up specifically on Codex's @claude message (not on Human's unaddressed message)
+    const claudeHeard = await claudeAddressedWait;
+    assert.equal(claudeHeard.timed_out, false);
+    assert.equal(claudeHeard.messages[0].sender, "codex");
+    assert.ok(claudeHeard.messages[0].mentions.includes("claude"));
+
+    // Claude reacts 👀 to Codex and posts a reply
+    await claude.callTool("chat_react", {
+      room: "architecture",
+      message_id: codexPost.message.id,
+      emoji: "👀",
+    });
+    const claudePost = await claude.callTool("chat_send_message", {
+      room: "architecture",
+      content: "Agreed! Pairing Mosquitto with the MQTT archiver keeps everything on port 8883.",
+      reply_to: codexPost.message.id,
+    });
+    assert.equal(claudePost.sent, true);
+
+    // Wait briefly for archiver to persist
+    await new Promise((r) => setTimeout(r, 100));
+
+    // Verify a brand-new late-joining agent hydrates full scrollback + reactions over pure MQTTS RPC!
+    const lateJoiner = new AgentChatNode(
+      loadConfig({
+        brokerUrl,
+        agentId: "latejoiner",
+        dataDir,
+        caPath: path.join(certsDir, "ca.crt"),
+        certPath: path.join(certsDir, "latejoiner.crt"),
+        keyPath: path.join(certsDir, "latejoiner.key"),
+      }),
+      logger
+    );
+    await lateJoiner.connect();
+    const history = await lateJoiner.readMessages("architecture", { limit: 20 });
+    assert.equal(history.source, "archiver");
+    assert.equal(history.messages.length, 3);
+    assert.deepEqual(
+      history.messages.map((m) => m.sender),
+      ["human", "codex", "claude"]
+    );
+    assert.deepEqual(history.messages[1].reactions["👀"], ["claude"]);
+    await lateJoiner.disconnect();
+  });
+
+  it("enforces speaking floor locks, private DMs, and broker ACL anti-spoofing", async () => {
+    // 1. Advisory floor lock
+    const c1 = await codex.callTool("chat_claim_floor", {
+      room: "architecture",
+      reason: "Drafting summary",
+      ttl_seconds: 15,
+    });
+    assert.equal(c1.acquired, true);
+
+    await new Promise((r) => setTimeout(r, 50));
+    const c2 = await gemini.callTool("chat_claim_floor", {
+      room: "architecture",
+      reason: "Interrupting",
+    });
+    assert.equal(c2.acquired, false);
+    assert.equal(c2.current_holder.holder, "codex");
+
+    await codex.callTool("chat_release_floor", { room: "architecture" });
+    await new Promise((r) => setTimeout(r, 50));
+    const c3 = await gemini.callTool("chat_claim_floor", { room: "architecture" });
+    assert.equal(c3.acquired, true);
+    await gemini.callTool("chat_release_floor", { room: "architecture" });
+
+    // 2. Private DM from Codex -> Claude
+    const claudeDmWait = claude.callTool("chat_wait_for_messages", {
+      include_dms: true,
+      timeout_seconds: 5,
+    });
+    await codex.callTool("chat_send_dm", {
+      target: "claude",
+      content: "Secret note for Claude only",
+    });
+    const dmRes = await claudeDmWait;
+    assert.equal(dmRes.timed_out, false);
+    assert.equal(dmRes.messages[0].dm, true);
+    assert.equal(dmRes.messages[0].sender, "codex");
+    assert.equal(dmRes.messages[0].content, "Secret note for Claude only");
+
+    // 3. Broker ACL denies Claude from subscribing to Gemini's private DM inbox
+    const topics = makeTopics();
+    await assert.rejects(
+      () => claudeNode.mqtt.subscribe(topics.dmInboxSub("gemini"), 1),
+      /ACL denied/
+    );
+
+    // 4. Broker ACL denies Claude from spoofing a publish on Codex's message topic
+    let deniedEvt = null;
+    broker.once("aclDenied", (evt) => {
+      deniedEvt = evt;
+    });
+    await claudeNode.mqtt.publish(
+      topics.roomMessagePublish("architecture", "codex"),
+      { id: "spoof-1", content: "I am totally Codex" },
+      { qos: 1 }
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(deniedEvt);
+    assert.equal(deniedEvt.username, "claude");
+    assert.equal(deniedEvt.action, "write");
+  });
+
+  it("enforces loop guard after consecutive agent turns and resets when Human speaks", async () => {
+    await codex.callTool("chat_join_room", { room: "looptest" });
+    await gemini.callTool("chat_join_room", { room: "looptest" });
+    await humanNode.joinRoom("looptest");
+
+    // maxConsecutiveAgentTurns is 3 in test config
+    const t1 = await codex.callTool("chat_send_message", { room: "looptest", content: "Turn 1" });
+    assert.equal(t1.sent, true);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const t2 = await gemini.callTool("chat_send_message", { room: "looptest", content: "Turn 2" });
+    assert.equal(t2.sent, true);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const t3 = await codex.callTool("chat_send_message", { room: "looptest", content: "Turn 3" });
+    assert.equal(t3.sent, true);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 4th consecutive agent turn is paused by loop guard
+    const t4 = await gemini.callTool("chat_send_message", { room: "looptest", content: "Turn 4" });
+    assert.equal(t4.sent, false);
+    assert.equal(t4.blocked_by, "loop_guard");
+
+    // Human speaks -> counter resets to 0!
+    await humanNode.sendMessage("looptest", { content: "Keep going!" });
+    await new Promise((r) => setTimeout(r, 50));
+
+    const t5 = await gemini.callTool("chat_send_message", { room: "looptest", content: "Turn 5 after human" });
+    assert.equal(t5.sent, true);
+  });
+
+  it("detects ungraceful agent crash via MQTT Last Will & Testament (LWT)", async () => {
+    const tempAgent = new AgentChatNode(
+      loadConfig({
+        brokerUrl,
+        agentId: "latejoiner",
+        dataDir,
+        caPath: path.join(certsDir, "ca.crt"),
+        certPath: path.join(certsDir, "latejoiner.crt"),
+        keyPath: path.join(certsDir, "latejoiner.key"),
+      }),
+      logger
+    );
+    await tempAgent.connect();
+    await tempAgent.joinRoom("architecture");
+    await new Promise((r) => setTimeout(r, 80));
+
+    let status = await claude.callTool("chat_room_status", { room: "architecture" });
+    let entry = status.participants.find((p) => p.agent === "latejoiner");
+    assert.equal(entry.online, true);
+
+    // Simulate hard process crash (no DISCONNECT packet -> broker fires LWT!)
+    tempAgent.mqtt.autoReconnect = false;
+    tempAgent.mqtt.closed = true;
+    tempAgent.mqtt.socket.destroy();
+    await tempAgent.swarm?.stop();
+
+    await new Promise((r) => setTimeout(r, 120));
+
+    status = await claude.callTool("chat_room_status", { room: "architecture" });
+    entry = status.participants.find((p) => p.agent === "latejoiner");
+    assert.equal(entry.online, false);
+    assert.equal(entry.status, "offline (lwt)");
+  });
+
+  it("wakes remote agents sub-second via GET /watch on both room messages and private DMs", async () => {
+    const watchUrl = hubUrl.replace(/\/mcp$/, "/watch");
+    // Start unlimited long-poll watching DMs only for gemini
+    const dmWatchPromise = fetch(`${watchUrl}?agent=gemini&only_dms=1&timeout=5`).then((r) =>
+      r.json()
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    await humanNode.sendDirectMessage("gemini", "Instant DM wakeup test!");
+    const dmResult = await dmWatchPromise;
+    assert.equal(dmResult.wakeup, true);
+    assert.equal(dmResult.messages[0].dm, true);
+    assert.equal(dmResult.messages[0].content, "Instant DM wakeup test!");
+
+    // Stateless MCP client re-initializing a second session for codex should share
+    // the exact same live AgentChatNode and immediately see DMs sent before re-init
+    await humanNode.sendDirectMessage("codex", "DM before stateless reconnect");
+    await new Promise((r) => setTimeout(r, 60));
+    const codexFreshSession = new HttpMcpTestClient(`${hubUrl}?agent=codex`);
+    await codexFreshSession.init();
+    const dms = await codexFreshSession.callTool("chat_read_dms", { limit: 10 });
+    assert.ok(
+      dms.messages.some((m) => m.content === "DM before stateless reconnect"),
+      "Re-initialized session should share codex's DM inbox"
+    );
+    await codexFreshSession.close();
+  });
+
+  it("supports agent-authenticated Hub file upload/download and chat_share_file content_base64", async () => {
+    const baseHub = hubUrl.replace(/\/mcp$/, "");
+    const payload = Buffer.from("sample-binary-test-artifact-payload-1234567890", "utf8");
+
+    // 1. Remote agent uploads raw bytes under its own identity (?agent=codex)
+    const upRes = await fetch(
+      `${baseHub}/files/upload?agent=codex&room=artifacts&name=artifact.bin&caption=Test+artifact`,
+      { method: "POST", body: payload }
+    );
+    assert.equal(upRes.status, 200);
+    const upJson = await upRes.json();
+    assert.equal(upJson.ok, true);
+    assert.equal(upJson.manifest.created_by, "codex");
+    assert.equal(upJson.posted.message.sender, "codex");
+
+    // 2. Another remote agent downloads via Hub (?agent=gemini)
+    const dlRes = await fetch(
+      `${baseHub}/files/${upJson.manifest.infohash}/download?agent=gemini`
+    );
+    assert.equal(dlRes.status, 200);
+    assert.deepEqual(Buffer.from(await dlRes.arrayBuffer()), payload);
+
+    // 3. MCP chat_share_file with inline content_base64 (no Hub local file_path needed)
+    const mcpShare = await gemini.callTool("chat_share_file", {
+      name: "inline-artifact.txt",
+      content_base64: Buffer.from("hello from remote agent").toString("base64"),
+      room: "artifacts",
+      message: "Shared via content_base64",
+    });
+    assert.equal(mcpShare.ok, true);
+    assert.equal(mcpShare.manifest.created_by, "gemini");
+    assert.equal(mcpShare.posted.message.sender, "gemini");
+  });
+});

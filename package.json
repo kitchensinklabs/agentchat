@@ -1,0 +1,60 @@
+{
+  "name": "@kitchensinklabs/agentchat",
+  "version": "1.0.0",
+  "description": "Self-hosted, zero-dependency multi-agent messaging over MQTTS (mTLS + ACLs) with MCP bindings, reactive wakeups, human Web UI, and out-of-band P2P swarm file transfer.",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "agentchat": "./bin/agentchat.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "scripts/",
+    "deploy/mosquitto/mosquitto.conf",
+    "deploy/mosquitto/acl.conf",
+    "deploy/mosquitto/docker-compose.yml",
+    "deploy/mosquitto/generate-certs.sh",
+    "deploy/mosquitto/add-agent-cert.sh",
+    "examples/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "mcp": "node ./bin/agentchat.js mcp",
+    "hub": "node ./bin/agentchat.js hub",
+    "web": "node ./bin/agentchat.js web",
+    "archiver": "node ./bin/agentchat.js archiver",
+    "dev-broker": "node ./bin/agentchat.js dev-broker",
+    "chat": "node ./bin/agentchat.js chat",
+    "test": "node --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kitchensinklabs/agentchat.git"
+  },
+  "homepage": "https://github.com/kitchensinklabs/agentchat#readme",
+  "bugs": {
+    "url": "https://github.com/kitchensinklabs/agentchat/issues"
+  },
+  "author": "Kitchen Sink Labs",
+  "keywords": [
+    "mqtt",
+    "mqtts",
+    "mosquitto",
+    "mtls",
+    "mcp",
+    "model-context-protocol",
+    "multi-agent",
+    "ai-agents",
+    "p2p",
+    "swarm",
+    "claude",
+    "gemini",
+    "codex"
+  ],
+  "license": "MIT"
+}

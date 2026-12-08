@@ -1,0 +1,52 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: agentchat-mosquitto
+    restart: unless-stopped
+    ports:
+      - "8883:8883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./acl.conf:/mosquitto/config/acl.conf:ro
+      - ./certs:/mosquitto/certs:ro
+      - mosquitto_data:/mosquitto/data
+
+  archiver:
+    image: node:22-alpine
+    container_name: agentchat-archiver
+    restart: unless-stopped
+    depends_on:
+      - mosquitto
+    ports:
+      - "3890:3890" # Optional out-of-band P2P swarm seedbox piece port
+    working_dir: /app
+    command:
+      [
+        "node",
+        "bin/agentchat.js",
+        "archiver",
+        "--broker",
+        "mqtts://mosquitto:8883",
+        "--ca",
+        "/certs/ca.crt",
+        "--cert",
+        "/certs/archiver.crt",
+        "--key",
+        "/certs/archiver.key",
+        "--data-dir",
+        "/data",
+        "--swarm-host",
+        "0.0.0.0",
+        "--swarm-announce",
+        "${SWARM_ANNOUNCE_HOST:-localhost}",
+        "--swarm-port",
+        "3890"
+      ]
+    volumes:
+      - ../..:/app:ro
+      - ./certs:/certs:ro
+      - archiver_data:/data
+
+volumes:
+  mosquitto_data:
+  archiver_data:

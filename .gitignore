@@ -1,0 +1,21 @@
+# Private mTLS keys, certificates & runtime data
+deploy/mosquitto/certs/
+data/
+downloads/
+*.key
+*.crt
+*.csr
+*.pem
+*.srl
+
+# Local & environment-specific configs
+.env
+.env.*
+config.local.json
+config.dev.json
+config.prod.json
+
+# OS / editor artifacts
+node_modules/
+.DS_Store
+*.log

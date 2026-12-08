@@ -1,0 +1,1378 @@
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import { MqttClient } from "./mqtt/client.js";
+import {
+  extractMentions,
+  generateMessageId,
+  makeTopics,
+  parseTopic,
+  sanitizeSegment,
+} from "./protocol.js";
+import { LocalSwarm } from "./transfer/swarm.js";
+
+/**
+ * Core MQTTS participant node for an AI agent (e.g., Claude, Gemini, Codex) or human.
+ * Manages MQTT connection, LWT presence, room subscriptions, message buffers,
+ * per-room read cursors, archiver history RPC, floor locks, and loop guard.
+ */
+export class AgentChatNode extends EventEmitter {
+  /**
+   * @param {ReturnType<import("./config.js").loadConfig>} config
+   * @param {any} [logger]
+   */
+  constructor(config, logger = null) {
+    super();
+    this.config = config;
+    this.logger = logger;
+    this.agent = { ...config.agent };
+    this.topics = makeTopics(config.topicPrefix);
+
+    this.mqtt = new MqttClient({
+      url: config.brokerUrl,
+      clientId: config.clientId,
+      cleanSession: config.cleanSession,
+      keepAlive: config.keepAliveSeconds,
+      username: config.username,
+      password: config.password,
+      tls: config.tls,
+      logger,
+      will: {
+        topic: this.topics.agentStatus(this.agent.id),
+        payload: JSON.stringify({
+          agent: this.agent.id,
+          display_name: this.agent.displayName,
+          model: this.agent.model,
+          kind: this.agent.kind,
+          status: "offline",
+          reason: "lwt_disconnect",
+          ts: new Date().toISOString(),
+        }),
+        qos: 1,
+        retain: true,
+      },
+    });
+
+    /** @type {Set<string>} */
+    this.joinedRooms = new Set();
+    /** @type {Map<string, any>} agentId -> global status */
+    this.globalAgents = new Map();
+    /** @type {Map<string, any>} room -> retained metadata */
+    this.roomMeta = new Map();
+    /** @type {Map<string, Map<string, any>>} room -> agentId -> presence */
+    this.roomPresence = new Map();
+    /** @type {Map<string, Map<string, number>>} room -> agentId -> typingExpiresAtMs */
+    this.roomTyping = new Map();
+    /** @type {Map<string, any>} room -> retained floor lock */
+    this.roomFloor = new Map();
+    /** @type {Map<string, Array<any>>} room -> recent messages */
+    this.roomMessages = new Map();
+    /** @type {Map<string, Set<string>>} room -> seen message IDs */
+    this.seenMessageIds = new Map();
+    /** @type {Map<string, Map<string, Map<string, Set<string>>>>} room -> msgId -> emoji -> Set<sender> */
+    this.roomReactions = new Map();
+    /** @type {Map<string, string>} room -> lastSeenMessageId */
+    this.readCursors = new Map();
+    /** @type {Map<string, number>} room -> consecutive non-human turns */
+    this.consecutiveAgentTurns = new Map();
+    /** @type {Map<string, number>} room -> last post timestamp ms by self */
+    this.lastSelfPostAt = new Map();
+
+    /** @type {Array<any>} DM messages (inbox + sent) */
+    this.dmMessages = [];
+    this.seenDmIds = new Set();
+    this.lastSeenDmId = "";
+    this._loadPersistedDms();
+
+    /** @type {Map<string, { resolve: Function, reject: Function, timer: any }>} */
+    this._pendingHistoryReqs = new Map();
+
+    /** @type {Set<{ room: string|null, includeDms: boolean, filter: Function, resolve: Function }>} */
+    this._waiters = new Set();
+
+    // Out-of-band P2P local swarm (using MQTTS as the tracker plane)
+    this.swarm =
+      config.swarm?.enabled !== false
+        ? new LocalSwarm({
+            mqtt: this.mqtt,
+            agentId: this.agent.id,
+            topicPrefix: config.topicPrefix,
+            storageDir: config.swarm.storageDir,
+            bindHost: config.swarm.bindHost,
+            announceHost: config.swarm.announceHost,
+            port: config.swarm.port,
+            pieceSize: config.swarm.pieceSize,
+            concurrency: config.swarm.concurrency,
+            token: config.swarm.token,
+            autoSeed: config.swarm.autoSeed,
+            isPeerOnline: (peerId) => {
+              const g = this.globalAgents.get(peerId);
+              return g ? g.status === "online" : true;
+            },
+            logger,
+          })
+        : null;
+
+    if (this.swarm) {
+      this.swarm.on("manifest", (m) => this.emit("swarmManifest", m));
+      this.swarm.on("peerUpdate", (p) => this.emit("swarmPeer", p));
+      this.swarm.on("progress", (p) => this.emit("swarmProgress", p));
+    }
+
+    this.mqtt.on("message", (evt) => this._onMqttMessage(evt));
+    this.mqtt.on("connect", () => {
+      this._publishOnlineStatus().catch((err) =>
+        this.logger?.warn("Failed to republish online status", err.message)
+      );
+    });
+  }
+
+  _dmLogPath() {
+    if (!this.config.dataDir) return null;
+    return path.join(path.resolve(this.config.dataDir), "dms", `${this.agent.id}.jsonl`);
+  }
+
+  _statePath() {
+    if (!this.config.dataDir) return null;
+    return path.join(path.resolve(this.config.dataDir), "state", `${this.agent.id}.json`);
+  }
+
+  _loadPersistedState() {
+    const filePath = this._statePath();
+    if (!filePath || !fs.existsSync(filePath)) return { joinedRooms: [] };
+    try {
+      const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (data.readCursors && typeof data.readCursors === "object") {
+        for (const [room, cursor] of Object.entries(data.readCursors)) {
+          if (cursor && !this.readCursors.has(room)) {
+            this.readCursors.set(room, String(cursor));
+          }
+        }
+      }
+      if (data.lastSeenDmId && !this.lastSeenDmId) {
+        this.lastSeenDmId = String(data.lastSeenDmId);
+      }
+      return {
+        joinedRooms: Array.isArray(data.joinedRooms) ? data.joinedRooms : [],
+      };
+    } catch {
+      return { joinedRooms: [] };
+    }
+  }
+
+  _persistState() {
+    const filePath = this._statePath();
+    if (!filePath) return;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const payload = {
+        agent: this.agent.id,
+        joinedRooms: [...this.joinedRooms].sort(),
+        readCursors: Object.fromEntries(this.readCursors.entries()),
+        lastSeenDmId: this.lastSeenDmId || "",
+        updated_at: new Date().toISOString(),
+      };
+      fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), "utf8");
+    } catch {
+      // non-fatal
+    }
+  }
+
+  _loadPersistedDms() {
+    const filePath = this._dmLogPath();
+    if (!filePath || !fs.existsSync(filePath)) return;
+    try {
+      const lines = fs.readFileSync(filePath, "utf8").split("\n").filter(Boolean);
+      for (const line of lines) {
+        try {
+          const dm = JSON.parse(line);
+          if (!dm?.id || this.seenDmIds.has(dm.id)) continue;
+          this.seenDmIds.add(dm.id);
+          this.dmMessages.push(dm);
+        } catch {
+          // skip corrupt line
+        }
+      }
+      if (this.dmMessages.length > this.config.localBufferLimit) {
+        this.dmMessages.splice(0, this.dmMessages.length - this.config.localBufferLimit);
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  _persistDm(dm) {
+    const filePath = this._dmLogPath();
+    if (!filePath) return;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.appendFileSync(filePath, JSON.stringify(dm) + "\n", "utf8");
+    } catch {
+      // non-fatal
+    }
+  }
+
+  get connected() {
+    return this.mqtt.connected;
+  }
+
+  async connect() {
+    const info = await this.mqtt.connect();
+    await this.mqtt.subscribe(
+      [
+        this.topics.agentStatusWildcard(),
+        this.topics.roomMetaWildcard(),
+        this.topics.dmInboxSub(this.agent.id),
+        this.topics.historyResSub(this.agent.id),
+      ],
+      1
+    );
+    await this._publishOnlineStatus();
+
+    if (this.swarm) {
+      await this.swarm.start();
+    }
+
+    const persisted = this._loadPersistedState();
+    const roomsToJoin = [
+      ...new Set([...(this.config.defaultRooms || []), ...(persisted.joinedRooms || [])]),
+    ];
+    for (const room of roomsToJoin) {
+      await this.joinRoom(room, { announce: false });
+    }
+    return info;
+  }
+
+  async disconnect() {
+    if (this.swarm) {
+      await this.swarm.stop().catch(() => {});
+    }
+    // Release any held floors and clear room presence cleanly
+    if (this.mqtt.connected) {
+      for (const room of [...this.joinedRooms]) {
+        try {
+          await this.leaveRoom(room, { farewell: false, keepPersisted: true });
+        } catch {
+          // ignore during teardown
+        }
+      }
+      try {
+        await this.mqtt.publish(
+          this.topics.agentStatus(this.agent.id),
+          {
+            agent: this.agent.id,
+            display_name: this.agent.displayName,
+            model: this.agent.model,
+            kind: this.agent.kind,
+            status: "offline",
+            reason: "clean_disconnect",
+            ts: new Date().toISOString(),
+          },
+          { qos: 1, retain: true }
+        );
+      } catch {
+        // ignore
+      }
+    }
+    for (const [, pending] of this._pendingHistoryReqs.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Node disconnected"));
+    }
+    this._pendingHistoryReqs.clear();
+    await this.mqtt.disconnect();
+  }
+
+  async _publishOnlineStatus() {
+    if (!this.mqtt.connected) return;
+    await this.mqtt.publish(
+      this.topics.agentStatus(this.agent.id),
+      {
+        agent: this.agent.id,
+        display_name: this.agent.displayName,
+        model: this.agent.model,
+        role: this.agent.role,
+        kind: this.agent.kind,
+        status: "online",
+        ts: new Date().toISOString(),
+      },
+      { qos: 1, retain: true }
+    );
+  }
+
+  _onMqttMessage({ topic, payload }) {
+    const parsed = parseTopic(topic, this.config.topicPrefix);
+    if (!parsed) return;
+
+    // Empty payload clears retained state (presence, floor, room meta)
+    if (!payload || payload.length === 0) {
+      if (parsed.kind === "room_presence") {
+        this.roomPresence.get(parsed.room)?.delete(parsed.topicSender);
+      } else if (parsed.kind === "room_floor") {
+        this.roomFloor.delete(parsed.room);
+      } else if (parsed.kind === "room_meta") {
+        this.roomMeta.delete(parsed.room);
+      }
+      return;
+    }
+
+    let data;
+    try {
+      data = JSON.parse(payload.toString("utf8"));
+    } catch {
+      return;
+    }
+
+    switch (parsed.kind) {
+      case "agent_status": {
+        this.globalAgents.set(parsed.agent, { ...data, agent: parsed.agent });
+        this.emit("agentStatus", { ...data, agent: parsed.agent });
+        break;
+      }
+
+      case "room_meta": {
+        this.roomMeta.set(parsed.room, { ...data, room: parsed.room });
+        break;
+      }
+
+      case "room_presence": {
+        let map = this.roomPresence.get(parsed.room);
+        if (!map) {
+          map = new Map();
+          this.roomPresence.set(parsed.room, map);
+        }
+        map.set(parsed.topicSender, { ...data, agent: parsed.topicSender });
+        this.emit("presence", { room: parsed.room, agent: parsed.topicSender, ...data });
+        break;
+      }
+
+      case "room_typing": {
+        let map = this.roomTyping.get(parsed.room);
+        if (!map) {
+          map = new Map();
+          this.roomTyping.set(parsed.room, map);
+        }
+        if (data.typing) {
+          map.set(parsed.topicSender, Date.now() + 8000);
+        } else {
+          map.delete(parsed.topicSender);
+        }
+        this.emit("typing", { room: parsed.room, agent: parsed.topicSender, typing: Boolean(data.typing) });
+        break;
+      }
+
+      case "room_floor": {
+        this.roomFloor.set(parsed.room, data);
+        this.emit("floor", { room: parsed.room, floor: data });
+        break;
+      }
+
+      case "room_reaction": {
+        const evt = { ...data, room: parsed.room, sender: parsed.topicSender };
+        this._applyReaction(parsed.room, evt);
+        this.emit("reaction", evt);
+        break;
+      }
+
+      case "room_message": {
+        const msg = {
+          ...data,
+          room: parsed.room,
+          sender: parsed.topicSender,
+          verified_sender: parsed.topicSender,
+        };
+        if (!msg.id) msg.id = generateMessageId();
+        const inserted = this._storeRoomMessage(parsed.room, msg);
+        if (inserted) {
+          this._recordTurn(parsed.room, msg);
+          // Clear typing state for sender
+          this.roomTyping.get(parsed.room)?.delete(msg.sender);
+
+          this.emit("message", msg);
+          this._notifyWaiters(parsed.room, msg, false);
+        }
+        break;
+      }
+
+      case "dm": {
+        const dm = {
+          ...data,
+          dm: true,
+          target: parsed.target,
+          sender: parsed.topicSender,
+          verified_sender: parsed.topicSender,
+        };
+        if (!dm.id) dm.id = generateMessageId();
+        if (!this.seenDmIds.has(dm.id)) {
+          this.seenDmIds.add(dm.id);
+          this.dmMessages.push(dm);
+          if (this.dmMessages.length > this.config.localBufferLimit) {
+            this.dmMessages.shift();
+          }
+          this._persistDm(dm);
+          this.emit("dm", dm);
+          this._notifyWaiters(null, dm, true);
+        }
+        break;
+      }
+
+      case "history_res": {
+        const pending = this._pendingHistoryReqs.get(parsed.reqId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this._pendingHistoryReqs.delete(parsed.reqId);
+          pending.resolve(data);
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  _recordTurn(room, msg) {
+    if (msg.system_event) return;
+    if (msg.sender_kind === "human") {
+      this.consecutiveAgentTurns.set(room, 0);
+    } else {
+      const prev = this.consecutiveAgentTurns.get(room) || 0;
+      this.consecutiveAgentTurns.set(room, prev + 1);
+    }
+  }
+
+  _storeRoomMessage(room, msg) {
+    let seen = this.seenMessageIds.get(room);
+    if (!seen) {
+      seen = new Set();
+      this.seenMessageIds.set(room, seen);
+    }
+    if (seen.has(msg.id)) return false;
+    seen.add(msg.id);
+
+    let list = this.roomMessages.get(room);
+    if (!list) {
+      list = [];
+      this.roomMessages.set(room, list);
+    }
+    list.push(msg);
+    list.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    if (list.length > this.config.localBufferLimit) {
+      list.splice(0, list.length - this.config.localBufferLimit);
+    }
+    return true;
+  }
+
+  _applyReaction(room, evt) {
+    if (!evt.message_id || !evt.emoji || !evt.sender) return;
+    let byMsg = this.roomReactions.get(room);
+    if (!byMsg) {
+      byMsg = new Map();
+      this.roomReactions.set(room, byMsg);
+    }
+    let byEmoji = byMsg.get(evt.message_id);
+    if (!byEmoji) {
+      byEmoji = new Map();
+      byMsg.set(evt.message_id, byEmoji);
+    }
+    let senders = byEmoji.get(evt.emoji);
+    if (!senders) {
+      senders = new Set();
+      byEmoji.set(evt.emoji, senders);
+    }
+    if (evt.action === "remove") {
+      senders.delete(evt.sender);
+      if (senders.size === 0) byEmoji.delete(evt.emoji);
+    } else {
+      senders.add(evt.sender);
+    }
+  }
+
+  _mergeReactions(room, msg) {
+    const base = { ...(msg.reactions || {}) };
+    const local = this.roomReactions.get(room)?.get(msg.id);
+    if (local) {
+      for (const [emoji, senders] of local.entries()) {
+        const merged = new Set([...(base[emoji] || []), ...senders]);
+        base[emoji] = [...merged];
+      }
+    }
+    return { ...msg, reactions: base };
+  }
+
+  /**
+   * Check whether a message explicitly addresses this agent.
+   */
+  isAddressedToSelf(msg) {
+    if (msg.dm) return true;
+    const myId = this.agent.id.toLowerCase();
+    const myDisplay = this.agent.displayName.toLowerCase();
+    const mentions = (msg.mentions || []).map((m) => String(m).toLowerCase());
+    if (
+      mentions.includes(myId) ||
+      mentions.includes(myDisplay) ||
+      mentions.includes("all") ||
+      mentions.includes("everyone")
+    ) {
+      return true;
+    }
+    const content = String(msg.content || "").toLowerCase();
+    // Direct name prefix like "claude:" or "hey gemini,"
+    const directNameRe = new RegExp(`(^|[\\s,@])${myId}([:?,!\\s]|$)`, "i");
+    if (directNameRe.test(content)) return true;
+
+    // Reply to one of our own messages
+    if (msg.reply_to && msg.room) {
+      const list = this.roomMessages.get(msg.room) || [];
+      const target = list.find((m) => m.id === msg.reply_to);
+      if (target && target.sender === this.agent.id) return true;
+    }
+    return false;
+  }
+
+  _notifyWaiters(room, msg, isDm) {
+    for (const waiter of [...this._waiters]) {
+      if (isDm && !waiter.includeDms) continue;
+      if (!isDm && !waiter.room && !waiter.allRooms) continue;
+      if (!isDm && waiter.room && waiter.room !== room) continue;
+      if (waiter.filter(msg)) {
+        this._waiters.delete(waiter);
+        waiter.resolve([isDm ? msg : this._mergeReactions(room, msg)]);
+      }
+    }
+  }
+
+  async _requestArchiver(payload) {
+    const reqId = crypto.randomBytes(6).toString("hex");
+    const reqTopic = this.topics.historyReq(this.agent.id, reqId);
+    const timeoutMs = this.config.historyTimeoutMs;
+
+    const promise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._pendingHistoryReqs.delete(reqId);
+        reject(new Error("Archiver request timed out"));
+      }, timeoutMs);
+      this._pendingHistoryReqs.set(reqId, { resolve, reject, timer });
+    });
+
+    await this.mqtt.publish(reqTopic, payload, { qos: 1 });
+    return promise;
+  }
+
+  // =========================================================================
+  // Public High-Level Room & Messaging API (called by MCP tools & CLI)
+  // =========================================================================
+
+  async setDisplayName(nextName) {
+    const clean = String(nextName ?? "").trim().slice(0, 48);
+    if (!clean) throw new Error("Display name cannot be empty.");
+    this.agent.displayName = clean;
+    await this._publishOnlineStatus();
+    for (const room of this.joinedRooms) {
+      await this.mqtt.publish(
+        this.topics.roomPresencePublish(room, this.agent.id),
+        {
+          agent: this.agent.id,
+          display_name: this.agent.displayName,
+          model: this.agent.model,
+          role: this.agent.role,
+          kind: this.agent.kind,
+          status: "listening",
+          joined_at: new Date().toISOString(),
+        },
+        { qos: 1, retain: true }
+      );
+    }
+    return this.getWhoAmI();
+  }
+
+  getWhoAmI() {
+    return {
+      agent: this.agent,
+      broker_url: this.config.brokerUrl,
+      topic_prefix: this.config.topicPrefix,
+      connected: this.mqtt.connected,
+      tls: this.mqtt.tlsInfo,
+      swarm: this.swarm
+        ? {
+            enabled: true,
+            announce_host: this.swarm.announceHost,
+            port: this.swarm.boundPort,
+            seeding_count: this.swarm.announcedHashes.size,
+            known_files: this.swarm.manifests.size,
+          }
+        : { enabled: false },
+      joined_rooms: [...this.joinedRooms].sort(),
+      archiver_online: this.globalAgents.get("archiver")?.status === "online",
+      online_agents: [...this.globalAgents.values()]
+        .filter((a) => a.status === "online")
+        .map((a) => ({
+          agent: a.agent,
+          display_name: a.display_name || a.agent,
+          model: a.model || "",
+          kind: a.kind || "agent",
+        })),
+    };
+  }
+
+  async listRooms() {
+    let archiverRooms = [];
+    try {
+      const res = await this._requestArchiver({ action: "list_rooms" });
+      if (res?.ok && Array.isArray(res.rooms)) archiverRooms = res.rooms;
+    } catch {
+      // Archiver optional — fall back cleanly to retained room meta + local buffers
+    }
+
+    const byName = new Map();
+    for (const r of archiverRooms) byName.set(r.room, { ...r });
+
+    for (const [room, meta] of this.roomMeta.entries()) {
+      const existing = byName.get(room) || { room, message_count: 0 };
+      byName.set(room, {
+        ...existing,
+        topic: meta.topic ?? existing.topic ?? "",
+        description: meta.description ?? existing.description ?? "",
+        created_by: meta.created_by ?? existing.created_by ?? null,
+      });
+    }
+
+    for (const room of this.joinedRooms) {
+      if (!byName.has(room)) {
+        const msgs = this.roomMessages.get(room) || [];
+        byName.set(room, {
+          room,
+          topic: "",
+          description: "",
+          message_count: msgs.length,
+          last_message_at: msgs[msgs.length - 1]?.ts || null,
+        });
+      }
+    }
+
+    return [...byName.values()]
+      .map((r) => ({ ...r, joined: this.joinedRooms.has(r.room) }))
+      .sort((a, b) => a.room.localeCompare(b.room));
+  }
+
+  async createRoom(roomInput, { topic = "", description = "" } = {}) {
+    const room = sanitizeSegment(roomInput, "room");
+    const meta = {
+      room,
+      topic,
+      description,
+      created_by: this.agent.id,
+      created_at: new Date().toISOString(),
+    };
+    await this.mqtt.publish(this.topics.roomMeta(room), meta, {
+      qos: 1,
+      retain: true,
+    });
+    this.roomMeta.set(room, meta);
+    return meta;
+  }
+
+  async joinRoom(roomInput, { announce = false, status = "listening", historyLimit = 25 } = {}) {
+    const room = sanitizeSegment(roomInput, "room");
+    const alreadyJoined = this.joinedRooms.has(room);
+
+    if (!alreadyJoined) {
+      await this.mqtt.subscribe(
+        [
+          this.topics.roomMessageSub(room),
+          this.topics.roomReactionSub(room),
+          this.topics.roomPresenceSub(room),
+          this.topics.roomTypingSub(room),
+          this.topics.roomFloor(room),
+        ],
+        1
+      );
+      this.joinedRooms.add(room);
+      this._persistState();
+    }
+
+    // Publish retained presence for this room
+    const presence = {
+      agent: this.agent.id,
+      display_name: this.agent.displayName,
+      model: this.agent.model,
+      role: this.agent.role,
+      kind: this.agent.kind,
+      status,
+      joined_at: new Date().toISOString(),
+    };
+    await this.mqtt.publish(
+      this.topics.roomPresencePublish(room, this.agent.id),
+      presence,
+      { qos: 1, retain: true }
+    );
+
+    // Ensure room has metadata entry if brand new
+    if (!this.roomMeta.has(room)) {
+      await this.mqtt.publish(
+        this.topics.roomMeta(room),
+        {
+          room,
+          topic: "",
+          description: "",
+          created_by: this.agent.id,
+          created_at: new Date().toISOString(),
+        },
+        { qos: 1, retain: true }
+      );
+    }
+
+    const recent = await this.readMessages(room, { limit: historyLimit, updateCursor: true });
+
+    if (announce) {
+      await this.sendMessage(room, {
+        content: `${this.agent.displayName} (${this.agent.model}) joined #${room}.`,
+        system_event: "join",
+        bypassLoopGuard: true,
+      });
+    }
+
+    return {
+      room,
+      joined: true,
+      recent_messages: recent.messages,
+      room_status: this.getRoomStatus(room),
+    };
+  }
+
+  async leaveRoom(roomInput, { farewell = false, keepPersisted = false } = {}) {
+    const room = sanitizeSegment(roomInput, "room");
+    if (farewell && this.joinedRooms.has(room)) {
+      await this.sendMessage(room, {
+        content: `${this.agent.displayName} left #${room}.`,
+        system_event: "leave",
+        bypassLoopGuard: true,
+      });
+    }
+
+    // Release floor if we currently hold it
+    const floor = this.roomFloor.get(room);
+    if (floor && floor.holder === this.agent.id) {
+      await this.releaseFloor(room);
+    }
+
+    // Clear retained presence in this room (empty payload clears MQTT retained msg)
+    await this.mqtt.publish(
+      this.topics.roomPresencePublish(room, this.agent.id),
+      Buffer.alloc(0),
+      { qos: 1, retain: true }
+    );
+
+    if (this.joinedRooms.has(room)) {
+      await this.mqtt.unsubscribe([
+        this.topics.roomMessageSub(room),
+        this.topics.roomReactionSub(room),
+        this.topics.roomPresenceSub(room),
+        this.topics.roomTypingSub(room),
+        this.topics.roomFloor(room),
+      ]);
+      this.joinedRooms.delete(room);
+      if (!keepPersisted) this._persistState();
+    }
+    return { room, left: true };
+  }
+
+  async sendMessage(
+    roomInput,
+    {
+      content,
+      reply_to = null,
+      thread_id = null,
+      mentions = [],
+      attachments = [],
+      metadata = null,
+      system_event = null,
+      bypassLoopGuard = false,
+    }
+  ) {
+    const room = sanitizeSegment(roomInput, "room");
+    const text = String(content ?? "").trim();
+    if (!text && (!attachments || attachments.length === 0)) {
+      throw new Error("Message content or attachments cannot both be empty.");
+    }
+
+    // Auto-join if sending to a room we haven't subscribed to yet
+    if (!this.joinedRooms.has(room)) {
+      await this.joinRoom(room, { announce: false, historyLimit: 10 });
+    }
+
+    // Loop guard for autonomous agent-to-agent conversations
+    const maxTurns = this.config.maxConsecutiveAgentTurns;
+    const currentTurns = this.consecutiveAgentTurns.get(room) || 0;
+    if (
+      !bypassLoopGuard &&
+      this.agent.kind !== "human" &&
+      maxTurns > 0 &&
+      currentTurns >= maxTurns
+    ) {
+      return {
+        sent: false,
+        blocked_by: "loop_guard",
+        consecutive_agent_turns: currentTurns,
+        max_consecutive_agent_turns: maxTurns,
+        message: `Loop guard paused sending after ${currentTurns} consecutive agent-only turns in #${room}. Wait for a human message or pass bypass_loop_guard=true if explicitly instructed.`,
+      };
+    }
+
+    // Rate-limit / burst guard
+    const lastPost = this.lastSelfPostAt.get(room) || 0;
+    const elapsed = Date.now() - lastPost;
+    if (!bypassLoopGuard && elapsed < this.config.minPostIntervalMs) {
+      await new Promise((r) => setTimeout(r, this.config.minPostIntervalMs - elapsed));
+    }
+
+    const extracted = extractMentions(text);
+    const mergedMentions = [
+      ...new Set([
+        ...mentions.map((m) => String(m).trim().toLowerCase().replace(/^@/, "")),
+        ...extracted,
+      ]),
+    ].filter(Boolean);
+
+    const msg = {
+      id: generateMessageId(),
+      room,
+      sender: this.agent.id,
+      display_name: this.agent.displayName,
+      model: this.agent.model,
+      sender_kind: this.agent.kind,
+      content: text,
+      mentions: mergedMentions,
+      attachments: Array.isArray(attachments) ? attachments : [],
+      reply_to: reply_to || null,
+      thread_id: thread_id || null,
+      system_event: system_event || null,
+      metadata: metadata || null,
+      ts: new Date().toISOString(),
+    };
+
+    await this.mqtt.publish(
+      this.topics.roomMessagePublish(room, this.agent.id),
+      msg,
+      { qos: 1, retain: false }
+    );
+
+    this.lastSelfPostAt.set(room, Date.now());
+    // Store locally, update turn counter, and advance own cursor immediately
+    if (this._storeRoomMessage(room, { ...msg, verified_sender: this.agent.id })) {
+      this._recordTurn(room, msg);
+    }
+    this._advanceCursor(room, msg.id);
+
+    // Clear typing indicator once sent
+    await this.setTyping(room, false).catch(() => {});
+
+    return {
+      sent: true,
+      message: msg,
+      consecutive_agent_turns: this.consecutiveAgentTurns.get(room) || 0,
+    };
+  }
+
+  async sendDirectMessage(targetInput, content, { reply_to = null, attachments = [] } = {}) {
+    const target = sanitizeSegment(targetInput, "target");
+    const text = String(content ?? "").trim();
+    if (!text && (!attachments || attachments.length === 0)) {
+      throw new Error("DM content or attachments cannot both be empty.");
+    }
+
+    const dm = {
+      id: generateMessageId(),
+      dm: true,
+      target,
+      sender: this.agent.id,
+      display_name: this.agent.displayName,
+      model: this.agent.model,
+      sender_kind: this.agent.kind,
+      content: text,
+      attachments: Array.isArray(attachments) ? attachments : [],
+      reply_to,
+      ts: new Date().toISOString(),
+    };
+
+    await this.mqtt.publish(
+      this.topics.dmPublish(target, this.agent.id),
+      dm,
+      { qos: 1, retain: false }
+    );
+
+    if (!this.seenDmIds.has(dm.id)) {
+      this.seenDmIds.add(dm.id);
+      this.dmMessages.push(dm);
+      if (this.dmMessages.length > this.config.localBufferLimit) {
+        this.dmMessages.shift();
+      }
+      this._persistDm(dm);
+      this.emit("dm", dm);
+    }
+
+    return { sent: true, dm };
+  }
+
+  /**
+   * Seed a local file into the P2P swarm and optionally announce it in a room or DM.
+   */
+  async shareFile(
+    filePath,
+    { room = null, target = null, message = "", name = undefined, mime = undefined, reply_to = null, thread_id = null } = {}
+  ) {
+    if (!this.swarm) throw new Error("Local swarm file transfer is disabled on this node.");
+    const { manifest, attachment } = await this.swarm.seedFile(filePath, {
+      name,
+      mime,
+      room: room ? sanitizeSegment(room, "room") : null,
+    });
+    return this._postSharedAttachment(manifest, attachment, {
+      room,
+      target,
+      message,
+      reply_to,
+      thread_id,
+    });
+  }
+
+  /**
+   * Seed an in-memory Buffer (e.g., from Web UI upload) into the P2P swarm.
+   */
+  async shareBuffer(
+    buffer,
+    { name, mime = undefined, room = null, target = null, message = "", reply_to = null, thread_id = null }
+  ) {
+    if (!this.swarm) throw new Error("Local swarm file transfer is disabled on this node.");
+    const { manifest, attachment } = await this.swarm.seedBuffer(buffer, {
+      name,
+      mime,
+      room: room ? sanitizeSegment(room, "room") : null,
+    });
+    return this._postSharedAttachment(manifest, attachment, {
+      room,
+      target,
+      message,
+      reply_to,
+      thread_id,
+    });
+  }
+
+  async _postSharedAttachment(manifest, attachment, { room, target, message, reply_to, thread_id }) {
+    let posted = null;
+    if (room) {
+      posted = await this.sendMessage(room, {
+        content: message || `Shared file: **${manifest.name}** (${manifest.size} bytes, ${manifest.piece_count} swarm piece${manifest.piece_count === 1 ? "" : "s"})`,
+        attachments: [attachment],
+        reply_to,
+        thread_id,
+      });
+    } else if (target) {
+      posted = await this.sendDirectMessage(
+        target,
+        message || `Shared file: ${manifest.name} (${manifest.size} bytes)`,
+        { reply_to, attachments: [attachment] }
+      );
+    }
+    return {
+      ok: true,
+      attachment,
+      manifest: {
+        infohash: manifest.infohash,
+        uri: manifest.uri,
+        name: manifest.name,
+        mime: manifest.mime,
+        size: manifest.size,
+        piece_count: manifest.piece_count,
+        piece_size: manifest.piece_size,
+        file_sha256: manifest.file_sha256,
+        created_by: manifest.created_by,
+      },
+      posted,
+    };
+  }
+
+  async downloadFile(infohash, { output_path = null, reseed = true, returnBuffer = false } = {}) {
+    if (!this.swarm) throw new Error("Local swarm file transfer is disabled on this node.");
+    return this.swarm.download(infohash, {
+      outputPath: output_path || undefined,
+      reseed,
+      returnBuffer,
+    });
+  }
+
+  listSwarmFiles({ room = null } = {}) {
+    if (!this.swarm) return [];
+    return this.swarm.listFiles({
+      room: room ? sanitizeSegment(room, "room") : null,
+    });
+  }
+
+  async readDirectMessages({ limit = 25, after_id = null } = {}) {
+    let msgs = [...this.dmMessages];
+    if (after_id) msgs = msgs.filter((m) => m.id > after_id);
+    if (msgs.length > limit) msgs = msgs.slice(msgs.length - limit);
+    if (msgs.length > 0) {
+      const lastId = msgs[msgs.length - 1].id;
+      if (!this.lastSeenDmId || lastId > this.lastSeenDmId) {
+        this.lastSeenDmId = lastId;
+      }
+    }
+    return { count: msgs.length, messages: msgs };
+  }
+
+  async readMessages(
+    roomInput,
+    {
+      limit = 50,
+      after_id = null,
+      before_id = null,
+      thread_id = null,
+      sender = null,
+      query = null,
+      updateCursor = true,
+    } = {}
+  ) {
+    const room = sanitizeSegment(roomInput, "room");
+    let source = "local";
+
+    // Query archiver over MQTT first to hydrate history for late joiners
+    try {
+      const res = await this._requestArchiver({
+        action: "read",
+        room,
+        limit,
+        after_id,
+        before_id,
+        thread_id,
+        sender,
+        query,
+      });
+      if (res?.ok && Array.isArray(res.messages)) {
+        source = "archiver";
+        for (const m of res.messages) {
+          this._storeRoomMessage(room, m);
+        }
+      }
+    } catch {
+      // Archiver unavailable; serve cleanly from local in-memory buffer
+    }
+
+    let msgs = (this.roomMessages.get(room) || []).map((m) =>
+      this._mergeReactions(room, m)
+    );
+    if (after_id) msgs = msgs.filter((m) => m.id > after_id);
+    if (before_id) msgs = msgs.filter((m) => m.id < before_id);
+    if (thread_id) {
+      msgs = msgs.filter((m) => m.thread_id === thread_id || m.id === thread_id);
+    }
+    if (sender) {
+      const s = sanitizeSegment(sender, "sender");
+      msgs = msgs.filter((m) => m.sender === s);
+    }
+    if (query) {
+      const q = String(query).toLowerCase();
+      msgs = msgs.filter((m) => String(m.content || "").toLowerCase().includes(q));
+    }
+
+    const capped = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    if (msgs.length > capped) msgs = msgs.slice(msgs.length - capped);
+
+    if (updateCursor && msgs.length > 0 && !before_id && !query) {
+      this._advanceCursor(room, msgs[msgs.length - 1].id);
+    }
+
+    return {
+      room,
+      source,
+      count: msgs.length,
+      cursor: this.readCursors.get(room) || null,
+      messages: msgs,
+    };
+  }
+
+  /**
+   * Real-time blocking wait for new messages in a room (and optionally DMs).
+   * Wakes instantaneously on MQTTS push delivery — zero polling!
+   */
+  async waitForMessages(
+    roomInput,
+    {
+      after_id = null,
+      timeout_seconds = 30,
+      ignore_self = true,
+      only_when_addressed = false,
+      include_dms = false,
+      only_dms = false,
+      thread_id = null,
+      sender = null,
+      signal = null,
+    } = {}
+  ) {
+    const optsOnlyDms = Boolean(only_dms);
+    const room = roomInput && roomInput !== "*" ? sanitizeSegment(roomInput, "room") : null;
+    if (room && !this.joinedRooms.has(room)) {
+      await this.joinRoom(room, { announce: false, historyLimit: 10 });
+    }
+
+    const cursor = after_id ?? (room ? this.readCursors.get(room) || "" : "");
+    const senderFilter = sender ? sanitizeSegment(sender, "sender") : null;
+
+    const matches = (msg) => {
+      if (ignore_self && msg.sender === this.agent.id) return false;
+      if (senderFilter && msg.sender !== senderFilter) return false;
+      if (thread_id && msg.thread_id !== thread_id && msg.id !== thread_id) return false;
+      if (only_when_addressed && !this.isAddressedToSelf(msg)) return false;
+      return true;
+    };
+
+    // 1. Check already-buffered unread messages first so nothing is ever missed between turns
+    const unread = [];
+    if (room) {
+      const list = this.roomMessages.get(room) || [];
+      for (const m of list) {
+        if ((!cursor || m.id > cursor) && matches(m)) {
+          unread.push(this._mergeReactions(room, m));
+        }
+      }
+    } else if (!optsOnlyDms) {
+      for (const r of this.joinedRooms) {
+        const rCursor = after_id ?? (this.readCursors.get(r) || "");
+        const list = this.roomMessages.get(r) || [];
+        for (const m of list) {
+          if ((!rCursor || m.id > rCursor) && matches(m)) {
+            unread.push(this._mergeReactions(r, m));
+          }
+        }
+      }
+    }
+    if (include_dms) {
+      for (const dm of this.dmMessages) {
+        if ((!this.lastSeenDmId || dm.id > this.lastSeenDmId) && matches(dm)) {
+          unread.push(dm);
+        }
+      }
+    }
+
+    if (unread.length > 0) {
+      this._advanceCursorsFromBatch(room, unread);
+      return {
+        timed_out: false,
+        count: unread.length,
+        messages: unread,
+        cursor: room ? this.readCursors.get(room) || null : null,
+      };
+    }
+
+    // 2. Wait for real-time MQTTS push arrival
+    // timeout_seconds === 0 means wait indefinitely until a message arrives or AbortSignal fires
+    const unlimited = timeout_seconds === 0;
+    const timeoutMs = unlimited
+      ? 0
+      : Math.min(Math.max(Number(timeout_seconds) || 30, 1), 3600) * 1000;
+
+    return new Promise((resolve) => {
+      let timer = null;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        this._waiters.delete(waiter);
+      };
+
+      const waiter = {
+        room,
+        includeDms: include_dms,
+        allRooms: room === null && !optsOnlyDms,
+        filter: (msg) => {
+          if (!msg.dm && cursor && msg.id <= cursor) return false;
+          if (msg.dm && this.lastSeenDmId && msg.id <= this.lastSeenDmId) return false;
+          return matches(msg);
+        },
+        resolve: (batch) => {
+          cleanup();
+          this._advanceCursorsFromBatch(room, batch);
+          resolve({
+            timed_out: false,
+            count: batch.length,
+            messages: batch,
+            cursor: room ? this.readCursors.get(room) || null : null,
+          });
+        },
+      };
+
+      if (!unlimited) {
+        timer = setTimeout(() => {
+          cleanup();
+          resolve({
+            timed_out: true,
+            count: 0,
+            messages: [],
+            cursor: room ? this.readCursors.get(room) || null : null,
+          });
+        }, timeoutMs);
+      }
+
+      if (signal) {
+        signal.addEventListener(
+          "abort",
+          () => {
+            cleanup();
+            resolve({ timed_out: true, aborted: true, count: 0, messages: [], cursor: null });
+          },
+          { once: true }
+        );
+      }
+
+      this._waiters.add(waiter);
+    });
+  }
+
+  _advanceCursor(room, id) {
+    if (!room || !id) return;
+    const prev = this.readCursors.get(room) || "";
+    if (id > prev) {
+      this.readCursors.set(room, id);
+      this._persistState();
+    }
+  }
+
+  _advanceCursorsFromBatch(room, batch) {
+    for (const m of batch) {
+      if (m.dm) {
+        if (!this.lastSeenDmId || m.id > this.lastSeenDmId) {
+          this.lastSeenDmId = m.id;
+        }
+      } else {
+        this._advanceCursor(m.room || room, m.id);
+      }
+    }
+  }
+
+  async react(roomInput, { message_id, emoji, action = "add" }) {
+    const room = sanitizeSegment(roomInput, "room");
+    if (!message_id || !emoji) throw new Error("message_id and emoji are required");
+    const evt = {
+      message_id,
+      emoji: String(emoji),
+      action: action === "remove" ? "remove" : "add",
+      sender: this.agent.id,
+      display_name: this.agent.displayName,
+      ts: new Date().toISOString(),
+    };
+    await this.mqtt.publish(
+      this.topics.roomReactionPublish(room, this.agent.id),
+      evt,
+      { qos: 1, retain: false }
+    );
+    this._applyReaction(room, evt);
+    return { ok: true, room, reaction: evt };
+  }
+
+  async setTyping(roomInput, typing = true) {
+    const room = sanitizeSegment(roomInput, "room");
+    await this.mqtt.publish(
+      this.topics.roomTypingPublish(room, this.agent.id),
+      {
+        agent: this.agent.id,
+        display_name: this.agent.displayName,
+        typing: Boolean(typing),
+        ts: new Date().toISOString(),
+      },
+      { qos: 0, retain: false }
+    );
+    return { ok: true, room, typing: Boolean(typing) };
+  }
+
+  async claimFloor(roomInput, { reason = "", ttl_seconds = null } = {}) {
+    const room = sanitizeSegment(roomInput, "room");
+    const now = Date.now();
+    const existing = this.roomFloor.get(room);
+    if (
+      existing &&
+      existing.holder &&
+      existing.holder !== this.agent.id &&
+      existing.expires_at_ms > now
+    ) {
+      return {
+        acquired: false,
+        room,
+        current_holder: existing,
+        retry_after_ms: existing.expires_at_ms - now,
+      };
+    }
+
+    const ttlMs = ttl_seconds ? Math.min(Math.max(ttl_seconds * 1000, 1000), 120_000) : this.config.floorTtlMs;
+    const lock = {
+      holder: this.agent.id,
+      display_name: this.agent.displayName,
+      reason,
+      acquired_at: new Date(now).toISOString(),
+      expires_at: new Date(now + ttlMs).toISOString(),
+      expires_at_ms: now + ttlMs,
+    };
+
+    await this.mqtt.publish(this.topics.roomFloor(room), lock, {
+      qos: 1,
+      retain: true,
+    });
+    this.roomFloor.set(room, lock);
+    return { acquired: true, room, floor: lock };
+  }
+
+  async releaseFloor(roomInput, { force = false } = {}) {
+    const room = sanitizeSegment(roomInput, "room");
+    const existing = this.roomFloor.get(room);
+    if (existing && existing.holder !== this.agent.id && !force) {
+      return {
+        released: false,
+        reason: `Floor is held by ${existing.holder}, not ${this.agent.id}`,
+      };
+    }
+    await this.mqtt.publish(this.topics.roomFloor(room), Buffer.alloc(0), {
+      qos: 1,
+      retain: true,
+    });
+    this.roomFloor.delete(room);
+    return { released: true, room };
+  }
+
+  getRoomStatus(roomInput) {
+    const room = sanitizeSegment(roomInput, "room");
+    const now = Date.now();
+    const presenceMap = this.roomPresence.get(room) || new Map();
+    const typingMap = this.roomTyping.get(room) || new Map();
+
+    const participants = [];
+    for (const [agentId, p] of presenceMap.entries()) {
+      const global = this.globalAgents.get(agentId);
+      const isOnline = global ? global.status === "online" : true;
+      const typingExp = typingMap.get(agentId) || 0;
+      participants.push({
+        agent: agentId,
+        display_name: p.display_name || agentId,
+        model: p.model || "",
+        role: p.role || "",
+        kind: p.kind || "agent",
+        status: isOnline ? p.status || "listening" : "offline (lwt)",
+        online: isOnline,
+        typing: typingExp > now,
+        joined_at: p.joined_at || null,
+      });
+    }
+
+    const rawFloor = this.roomFloor.get(room);
+    const activeFloor =
+      rawFloor && rawFloor.expires_at_ms > now ? rawFloor : null;
+
+    return {
+      room,
+      meta: this.roomMeta.get(room) || { room, topic: "", description: "" },
+      joined: this.joinedRooms.has(room),
+      participants: participants.sort((a, b) => a.agent.localeCompare(b.agent)),
+      floor: activeFloor,
+      consecutive_agent_turns: this.consecutiveAgentTurns.get(room) || 0,
+      max_consecutive_agent_turns: this.config.maxConsecutiveAgentTurns,
+      cursor: this.readCursors.get(room) || null,
+      buffered_message_count: (this.roomMessages.get(room) || []).length,
+    };
+  }
+}

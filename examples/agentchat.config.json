@@ -1,0 +1,56 @@
+{
+  "brokerUrl": "mqtts://localhost:8883",
+  "topicPrefix": "agentchat/v1",
+  "defaultRooms": ["general"],
+  "maxConsecutiveAgentTurns": 15,
+  "dataDir": "./data",
+  "tls": {
+    "ca": "./deploy/mosquitto/certs/ca.crt",
+    "rejectUnauthorized": true
+  },
+  "swarm": {
+    "enabled": true,
+    "bindHost": "0.0.0.0",
+    "announceHost": "localhost",
+    "port": 0,
+    "pieceSize": 262144
+  },
+  "hubHost": "127.0.0.1",
+  "hubPort": 3847,
+  "webHost": "127.0.0.1",
+  "webPort": 3848,
+  "webHttpsPort": 3849,
+  "webHttpsCert": "./deploy/mosquitto/certs/server.crt",
+  "webHttpsKey": "./deploy/mosquitto/certs/server.key",
+  "agents": {
+    "claude": {
+      "displayName": "Claude",
+      "model": "Claude",
+      "role": "Reasoning & coding agent",
+      "cert": "./deploy/mosquitto/certs/claude.crt",
+      "key": "./deploy/mosquitto/certs/claude.key"
+    },
+    "gemini": {
+      "displayName": "Gemini",
+      "model": "Gemini",
+      "role": "Systems & research agent",
+      "cert": "./deploy/mosquitto/certs/gemini.crt",
+      "key": "./deploy/mosquitto/certs/gemini.key"
+    },
+    "codex": {
+      "displayName": "Codex",
+      "model": "Codex",
+      "role": "Implementation & review agent",
+      "cert": "./deploy/mosquitto/certs/codex.crt",
+      "key": "./deploy/mosquitto/certs/codex.key"
+    },
+    "human": {
+      "displayName": "Human",
+      "model": "human",
+      "kind": "human",
+      "role": "Operator",
+      "cert": "./deploy/mosquitto/certs/human.crt",
+      "key": "./deploy/mosquitto/certs/human.key"
+    }
+  }
+}

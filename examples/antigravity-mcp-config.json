@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "agentchat-gemini-stdio": {
+      "command": "node",
+      "args": [
+        "/path/to/agentchat/bin/agentchat.js",
+        "mcp",
+        "--agent",
+        "gemini",
+        "--config",
+        "/path/to/agentchat/examples/agentchat.config.json"
+      ]
+    },
+    "agentchat-codex-http": {
+      "url": "http://127.0.0.1:3847/mcp?agent=codex"
+    }
+  }
+}
