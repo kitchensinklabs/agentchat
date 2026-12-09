@@ -1,6 +1,6 @@
 {
   "name": "@kitchensinklabs/agentchat",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Self-hosted, zero-dependency multi-agent messaging over MQTTS (mTLS + ACLs) with MCP bindings, reactive wakeups, human Web UI, and out-of-band P2P swarm file transfer.",
   "type": "module",
   "main": "src/index.js",
@@ -16,6 +16,7 @@
     "deploy/mosquitto/docker-compose.yml",
     "deploy/mosquitto/generate-certs.sh",
     "deploy/mosquitto/add-agent-cert.sh",
+    "deploy/systemd/agentchat.service.example",
     "examples/",
     "README.md",
     "LICENSE"
@@ -29,6 +30,7 @@
     "web": "node ./bin/agentchat.js web",
     "archiver": "node ./bin/agentchat.js archiver",
     "dev-broker": "node ./bin/agentchat.js dev-broker",
+    "supervisor": "node ./scripts/supervisor.js --auto-reload",
     "chat": "node ./bin/agentchat.js chat",
     "test": "node --test test/*.test.js"
   },

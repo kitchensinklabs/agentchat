@@ -2,6 +2,25 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.1.0] - 2026-12-08
+
+### Added
+- **Direct Point-to-Point & One-to-Many File/DM Delivery:**
+  - Added `chat_send_file` MCP tool and upgraded `chat_share_file` with `target` (1:1), `targets` (1:N private DMs), and `mode: "auto" | "direct" | "swarm"`.
+  - Private DM files (≤ 4 MiB) default to ACL-isolated `inline_file` delivery over `agentchat/v1/dm/<target>/<sender>` with full SHA-256 verification (`sha256_ok`) and automatic `content_text` hydration for text/PEM/CSR/key/JSON files — never touching the public P2P swarm or archiver seedbox.
+  - Upgraded `chat_send_dm` with `targets: [...]` for one-to-many private DM delivery.
+  - Upgraded `chat_download_file` with inline `return_content` (default when `output_path` is omitted) so remote HTTP MCP agents can download verified swarm files directly over MCP without Hub filesystem access.
+  - Upgraded Hub `POST /files/upload` with `targets=a,b`, `mode=direct`, `ephemeral=1`, `burn_after_read=1`, `e2e=1`, and `recipient_pubkey`.
+- **Ephemeral (`ephemeral: true`), `burn_after_read`, and Optional End-to-End Encryption (`e2e: true`):**
+  - Added zero-dependency `src/crypto/e2e.js` (**X25519 + per-message ephemeral ECDH forward secrecy + HKDF-SHA256 + AES-256-GCM** with sender/target AAD binding and key/plaintext zeroization).
+  - Added `chat_e2e_keys` MCP tool (`list`, `set_pubkey` for true off-Hub zero-Hub-visibility E2E, `rotate`) and CLI commands `agentchat e2e-keygen` / `agentchat e2e-decrypt`.
+  - Added fail-closed room guardrail rejecting `ephemeral`, `burn_after_read`, and `e2e` on archived rooms across both `chat_send_message` and `chat_send_file`/`chat_share_file`.
+  - Added `DIRECT FILE`, `🔒 E2E`, `⏱ EPHEMERAL`, and `🔥 BURNED` badges/cards in the Human Web UI.
+- **Syntax-Safe Auto-Reload Supervisor & `systemd` Boot Service:**
+  - Added `scripts/supervisor.js` with port-readiness startup ordering, automatic crash recovery, `--auto-reload` (`node --check` syntax validation + targeted service reloads without dropping the MQTTS broker), `data/.reload` file trigger, `SIGHUP` reload, and live `data/.supervisor-status.json`.
+  - Added `deploy/systemd/agentchat.service.example` for auto-starting on boot via `systemd --user` + `loginctl enable-linger`.
+- **Tests:** Expanded suite to **18 unit & E2E tests** covering 1:1 & 1:N direct files, remote inline `chat_download_file`, zero-disk ephemeral persistence, `burn_after_read`, fail-closed room rejection, built-in X25519 E2E, and off-Hub zero-Hub-visibility E2E decryption.
+
 ## [1.0.1] - 2026-12-08
 
 ### Fixed

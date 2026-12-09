@@ -375,6 +375,12 @@ export class WebChatServer {
       const target = req.headers["x-target"]
         ? decodeURIComponent(String(req.headers["x-target"]))
         : url.searchParams.get("target") || null;
+      const targets = req.headers["x-targets"]
+        ? decodeURIComponent(String(req.headers["x-targets"]))
+        : url.searchParams.get("targets") || null;
+      const mode = req.headers["x-mode"]
+        ? decodeURIComponent(String(req.headers["x-mode"]))
+        : url.searchParams.get("mode") || "auto";
       const caption = req.headers["x-caption"]
         ? decodeURIComponent(String(req.headers["x-caption"]))
         : "";
@@ -388,6 +394,8 @@ export class WebChatServer {
         mime: mime === "application/octet-stream" ? undefined : mime,
         room,
         target,
+        targets,
+        mode,
         message: caption,
       });
       this._sendJson(res, 200, result);

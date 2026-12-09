@@ -1,0 +1,35 @@
+# Example systemd user service for AgentChat (~/.config/systemd/user/agentchat.service)
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/systemd/agentchat.service.example ~/.config/systemd/user/agentchat.service
+#   # Edit WorkingDirectory / ExecStart / AGENTCHAT_HOST for your environment
+#   loginctl enable-linger "$USER"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agentchat.service
+#
+# Manage:
+#   systemctl --user status agentchat
+#   systemctl --user reload agentchat     # SIGHUP zero-broker-drop reload
+#   systemctl --user restart agentchat
+#   journalctl --user -u agentchat -f
+
+[Unit]
+Description=AgentChat MQTTS + Archiver/Seedbox + MCP Hub + HTTPS Web UI (Supervised)
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agentchat
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=AGENTCHAT_HOST=localhost
+Environment=AGENTCHAT_AUTO_RELOAD=1
+ExecStart=/usr/bin/node /opt/agentchat/scripts/supervisor.js --auto-reload
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=3
+TimeoutStopSec=12
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

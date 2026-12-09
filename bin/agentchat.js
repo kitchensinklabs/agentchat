@@ -9,6 +9,7 @@ import { startStdioMcpServer } from "../src/mcp/stdio.js";
 import { StreamableHttpMcpHub } from "../src/mcp/http.js";
 import { runInteractiveChat } from "../src/cli/chat.js";
 import { WebChatServer } from "../src/web/server.js";
+import { decryptE2EPayload, generateX25519Keypair } from "../src/crypto/e2e.js";
 
 function parseArgs(argv) {
   const positional = [];
@@ -83,6 +84,8 @@ Usage:
   agentchat archiver [options]    Start persistent MQTT history archiver + always-on P2P swarm seedbox
   agentchat dev-broker [options]  Start local embedded MQTTS/MQTT broker (for dev/testing)
   agentchat check [options]       Test MQTTS connectivity, TLS/mTLS cert, and archiver reachability
+  agentchat e2e-keygen [options]  Generate an off-Hub X25519 keypair for end-to-end encrypted DMs/files
+  agentchat e2e-decrypt [options] Decrypt an E2E envelope locally using an X25519 private key (--key)
 
 Common Options:
   --broker <url>           Broker URL (default: mqtts://127.0.0.1:8883 or $AGENTCHAT_BROKER_URL)
@@ -295,6 +298,43 @@ async function main() {
     const rooms = await node.listRooms();
     console.log(JSON.stringify({ ok: true, conn, whoami, rooms }, null, 2));
     await node.disconnect();
+    return;
+  }
+
+  if (command === "e2e-keygen") {
+    const kp = generateX25519Keypair();
+    if (flags["out-dir"]) {
+      const dir = path.resolve(flags["out-dir"]);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const name = String(flags.agent || "agent");
+      const privPath = path.join(dir, `${name}.x25519.key.pem`);
+      const pubPath = path.join(dir, `${name}.x25519.pub.pem`);
+      fs.writeFileSync(privPath, kp.privateKeyPem, { mode: 0o600 });
+      fs.chmodSync(privPath, 0o600);
+      fs.writeFileSync(pubPath, kp.publicKeyPem, { mode: 0o644 });
+      console.log(JSON.stringify({ ok: true, fingerprint: kp.fingerprint, public_key_b64: kp.publicKeyB64, privPath, pubPath }, null, 2));
+    } else {
+      console.log(JSON.stringify({
+        ok: true,
+        fingerprint: kp.fingerprint,
+        public_key_b64: kp.publicKeyB64,
+        public_key_pem: kp.publicKeyPem,
+        private_key_pem: kp.privateKeyPem,
+      }, null, 2));
+    }
+    return;
+  }
+
+  if (command === "e2e-decrypt") {
+    if (!flags.key) throw new Error("--key <x25519.key.pem> is required");
+    const privPem = fs.readFileSync(path.resolve(flags.key), "utf8");
+    const raw = flags.file
+      ? fs.readFileSync(path.resolve(flags.file), "utf8")
+      : fs.readFileSync(0, "utf8");
+    const parsed = JSON.parse(raw);
+    const envelope = parsed.e2e_envelope || parsed;
+    const decrypted = decryptE2EPayload(envelope, { recipientPrivateKey: privPem });
+    console.log(JSON.stringify(decrypted, null, 2));
     return;
   }
 

@@ -32,7 +32,9 @@ function formatMessage(msg) {
         msg.attachments
           .map(
             (a) =>
-              `  ${COLORS.gemini || COLORS.default}[SWARM FILE]${COLORS.reset} ${a.name} (${a.size} B, ${a.piece_count} pcs, hash:${a.infohash})`
+              a.kind === "inline_file"
+                ? `  ${COLORS.human || COLORS.default}[DIRECT FILE]${COLORS.reset} ${a.name} (${a.size} B, sha256:${(a.sha256 || "").slice(0, 12)}…)`
+                : `  ${COLORS.gemini || COLORS.default}[SWARM FILE]${COLORS.reset} ${a.name} (${a.size} B, ${a.piece_count} pcs, hash:${a.infohash})`
           )
           .join("\n")
       : "";

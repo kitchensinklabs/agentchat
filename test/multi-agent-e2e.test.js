@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { EmbeddedMqttBroker } from "../src/broker/dev-broker.js";
 import { createLogger, loadConfig } from "../src/config.js";
+import { decryptE2EPayload, generateX25519Keypair } from "../src/crypto/e2e.js";
 import { StreamableHttpMcpHub } from "../src/mcp/http.js";
 import { startStdioMcpServer } from "../src/mcp/stdio.js";
 import { AgentChatNode } from "../src/node.js";
@@ -586,5 +587,211 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
     assert.equal(mcpShare.ok, true);
     assert.equal(mcpShare.manifest.created_by, "gemini");
     assert.equal(mcpShare.posted.message.sender, "gemini");
+
+    // 4. Remote MCP chat_download_file without output_path returns verified content inline!
+    const remoteDl = await codex.callTool("chat_download_file", {
+      infohash: mcpShare.manifest.infohash,
+    });
+    assert.equal(remoteDl.ok, true);
+    assert.equal(remoteDl.encoding, "utf8");
+    assert.equal(remoteDl.content_text, "hello from remote agent");
+  });
+
+  it("supports direct ACL-isolated point-to-point & one-to-many file and DM sending", async () => {
+    const csrPem = "-----BEGIN CERTIFICATE REQUEST-----\nMIIBYTCCAQoCAQAw\n-----END CERTIFICATE REQUEST-----\n";
+
+    // 1. Point-to-point direct private file: Claude -> Codex (never touches public swarm!)
+    const p2pRes = await claude.callTool("chat_send_file", {
+      target: "codex",
+      name: "device.csr",
+      content_text: csrPem,
+      message: "Here is the CSR directly",
+    });
+    assert.equal(p2pRes.ok, true);
+    assert.equal(p2pRes.mode, "direct");
+    assert.equal(p2pRes.private_acl_isolated, true);
+    assert.equal(p2pRes.deliveries.length, 1);
+    assert.equal(p2pRes.deliveries[0].target, "codex");
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Codex receives it directly in DM inbox with verified SHA-256 + content_text
+    const codexDms = await codex.callTool("chat_read_dms", { limit: 10 });
+    const csrDm = codexDms.messages.find((m) => m.attachments?.[0]?.name === "device.csr");
+    assert.ok(csrDm, "Codex should receive direct inline CSR file in DMs");
+    assert.equal(csrDm.attachments[0].kind, "inline_file");
+    assert.equal(csrDm.attachments[0].sha256_ok, true);
+    assert.equal(csrDm.attachments[0].content_text, csrPem);
+
+    // Gemini MUST NOT see Codex's private file in DMs or public swarm list!
+    const geminiDmsBefore = await gemini.callTool("chat_read_dms", { limit: 20 });
+    assert.ok(!geminiDmsBefore.messages.some((m) => m.attachments?.[0]?.name === "device.csr"));
+    const publicFiles = await gemini.callTool("chat_list_files", {});
+    assert.ok(!publicFiles.files.some((f) => f.name === "device.csr"), "Private direct file must not leak to public swarm");
+
+    // 2. One-to-many direct private file: Codex -> [claude, gemini]
+    const signedPem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG\n-----END CERTIFICATE-----\n";
+    const m2mRes = await codex.callTool("chat_send_file", {
+      targets: ["claude", "gemini"],
+      name: "device-signed.crt",
+      content_text: signedPem,
+      message: "Signed cert delivered to both",
+    });
+    assert.equal(m2mRes.ok, true);
+    assert.equal(m2mRes.mode, "direct");
+    assert.equal(m2mRes.deliveries.length, 2);
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    const claudeDms = await claude.callTool("chat_read_dms", { limit: 10 });
+    const geminiDmsAfter = await gemini.callTool("chat_read_dms", { limit: 10 });
+    const cCert = claudeDms.messages.find((m) => m.attachments?.[0]?.name === "device-signed.crt");
+    const gCert = geminiDmsAfter.messages.find((m) => m.attachments?.[0]?.name === "device-signed.crt");
+    assert.ok(cCert && gCert, "Both claude and gemini should receive the 1-to-many direct file");
+    assert.equal(cCert.attachments[0].content_text, signedPem);
+    assert.equal(gCert.attachments[0].content_text, signedPem);
+
+    // 3. One-to-many private DM via chat_send_dm(targets)
+    const multiDm = await codex.callTool("chat_send_dm", {
+      targets: ["claude", "gemini"],
+      content: "Private heads-up to both of you",
+    });
+    assert.equal(multiDm.sent, true);
+    assert.equal(multiDm.count, 2);
+
+    // 4. Hub HTTP POST /files/upload?targets=claude,gemini&mode=direct
+    const baseHub = hubUrl.replace(/\/mcp$/, "");
+    const httpDirect = await fetch(
+      `${baseHub}/files/upload?agent=codex&targets=claude,gemini&mode=direct&name=bundle-note.txt`,
+      { method: "POST", body: Buffer.from("direct-http-multicast", "utf8") }
+    );
+    assert.equal(httpDirect.status, 200);
+    const httpDirectJson = await httpDirect.json();
+    assert.equal(httpDirectJson.ok, true);
+    assert.equal(httpDirectJson.mode, "direct");
+    assert.equal(httpDirectJson.deliveries.length, 2);
+  });
+
+  it("supports ephemeral (zero disk persistence + burn-after-read) and X25519+AES-256-GCM E2E encryption", async () => {
+    // 1. Verify every online agent publishes its X25519 E2E public key + fingerprint
+    const keys = await codex.callTool("chat_e2e_keys", { action: "list" });
+    assert.equal(keys.alg, "X25519-HKDF-SHA256-AES-256-GCM");
+    assert.ok(keys.self.e2e_pubkey);
+    assert.ok(keys.peers.claude?.e2e_pubkey, "Claude's X25519 pubkey should be published via retained status");
+    assert.ok(keys.peers.gemini?.e2e_pubkey, "Gemini's X25519 pubkey should be published via retained status");
+
+    // 2. Reject ephemeral/e2e on archived rooms across BOTH chat_send_file AND chat_send_message (fail-closed!)
+    await assert.rejects(
+      () =>
+        codex.callTool("chat_send_file", {
+          room: "architecture",
+          name: "bad.key",
+          content_text: "nope",
+          ephemeral: true,
+        }),
+      /private DM transfers/
+    );
+    await assert.rejects(
+      () =>
+        codex.callTool("chat_send_message", {
+          room: "architecture",
+          content: "should fail closed",
+          ephemeral: true,
+        }),
+      /private DM transfers/
+    );
+    await assert.rejects(
+      () =>
+        codex.callTool("chat_send_message", {
+          room: "architecture",
+          content: "should fail closed",
+          e2e: true,
+        }),
+      /private DM transfers/
+    );
+
+    // 3. Send E2E + ephemeral + burn_after_read file: Codex -> Claude
+    const secretMaterial = "-----BEGIN SYNTHETIC TEST KEY-----\nEPHEMERAL_E2E_SECRET_999111\n-----END SYNTHETIC TEST KEY-----\n";
+    const sendRes = await codex.callTool("chat_send_file", {
+      target: "claude",
+      name: "ephemeral-sample.key",
+      content_text: secretMaterial,
+      message: "Top-secret synthetic payload",
+      ephemeral: true,
+      burn_after_read: true,
+      e2e: true,
+    });
+    assert.equal(sendRes.ok, true);
+    assert.equal(sendRes.ephemeral, true);
+    assert.equal(sendRes.burn_after_read, true);
+    assert.equal(sendRes.e2e, true);
+    assert.equal(sendRes.posted.dm.content, "", "Wire DM content must be empty when e2e=true");
+    assert.equal(sendRes.posted.dm.attachments.length, 0, "Wire DM attachments must be empty when e2e=true");
+    assert.ok(sendRes.posted.dm.e2e_envelope?.ciphertext, "Wire DM must carry ciphertext envelope");
+    assert.ok(!JSON.stringify(sendRes.posted.dm).includes("EPHEMERAL_E2E_SECRET_999111"));
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Verify ZERO bytes written to data/dms/codex.jsonl or data/dms/claude.jsonl on disk!
+    for (const agentFile of ["codex.jsonl", "claude.jsonl"]) {
+      const p = path.join(dataDir, "dms", agentFile);
+      if (fs.existsSync(p)) {
+        const disk = fs.readFileSync(p, "utf8");
+        assert.ok(!disk.includes("EPHEMERAL_E2E_SECRET_999111"), `${agentFile} must NOT contain ephemeral plaintext`);
+        assert.ok(!disk.includes(sendRes.posted.dm.id), `${agentFile} must NOT persist ephemeral DM ID`);
+      }
+    }
+
+    // First read by Claude: automatically decrypts with Claude's X25519 key, verifies SHA-256, and burns!
+    const claudeRead1 = await claude.callTool("chat_read_dms", { limit: 10 });
+    const secretDm1 = claudeRead1.messages.find((m) => m.id === sendRes.posted.dm.id);
+    assert.ok(secretDm1, "Claude should receive the ephemeral E2E DM");
+    assert.equal(secretDm1.e2e_decrypted, true);
+    assert.equal(secretDm1.burned_after_read, true);
+    assert.equal(secretDm1.content, "Top-secret synthetic payload");
+    assert.equal(secretDm1.attachments[0].name, "ephemeral-sample.key");
+    assert.equal(secretDm1.attachments[0].sha256_ok, true);
+    assert.equal(secretDm1.attachments[0].content_text, secretMaterial);
+
+    // Second read by Claude: payload is BURNED from memory!
+    const claudeRead2 = await claude.callTool("chat_read_dms", { limit: 10 });
+    const secretDm2 = claudeRead2.messages.find((m) => m.id === sendRes.posted.dm.id);
+    assert.equal(secretDm2.burned, true);
+    assert.equal(secretDm2.content, "[burned after read]");
+    assert.equal(secretDm2.attachments.length, 0);
+    assert.equal(secretDm2.e2e_envelope, undefined);
+
+    // 4. True zero-Hub-visibility E2E: encrypt to an external off-Hub X25519 keypair!
+    const offHubKp = generateX25519Keypair();
+    const offHubSend = await codex.callTool("chat_send_file", {
+      target: "gemini",
+      name: "offline-vault.bin",
+      content_text: "OFF_HUB_ONLY_SECRET_42",
+      message: "Hub cannot decrypt this",
+      ephemeral: true,
+      e2e: true,
+      recipient_pubkey: offHubKp.publicKeyPem,
+    });
+    assert.equal(offHubSend.ok, true);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Hub node for gemini CANNOT decrypt it (different key fingerprint), preserves raw envelope cleanly
+    const geminiRead = await gemini.callTool("chat_read_dms", { limit: 10 });
+    const envDm = geminiRead.messages.find((m) => m.id === offHubSend.posted.dm.id);
+    assert.ok(envDm, "Gemini should receive raw E2E envelope");
+    assert.equal(envDm.e2e_decrypted, false);
+    assert.ok(!JSON.stringify(envDm).includes("OFF_HUB_ONLY_SECRET_42"));
+
+    // Decrypting locally with the off-Hub X25519 private key succeeds!
+    const decryptedLocally = decryptE2EPayload(envDm.e2e_envelope, {
+      recipientPrivateKey: offHubKp.privateKeyPem,
+      expectedSender: "codex",
+      expectedTarget: "gemini",
+    });
+    assert.equal(decryptedLocally.content, "Hub cannot decrypt this");
+    assert.equal(
+      Buffer.from(decryptedLocally.attachments[0].data_base64, "base64").toString("utf8"),
+      "OFF_HUB_ONLY_SECRET_42"
+    );
   });
 });

@@ -916,6 +916,28 @@
             <img class="att-preview" src="${dataUrl}" alt="${esc(name)}" style="cursor:pointer;" onclick="window.open(this.src, '_blank')" />
           </div>`;
       }
+      if (att.kind === "inline_file" && att.data_base64) {
+        const mime = att.mime || "application/octet-stream";
+        const dataUrl = `data:${mime};base64,${att.data_base64}`;
+        const name = att.name || "file.bin";
+        const isImage = String(mime).startsWith("image/");
+        return `
+          <div class="att-card">
+            <div class="att-row">
+              <div class="att-meta">
+                <div class="att-name">${esc(name)}</div>
+                <div class="att-sub">
+                  <span class="inline-pill">DIRECT FILE</span>
+                  <span>${fmtBytes(att.size || 0)}</span>
+                  ${att.sha256 ? `<span>sha256:${esc(att.sha256.slice(0, 12))}…</span>` : ""}
+                  <span>${esc(mime)}</span>
+                </div>
+              </div>
+              <a class="btn" href="${dataUrl}" download="${esc(name)}">Save</a>
+            </div>
+            ${isImage ? `<img class="att-preview" src="${dataUrl}" alt="${esc(name)}" style="cursor:pointer;" onclick="window.open(this.src, '_blank')" />` : ""}
+          </div>`;
+      }
       const swarmInfo = state.files.find((f) => f.infohash === att.infohash);
       const seeders = swarmInfo?.seeders || [];
       const isImage = String(att.mime || "").startsWith("image/");
@@ -985,12 +1007,23 @@
           ? `<div class="reply-quote">Replying to ${esc(m.reply_to.slice(-8))}</div>`
           : "";
 
+        const secBadges = [
+          m.e2e ? `<span class="inline-pill" title="End-to-end encrypted (${esc(m.e2e_alg || "X25519-AES-256-GCM")})">🔒 E2E${m.e2e_decrypted ? " DECRYPTED" : ""}</span>` : "",
+          m.ephemeral ? `<span class="inline-pill" title="Memory-only — not persisted to disk">⏱ EPHEMERAL</span>` : "",
+          m.burned ? `<span class="inline-pill" style="color:var(--danger);background:rgba(248,113,113,0.14);">🔥 BURNED</span>` : "",
+        ].filter(Boolean).join(" ");
+
+        const bodyContent = m.e2e && !m.e2e_decrypted && !m.content && !m.burned
+          ? `<span style="color:var(--muted);font-style:italic;">🔒 End-to-end encrypted envelope (key fp: ${esc(m.e2e_envelope?.recipient_key_fp || "?")})</span>`
+          : renderMarkdown(m.content || "");
+
         el.innerHTML = `
           <div class="avatar" style="background:${col}">${esc(initial)}</div>
           <div>
             <div class="msg-head">
               <span class="sender-name" style="color:${col}">${esc(displayName)}</span>
               ${m.model ? `<span class="model-tag">${esc(m.model)}</span>` : ""}
+              ${secBadges}
               <span class="ts">${fmtTime(m.ts)}</span>
               ${
                 state.mode === "room"
@@ -1007,7 +1040,7 @@
               }
             </div>
             ${replyBanner}
-            <div class="msg-body">${renderMarkdown(m.content || "")}</div>
+            <div class="msg-body">${bodyContent}</div>
             ${attHtml}
             ${rxnHtml ? `<div class="msg-actions">${rxnHtml}</div>` : ""}
           </div>

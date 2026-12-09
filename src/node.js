@@ -2,6 +2,14 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  decryptE2EPayload,
+  E2E_ALGORITHM,
+  encryptE2EPayload,
+  generateX25519Keypair,
+  loadOrCreateAgentE2EKeypair,
+  parseX25519PublicKey,
+} from "./crypto/e2e.js";
 import { MqttClient } from "./mqtt/client.js";
 import {
   extractMentions,
@@ -10,7 +18,23 @@ import {
   parseTopic,
   sanitizeSegment,
 } from "./protocol.js";
-import { LocalSwarm } from "./transfer/swarm.js";
+import { guessMimeType, LocalSwarm } from "./transfer/swarm.js";
+
+const MAX_DIRECT_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB max for inline MQTTS direct file delivery
+const TEXT_EXTS = new Set([
+  ".txt", ".md", ".json", ".yaml", ".yml", ".toml", ".xml", ".csv", ".log",
+  ".pem", ".crt", ".csr", ".key", ".pub", ".conf", ".ini", ".env", ".sh", ".bash",
+  ".js", ".mjs", ".cjs", ".ts", ".py", ".rs", ".go", ".c", ".h", ".cpp", ".html", ".css", ".svg",
+]);
+
+function isTextLikeFile(mime, name) {
+  const m = String(mime || "").toLowerCase();
+  if (m.startsWith("text/") || m === "application/json" || m === "application/xml" || m === "application/x-pem-file") {
+    return true;
+  }
+  const ext = path.extname(String(name || "")).toLowerCase();
+  return TEXT_EXTS.has(ext);
+}
 
 /**
  * Core MQTTS participant node for an AI agent (e.g., Claude, Gemini, Codex) or human.
@@ -84,6 +108,11 @@ export class AgentChatNode extends EventEmitter {
     this.seenDmIds = new Set();
     this.lastSeenDmId = "";
     this._loadPersistedDms();
+
+    // End-to-end encryption X25519 keypair (persistent per-agent in data/keys/ or in-memory)
+    this.e2e = config.dataDir
+      ? loadOrCreateAgentE2EKeypair(path.join(path.resolve(config.dataDir), "keys"), this.agent.id)
+      : generateX25519Keypair();
 
     /** @type {Map<string, { resolve: Function, reject: Function, timer: any }>} */
     this._pendingHistoryReqs = new Map();
@@ -294,10 +323,79 @@ export class AgentChatNode extends EventEmitter {
         role: this.agent.role,
         kind: this.agent.kind,
         status: "online",
+        e2e_alg: E2E_ALGORITHM,
+        e2e_pubkey: this.e2e?.publicKeyB64 || null,
+        e2e_key_fp: this.e2e?.fingerprint || null,
+        e2e_external: Boolean(this.e2e?.external),
         ts: new Date().toISOString(),
       },
       { qos: 1, retain: true }
     );
+  }
+
+  /**
+   * Register an external X25519 public key (off-Hub private key) so messages encrypted
+   * to this agent cannot be decrypted by the Hub — true zero-Hub-visibility E2E.
+   */
+  async setExternalE2EPubkey(pubkeyInput) {
+    const parsed = parseX25519PublicKey(pubkeyInput);
+    this.e2e = {
+      privateKey: null,
+      publicKey: parsed.keyObject,
+      publicKeyB64: parsed.b64,
+      publicKeyPem: parsed.pem,
+      fingerprint: parsed.fingerprint,
+      external: true,
+    };
+    await this._publishOnlineStatus();
+    return this.getE2EKeys();
+  }
+
+  /**
+   * Rotate this node's managed X25519 E2E keypair and publish the new public key.
+   */
+  async rotateE2EKey() {
+    const kp = generateX25519Keypair();
+    if (this.config.dataDir) {
+      const keysDir = path.join(path.resolve(this.config.dataDir), "keys");
+      fs.mkdirSync(keysDir, { recursive: true, mode: 0o700 });
+      const privPath = path.join(keysDir, `${this.agent.id}.x25519.key.pem`);
+      const pubPath = path.join(keysDir, `${this.agent.id}.x25519.pub.pem`);
+      fs.writeFileSync(privPath, kp.privateKeyPem, { mode: 0o600 });
+      fs.chmodSync(privPath, 0o600);
+      fs.writeFileSync(pubPath, kp.publicKeyPem, { mode: 0o644 });
+    }
+    this.e2e = { ...kp, external: false };
+    await this._publishOnlineStatus();
+    return this.getE2EKeys();
+  }
+
+  getE2EKeys() {
+    const peers = {};
+    for (const [id, info] of this.globalAgents.entries()) {
+      if (info?.e2e_pubkey) {
+        peers[id] = {
+          agent: id,
+          status: info.status || "unknown",
+          e2e_alg: info.e2e_alg || E2E_ALGORITHM,
+          e2e_pubkey: info.e2e_pubkey,
+          e2e_key_fp: info.e2e_key_fp || null,
+          e2e_external: Boolean(info.e2e_external),
+        };
+      }
+    }
+    return {
+      alg: E2E_ALGORITHM,
+      self: {
+        agent: this.agent.id,
+        e2e_pubkey: this.e2e?.publicKeyB64 || null,
+        e2e_pubkey_pem: this.e2e?.publicKeyPem || null,
+        e2e_key_fp: this.e2e?.fingerprint || null,
+        e2e_external: Boolean(this.e2e?.external),
+        can_decrypt_locally: Boolean(this.e2e?.privateKey),
+      },
+      peers,
+    };
   }
 
   _onMqttMessage({ topic, payload }) {
@@ -409,7 +507,10 @@ export class AgentChatNode extends EventEmitter {
           if (this.dmMessages.length > this.config.localBufferLimit) {
             this.dmMessages.shift();
           }
-          this._persistDm(dm);
+          // Ephemeral DMs stay strictly in memory — never persisted to data/dms/*.jsonl
+          if (!dm.ephemeral) {
+            this._persistDm(dm);
+          }
           this.emit("dm", dm);
           this._notifyWaiters(null, dm, true);
         }
@@ -593,6 +694,12 @@ export class AgentChatNode extends EventEmitter {
       topic_prefix: this.config.topicPrefix,
       connected: this.mqtt.connected,
       tls: this.mqtt.tlsInfo,
+      e2e: {
+        alg: E2E_ALGORITHM,
+        fingerprint: this.e2e?.fingerprint || null,
+        external: Boolean(this.e2e?.external),
+        can_decrypt_locally: Boolean(this.e2e?.privateKey),
+      },
       swarm: this.swarm
         ? {
             enabled: true,
@@ -788,8 +895,16 @@ export class AgentChatNode extends EventEmitter {
       metadata = null,
       system_event = null,
       bypassLoopGuard = false,
+      ephemeral = false,
+      burn_after_read = false,
+      e2e = false,
     }
   ) {
+    if (ephemeral || burn_after_read || e2e) {
+      throw new Error(
+        "ephemeral, burn_after_read, and e2e modes are only supported for private DM transfers (chat_send_dm / chat_send_file with target/targets), not archived rooms."
+      );
+    }
     const room = sanitizeSegment(roomInput, "room");
     const text = String(content ?? "").trim();
     if (!text && (!attachments || attachments.length === 0)) {
@@ -874,12 +989,51 @@ export class AgentChatNode extends EventEmitter {
     };
   }
 
-  async sendDirectMessage(targetInput, content, { reply_to = null, attachments = [] } = {}) {
+  async sendDirectMessage(
+    targetInput,
+    content,
+    {
+      reply_to = null,
+      attachments = [],
+      ephemeral = false,
+      burn_after_read = false,
+      ttl_seconds = null,
+      e2e = false,
+      recipient_pubkey = null,
+      encrypted_envelope = null,
+    } = {}
+  ) {
     const target = sanitizeSegment(targetInput, "target");
     const text = String(content ?? "").trim();
-    if (!text && (!attachments || attachments.length === 0)) {
+    const attList = Array.isArray(attachments) ? attachments : [];
+    const useE2E = Boolean(e2e || encrypted_envelope);
+
+    if (!encrypted_envelope && !text && attList.length === 0) {
       throw new Error("DM content or attachments cannot both be empty.");
     }
+
+    let envelope = encrypted_envelope || null;
+    if (useE2E && !envelope) {
+      const pubkey = recipient_pubkey || this.globalAgents.get(target)?.e2e_pubkey;
+      if (!pubkey) {
+        throw new Error(
+          `No E2E X25519 public key found for "${target}". Ask "${target}" to connect/publish its key or pass recipient_pubkey.`
+        );
+      }
+      envelope = encryptE2EPayload(
+        { content: text, attachments: attList },
+        { recipientPublicKey: pubkey, sender: this.agent.id, target }
+      );
+    }
+
+    const isEphemeral = Boolean(ephemeral);
+    const effectiveTtl =
+      ttl_seconds !== null && ttl_seconds !== undefined
+        ? Math.max(5, Math.min(86_400, Number(ttl_seconds)))
+        : isEphemeral
+          ? 900
+          : null;
+    const expiresAt = effectiveTtl ? new Date(Date.now() + effectiveTtl * 1000).toISOString() : null;
 
     const dm = {
       id: generateMessageId(),
@@ -889,8 +1043,12 @@ export class AgentChatNode extends EventEmitter {
       display_name: this.agent.displayName,
       model: this.agent.model,
       sender_kind: this.agent.kind,
-      content: text,
-      attachments: Array.isArray(attachments) ? attachments : [],
+      content: useE2E ? "" : text,
+      attachments: useE2E ? [] : attList,
+      ephemeral: isEphemeral,
+      burn_after_read: Boolean(burn_after_read),
+      ...(expiresAt ? { expires_at: expiresAt } : {}),
+      ...(useE2E ? { e2e: true, e2e_alg: envelope.alg, e2e_envelope: envelope } : {}),
       reply_to,
       ts: new Date().toISOString(),
     };
@@ -907,29 +1065,192 @@ export class AgentChatNode extends EventEmitter {
       if (this.dmMessages.length > this.config.localBufferLimit) {
         this.dmMessages.shift();
       }
-      this._persistDm(dm);
+      if (!isEphemeral) {
+        this._persistDm(dm);
+      }
       this.emit("dm", dm);
     }
 
-    return { sent: true, dm };
+    return {
+      sent: true,
+      ephemeral: isEphemeral,
+      burn_after_read: Boolean(burn_after_read),
+      e2e: useE2E,
+      ...(useE2E ? { recipient_key_fp: envelope.recipient_key_fp, e2e_alg: envelope.alg } : {}),
+      dm,
+    };
   }
 
   /**
-   * Seed a local file into the P2P swarm and optionally announce it in a room or DM.
+   * Send a private ACL-isolated DM to one or many recipients (point-to-point or 1-to-many).
+   */
+  async sendDirectMessages(
+    targetsInput,
+    content,
+    {
+      reply_to = null,
+      attachments = [],
+      ephemeral = false,
+      burn_after_read = false,
+      ttl_seconds = null,
+      e2e = false,
+      recipient_pubkey = null,
+      recipient_pubkeys = null,
+    } = {}
+  ) {
+    const rawList = Array.isArray(targetsInput) ? targetsInput : [targetsInput];
+    const targets = [
+      ...new Set(
+        rawList
+          .map((t) => String(t ?? "").trim())
+          .filter(Boolean)
+          .map((t) => sanitizeSegment(t, "target"))
+      ),
+    ];
+    if (targets.length === 0) {
+      throw new Error("At least one DM recipient target is required.");
+    }
+    const deliveries = [];
+    for (const target of targets) {
+      const targetPub = (recipient_pubkeys && recipient_pubkeys[target]) || recipient_pubkey || null;
+      const res = await this.sendDirectMessage(target, content, {
+        reply_to,
+        attachments,
+        ephemeral,
+        burn_after_read,
+        ttl_seconds,
+        e2e,
+        recipient_pubkey: targetPub,
+      });
+      deliveries.push(res.dm);
+    }
+    return {
+      sent: true,
+      count: deliveries.length,
+      ephemeral: Boolean(ephemeral),
+      burn_after_read: Boolean(burn_after_read),
+      e2e: Boolean(e2e),
+      dm: deliveries[0],
+      dms: deliveries,
+    };
+  }
+
+  _normalizeTargets(target, targets) {
+    const raw = [];
+    if (target) raw.push(target);
+    if (Array.isArray(targets)) raw.push(...targets);
+    else if (typeof targets === "string" && targets.trim()) {
+      raw.push(...targets.split(","));
+    }
+    return [
+      ...new Set(
+        raw
+          .map((t) => String(t ?? "").trim())
+          .filter(Boolean)
+          .map((t) => sanitizeSegment(t, "target"))
+      ),
+    ];
+  }
+
+  _buildDirectFileAttachment(buffer, { name, mime = undefined }) {
+    const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+    if (buf.length > MAX_DIRECT_FILE_BYTES) {
+      throw new Error(
+        `Direct inline file exceeds ${MAX_DIRECT_FILE_BYTES} bytes (${buf.length} bytes). Use mode="swarm" for large files.`
+      );
+    }
+    const cleanName = path.basename(String(name || "file.bin"));
+    const resolvedMime = mime || guessMimeType(cleanName);
+    const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+    return {
+      kind: "inline_file",
+      name: cleanName,
+      mime: resolvedMime,
+      size: buf.length,
+      sha256,
+      encoding: "base64",
+      data_base64: buf.toString("base64"),
+      created_by: this.agent.id,
+      created_at: new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Send or share a local file point-to-point (target), one-to-many (targets),
+   * or to a channel (room). Supports `mode: "auto" | "direct" | "swarm"`.
+   *
+   * - `direct`: Sends an ACL-isolated inline file (<= 4 MiB, SHA-256 verified) directly
+   *   over MQTTS without publishing to the public swarm or archiver seedbox.
+   * - `swarm`: Seeds out-of-band via the P2P local torrent swarm.
+   * - `auto` (default): Uses `direct` for private DMs (target/targets with no room) <= 4 MiB,
+   *   and `swarm` for channel broadcasts or files > 4 MiB.
    */
   async shareFile(
     filePath,
-    { room = null, target = null, message = "", name = undefined, mime = undefined, reply_to = null, thread_id = null } = {}
+    {
+      room = null,
+      target = null,
+      targets = null,
+      mode = "auto",
+      ephemeral = false,
+      burn_after_read = false,
+      ttl_seconds = null,
+      e2e = false,
+      recipient_pubkey = null,
+      recipient_pubkeys = null,
+      message = "",
+      name = undefined,
+      mime = undefined,
+      reply_to = null,
+      thread_id = null,
+    } = {}
   ) {
+    const resolvedPath = path.resolve(filePath);
+    const stat = fs.statSync(resolvedPath);
+    if (!stat.isFile()) {
+      throw new Error(`Not a file: ${resolvedPath}`);
+    }
+    const targetList = this._normalizeTargets(target, targets);
+    if ((ephemeral || e2e) && room) {
+      throw new Error("ephemeral and e2e modes are only supported for private DM transfers (target/targets), not archived rooms.");
+    }
+    const resolvedMode =
+      ephemeral || e2e
+        ? "direct"
+        : this._resolveFileMode(mode, {
+            size: stat.size,
+            room,
+            targetList,
+          });
+
+    if (resolvedMode === "direct") {
+      const buf = fs.readFileSync(resolvedPath);
+      return this._sendDirectFileBuffer(buf, {
+        name: name || path.basename(resolvedPath),
+        mime,
+        room,
+        targetList,
+        ephemeral,
+        burn_after_read,
+        ttl_seconds,
+        e2e,
+        recipient_pubkey,
+        recipient_pubkeys,
+        message,
+        reply_to,
+        thread_id,
+      });
+    }
+
     if (!this.swarm) throw new Error("Local swarm file transfer is disabled on this node.");
-    const { manifest, attachment } = await this.swarm.seedFile(filePath, {
+    const { manifest, attachment } = await this.swarm.seedFile(resolvedPath, {
       name,
       mime,
       room: room ? sanitizeSegment(room, "room") : null,
     });
     return this._postSharedAttachment(manifest, attachment, {
       room,
-      target,
+      targetList,
       message,
       reply_to,
       thread_id,
@@ -937,29 +1258,172 @@ export class AgentChatNode extends EventEmitter {
   }
 
   /**
-   * Seed an in-memory Buffer (e.g., from Web UI upload) into the P2P swarm.
+   * Send or share an in-memory Buffer point-to-point, one-to-many, or to a room.
    */
   async shareBuffer(
     buffer,
-    { name, mime = undefined, room = null, target = null, message = "", reply_to = null, thread_id = null }
+    {
+      name,
+      mime = undefined,
+      room = null,
+      target = null,
+      targets = null,
+      mode = "auto",
+      ephemeral = false,
+      burn_after_read = false,
+      ttl_seconds = null,
+      e2e = false,
+      recipient_pubkey = null,
+      recipient_pubkeys = null,
+      message = "",
+      reply_to = null,
+      thread_id = null,
+    }
   ) {
+    const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+    const targetList = this._normalizeTargets(target, targets);
+    if ((ephemeral || e2e) && room) {
+      throw new Error("ephemeral and e2e modes are only supported for private DM transfers (target/targets), not archived rooms.");
+    }
+    const resolvedMode =
+      ephemeral || e2e
+        ? "direct"
+        : this._resolveFileMode(mode, {
+            size: buf.length,
+            room,
+            targetList,
+          });
+
+    if (resolvedMode === "direct") {
+      return this._sendDirectFileBuffer(buf, {
+        name,
+        mime,
+        room,
+        targetList,
+        ephemeral,
+        burn_after_read,
+        ttl_seconds,
+        e2e,
+        recipient_pubkey,
+        recipient_pubkeys,
+        message,
+        reply_to,
+        thread_id,
+      });
+    }
+
     if (!this.swarm) throw new Error("Local swarm file transfer is disabled on this node.");
-    const { manifest, attachment } = await this.swarm.seedBuffer(buffer, {
+    const { manifest, attachment } = await this.swarm.seedBuffer(buf, {
       name,
       mime,
       room: room ? sanitizeSegment(room, "room") : null,
     });
     return this._postSharedAttachment(manifest, attachment, {
       room,
-      target,
+      targetList,
       message,
       reply_to,
       thread_id,
     });
   }
 
-  async _postSharedAttachment(manifest, attachment, { room, target, message, reply_to, thread_id }) {
+  _resolveFileMode(mode, { size, room, targetList }) {
+    const m = String(mode || "auto").toLowerCase();
+    if (m === "direct") return "direct";
+    if (m === "swarm") return "swarm";
+    if (m !== "auto") {
+      throw new Error(`Invalid file transfer mode "${mode}". Use "auto", "direct", or "swarm".`);
+    }
+    // Auto: private DM deliveries (point-to-point or 1-to-many) <= 4 MiB stay strictly
+    // ACL-isolated inline over MQTTS (never leaked to public swarm/archiver).
+    if (!room && targetList.length > 0 && size <= MAX_DIRECT_FILE_BYTES) {
+      return "direct";
+    }
+    return "swarm";
+  }
+
+  async _sendDirectFileBuffer(
+    buffer,
+    {
+      name,
+      mime,
+      room,
+      targetList,
+      ephemeral = false,
+      burn_after_read = false,
+      ttl_seconds = null,
+      e2e = false,
+      recipient_pubkey = null,
+      recipient_pubkeys = null,
+      message,
+      reply_to,
+      thread_id,
+    }
+  ) {
+    if (!room && targetList.length === 0) {
+      throw new Error("Direct file send requires `target`, `targets`, or `room`.");
+    }
+    const attachment = this._buildDirectFileAttachment(buffer, { name, mime });
+    const defaultCaption = `Direct file: ${attachment.name} (${attachment.size} bytes, sha256:${attachment.sha256.slice(0, 12)}…)`;
     let posted = null;
+    const deliveries = [];
+
+    if (room) {
+      posted = await this.sendMessage(room, {
+        content: message || defaultCaption,
+        attachments: [attachment],
+        reply_to,
+        thread_id,
+      });
+      deliveries.push({ kind: "room", room: sanitizeSegment(room, "room"), id: posted.message?.id });
+    }
+    for (const target of targetList) {
+      const targetPub = (recipient_pubkeys && recipient_pubkeys[target]) || recipient_pubkey || null;
+      const dmRes = await this.sendDirectMessage(target, message || defaultCaption, {
+        reply_to,
+        attachments: [attachment],
+        ephemeral,
+        burn_after_read,
+        ttl_seconds,
+        e2e,
+        recipient_pubkey: targetPub,
+      });
+      if (!posted) posted = dmRes;
+      deliveries.push({
+        kind: "dm",
+        target,
+        id: dmRes.dm?.id,
+        ephemeral: Boolean(ephemeral),
+        e2e: Boolean(e2e),
+        ...(dmRes.recipient_key_fp ? { recipient_key_fp: dmRes.recipient_key_fp } : {}),
+      });
+    }
+
+    const { data_base64: _omit, ...attachmentSummary } = attachment;
+    return {
+      ok: true,
+      mode: "direct",
+      private_acl_isolated: !room,
+      ephemeral: Boolean(ephemeral),
+      burn_after_read: Boolean(burn_after_read),
+      e2e: Boolean(e2e),
+      ...(e2e ? { e2e_alg: E2E_ALGORITHM } : {}),
+      file: {
+        name: attachment.name,
+        mime: attachment.mime,
+        size: attachment.size,
+        sha256: attachment.sha256,
+        created_by: attachment.created_by,
+      },
+      attachment: attachmentSummary,
+      deliveries,
+      posted,
+    };
+  }
+
+  async _postSharedAttachment(manifest, attachment, { room, targetList = [], message, reply_to, thread_id }) {
+    let posted = null;
+    const deliveries = [];
     if (room) {
       posted = await this.sendMessage(room, {
         content: message || `Shared file: **${manifest.name}** (${manifest.size} bytes, ${manifest.piece_count} swarm piece${manifest.piece_count === 1 ? "" : "s"})`,
@@ -967,15 +1431,20 @@ export class AgentChatNode extends EventEmitter {
         reply_to,
         thread_id,
       });
-    } else if (target) {
-      posted = await this.sendDirectMessage(
+      deliveries.push({ kind: "room", room: sanitizeSegment(room, "room"), id: posted.message?.id });
+    }
+    for (const target of targetList) {
+      const dmRes = await this.sendDirectMessage(
         target,
         message || `Shared file: ${manifest.name} (${manifest.size} bytes)`,
         { reply_to, attachments: [attachment] }
       );
+      if (!posted) posted = dmRes;
+      deliveries.push({ kind: "dm", target, id: dmRes.dm?.id });
     }
     return {
       ok: true,
+      mode: "swarm",
       attachment,
       manifest: {
         infohash: manifest.infohash,
@@ -988,17 +1457,43 @@ export class AgentChatNode extends EventEmitter {
         file_sha256: manifest.file_sha256,
         created_by: manifest.created_by,
       },
+      deliveries,
       posted,
     };
   }
 
-  async downloadFile(infohash, { output_path = null, reseed = true, returnBuffer = false } = {}) {
+  async downloadFile(
+    infohash,
+    { output_path = null, reseed = true, returnBuffer = false, return_content = false, encoding = "auto" } = {}
+  ) {
     if (!this.swarm) throw new Error("Local swarm file transfer is disabled on this node.");
-    return this.swarm.download(infohash, {
+    const wantInlineContent = Boolean(return_content || (!output_path && !returnBuffer));
+    const res = await this.swarm.download(infohash, {
       outputPath: output_path || undefined,
       reseed,
-      returnBuffer,
+      returnBuffer: returnBuffer || wantInlineContent,
     });
+    if (returnBuffer) {
+      return res;
+    }
+    if (wantInlineContent && res.buffer) {
+      const buf = res.buffer;
+      const { buffer: _strip, ...rest } = res;
+      if (buf.length > MAX_DIRECT_FILE_BYTES) {
+        return {
+          ...rest,
+          content_omitted: true,
+          note: `File is ${buf.length} bytes (> 4 MiB inline limit). Pass output_path or GET /files/${infohash}/download?agent=${this.agent.id}`,
+        };
+      }
+      const enc = String(encoding || "auto").toLowerCase();
+      const useText = enc === "utf8" || (enc === "auto" && isTextLikeFile(rest.mime, rest.name));
+      if (useText) {
+        return { ...rest, encoding: "utf8", content_text: buf.toString("utf8") };
+      }
+      return { ...rest, encoding: "base64", content_base64: buf.toString("base64") };
+    }
+    return res;
   }
 
   listSwarmFiles({ room = null } = {}) {
@@ -1008,17 +1503,106 @@ export class AgentChatNode extends EventEmitter {
     });
   }
 
-  async readDirectMessages({ limit = 25, after_id = null } = {}) {
-    let msgs = [...this.dmMessages];
-    if (after_id) msgs = msgs.filter((m) => m.id > after_id);
-    if (msgs.length > limit) msgs = msgs.slice(msgs.length - limit);
-    if (msgs.length > 0) {
-      const lastId = msgs[msgs.length - 1].id;
+  _enrichInlineFiles(msgs) {
+    return msgs.map((m) => {
+      if (!Array.isArray(m.attachments) || !m.attachments.some((a) => a?.kind === "inline_file" && a.data_base64)) {
+        return m;
+      }
+      return {
+        ...m,
+        attachments: m.attachments.map((att) => {
+          if (att?.kind !== "inline_file" || !att.data_base64) return att;
+          const buf = Buffer.from(att.data_base64, "base64");
+          const actualSha = crypto.createHash("sha256").update(buf).digest("hex");
+          const verified = !att.sha256 || actualSha === att.sha256;
+          const extra = { verified_sha256: actualSha, sha256_ok: verified };
+          if (buf.length <= 262_144 && isTextLikeFile(att.mime, att.name)) {
+            extra.content_text = buf.toString("utf8");
+          }
+          return { ...att, ...extra };
+        }),
+      };
+    });
+  }
+
+  _pruneExpiredEphemeralDms() {
+    const now = Date.now();
+    this.dmMessages = this.dmMessages.filter((dm) => {
+      if (!dm.ephemeral || !dm.expires_at) return true;
+      return Date.parse(dm.expires_at) > now;
+    });
+  }
+
+  _decryptDmIfPossible(dm, decrypt = true) {
+    if (!dm.e2e || !dm.e2e_envelope || !decrypt) return dm;
+    if (dm.burned) return dm;
+    if (dm.target !== this.agent.id) {
+      return { ...dm, e2e_decrypted: false };
+    }
+    if (!this.e2e?.privateKey) {
+      return {
+        ...dm,
+        e2e_decrypted: false,
+        note: "Encrypted to external X25519 keypair; decrypt locally with recipient private key.",
+      };
+    }
+    if (dm.e2e_envelope.recipient_key_fp && dm.e2e_envelope.recipient_key_fp !== this.e2e.fingerprint) {
+      return {
+        ...dm,
+        e2e_decrypted: false,
+        note: `Envelope targets key fingerprint ${dm.e2e_envelope.recipient_key_fp} (this node holds ${this.e2e.fingerprint}); decrypt locally with matching private key.`,
+      };
+    }
+    try {
+      const inner = decryptE2EPayload(dm.e2e_envelope, {
+        recipientPrivateKey: this.e2e.privateKey,
+        expectedSender: dm.verified_sender || dm.sender,
+        expectedTarget: this.agent.id,
+      });
+      return {
+        ...dm,
+        content: inner.content ?? "",
+        attachments: Array.isArray(inner.attachments) ? inner.attachments : [],
+        e2e_decrypted: true,
+      };
+    } catch (err) {
+      return {
+        ...dm,
+        e2e_decrypted: false,
+        e2e_error: err.message,
+      };
+    }
+  }
+
+  async readDirectMessages({ limit = 25, after_id = null, decrypt = true } = {}) {
+    this._pruneExpiredEphemeralDms();
+    let rawMsgs = [...this.dmMessages];
+    if (after_id) rawMsgs = rawMsgs.filter((m) => m.id > after_id);
+    if (rawMsgs.length > limit) rawMsgs = rawMsgs.slice(rawMsgs.length - limit);
+    if (rawMsgs.length > 0) {
+      const lastId = rawMsgs[rawMsgs.length - 1].id;
       if (!this.lastSeenDmId || lastId > this.lastSeenDmId) {
         this.lastSeenDmId = lastId;
       }
     }
-    return { count: msgs.length, messages: msgs };
+
+    const out = [];
+    for (const stored of rawMsgs) {
+      const view = this._decryptDmIfPossible(stored, decrypt);
+      const shouldBurn =
+        stored.ephemeral &&
+        stored.burn_after_read &&
+        stored.target === this.agent.id &&
+        !stored.burned;
+      out.push(shouldBurn ? { ...view, burned_after_read: true } : view);
+      if (shouldBurn) {
+        stored.burned = true;
+        stored.content = "[burned after read]";
+        stored.attachments = [];
+        delete stored.e2e_envelope;
+      }
+    }
+    return { count: out.length, messages: this._enrichInlineFiles(out) };
   }
 
   async readMessages(
@@ -1087,7 +1671,7 @@ export class AgentChatNode extends EventEmitter {
       source,
       count: msgs.length,
       cursor: this.readCursors.get(room) || null,
-      messages: msgs,
+      messages: this._enrichInlineFiles(msgs),
     };
   }
 

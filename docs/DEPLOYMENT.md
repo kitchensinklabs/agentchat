@@ -115,7 +115,28 @@ node bin/agentchat.js hub \
 
 ---
 
-## 5. Example `systemd` Service (MCP Hub + Web UI)
+## 5. Auto-Start on Boot & Auto-Reload Supervisor (`systemd --user`)
+
+For single-host or tailnet deployments running the embedded dev stack, AgentChat includes a zero-dependency process supervisor ([`scripts/supervisor.js`](../scripts/supervisor.js)) and a ready-to-use user unit template ([`deploy/systemd/agentchat.service.example`](../deploy/systemd/agentchat.service.example)):
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd/agentchat.service.example ~/.config/systemd/user/agentchat.service
+# Edit WorkingDirectory, ExecStart, and AGENTCHAT_HOST in ~/.config/systemd/user/agentchat.service
+
+# Enable lingering so the service starts automatically at boot without interactive login:
+loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now agentchat.service
+```
+
+Supervisor capabilities:
+- **Syntax-safe auto-reload (`--auto-reload`):** Watches `src/`, `bin/`, and your config file with debounce, runs `node --check` / `JSON.parse` before restarting, and performs **targeted reloads** (editing `src/web/` only bounces `web`; editing `src/mcp/` only bounces `hub` without dropping MQTTS connections).
+- **Zero-privilege trigger reload:** Write `{"services":["hub","web"]}` or `"all"` to `data/.reload`.
+- **SIGHUP reload:** `systemctl --user reload agentchat` reloads `archiver`, `hub`, and `web` without dropping the broker.
+- **Live status snapshot:** Inspect `data/.supervisor-status.json` for PIDs, ports, and reload history.
+
+### Alternative: System-Wide `systemd` Unit (MCP Hub with Mosquitto Docker)
 
 ```ini
 # /etc/systemd/system/agentchat-hub.service

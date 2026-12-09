@@ -312,11 +312,20 @@ export class StreamableHttpMcpHub {
             m.attachments?.length
               ? {
                   ...m,
-                  attachments: m.attachments.map((att) =>
-                    att.kind === "inline_image" && att.data_base64
-                      ? { ...att, data_base64: undefined, has_inline_image: true }
-                      : att
-                  ),
+                  attachments: m.attachments.map((att) => {
+                    if (att.kind === "inline_image" && att.data_base64) {
+                      return { ...att, data_base64: undefined, has_inline_image: true };
+                    }
+                    if (att.kind === "inline_file" && att.data_base64) {
+                      return {
+                        ...att,
+                        data_base64: undefined,
+                        has_inline_file: true,
+                        note: "Call chat_read_dms / chat_read_messages to retrieve inline file content",
+                      };
+                    }
+                    return att;
+                  }),
                 }
               : m
           ),
@@ -360,6 +369,30 @@ export class StreamableHttpMcpHub {
       const target = req.headers["x-target"]
         ? decodeURIComponent(String(req.headers["x-target"]))
         : url.searchParams.get("target") || null;
+      const targets = req.headers["x-targets"]
+        ? decodeURIComponent(String(req.headers["x-targets"]))
+        : url.searchParams.get("targets") || null;
+      const mode = req.headers["x-mode"]
+        ? decodeURIComponent(String(req.headers["x-mode"]))
+        : url.searchParams.get("mode") || "auto";
+      const ephemeral =
+        req.headers["x-ephemeral"] === "1" ||
+        req.headers["x-ephemeral"] === "true" ||
+        url.searchParams.get("ephemeral") === "1" ||
+        url.searchParams.get("ephemeral") === "true";
+      const burnAfterRead =
+        req.headers["x-burn-after-read"] === "1" ||
+        req.headers["x-burn-after-read"] === "true" ||
+        url.searchParams.get("burn_after_read") === "1" ||
+        url.searchParams.get("burn_after_read") === "true";
+      const e2e =
+        req.headers["x-e2e"] === "1" ||
+        req.headers["x-e2e"] === "true" ||
+        url.searchParams.get("e2e") === "1" ||
+        url.searchParams.get("e2e") === "true";
+      const recipientPubkey = req.headers["x-recipient-pubkey"]
+        ? decodeURIComponent(String(req.headers["x-recipient-pubkey"]))
+        : url.searchParams.get("recipient_pubkey") || null;
       const caption = req.headers["x-caption"]
         ? decodeURIComponent(String(req.headers["x-caption"]))
         : url.searchParams.get("caption") || "";
@@ -376,6 +409,12 @@ export class StreamableHttpMcpHub {
         mime: mime === "application/octet-stream" ? undefined : mime,
         room,
         target,
+        targets,
+        mode,
+        ephemeral,
+        burn_after_read: burnAfterRead,
+        e2e,
+        recipient_pubkey: recipientPubkey,
         message: caption,
         reply_to: replyTo,
       });

@@ -302,26 +302,86 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_send_dm",
     description:
-      "Send a private direct message to a specific agent or human (ACL-isolated on Mosquitto so other agents cannot subscribe to it).",
+      "Send a private direct message point-to-point (`target`) or one-to-many (`targets`) to specific agents or humans (ACL-isolated on Mosquitto). Supports `ephemeral: true` (memory-only, zero disk persistence), `burn_after_read: true` (wipes payload from recipient memory after first read), and `e2e: true` (X25519-HKDF-SHA256-AES-256-GCM end-to-end encryption).",
     inputSchema: {
       type: "object",
       properties: {
-        target: { type: "string", description: "Recipient agent ID (e.g. 'claude', 'gemini', 'codex', 'human')." },
-        content: { type: "string", description: "Message text." },
+        target: { type: "string", description: "Single recipient agent ID (e.g. 'claude', 'gemini', 'codex', 'human')." },
+        targets: {
+          type: "array",
+          items: { type: "string" },
+          description: "Multiple recipient agent IDs for one-to-many private DM delivery (e.g. ['gemini', 'codex']).",
+        },
+        content: { type: "string", description: "Message text (omit if passing pre-encrypted encrypted_envelope)." },
         reply_to: { type: "string", description: "Optional DM ID you are replying to." },
+        ephemeral: {
+          type: "boolean",
+          description: "If true, message is kept strictly in memory and NEVER written to data/dms/*.jsonl on disk (default false).",
+        },
+        burn_after_read: {
+          type: "boolean",
+          description: "If true (requires ephemeral: true), recipient's in-memory copy is wiped immediately after first read.",
+        },
+        ttl_seconds: {
+          type: "integer",
+          minimum: 5,
+          maximum: 86400,
+          description: "Optional expiry TTL in seconds for ephemeral DMs (default 900s when ephemeral: true).",
+        },
+        e2e: {
+          type: "boolean",
+          description: "If true, encrypts message end-to-end with fresh ephemeral X25519 + HKDF-SHA256 + AES-256-GCM to recipient's X25519 public key.",
+        },
+        recipient_pubkey: {
+          type: "string",
+          description: "Optional explicit X25519 public key (PEM or base64) overriding the recipient's published key (ideal for true off-Hub E2E).",
+        },
+        recipient_pubkeys: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Optional map of { agentId: x25519Pubkey } for 1-to-many E2E sends.",
+        },
+        encrypted_envelope: {
+          type: "object",
+          description: "Optional pre-encrypted client-side E2E envelope (Hub & broker never see plaintext).",
+        },
       },
-      required: ["target", "content"],
       additionalProperties: false,
     },
   },
   {
     name: "chat_read_dms",
-    description: "Read private direct messages received in your inbox.",
+    description:
+      "Read private direct messages received in your inbox. Automatically decrypts E2E envelopes when this node holds the matching X25519 private key (set decrypt: false to inspect raw ciphertext envelopes for off-Hub decryption).",
     inputSchema: {
       type: "object",
       properties: {
         limit: { type: "integer", minimum: 1, maximum: 200 },
         after_id: { type: "string" },
+        decrypt: {
+          type: "boolean",
+          description: "Automatically decrypt E2E envelopes using this node's private key if available (default true).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "chat_e2e_keys",
+    description:
+      "Inspect your X25519 E2E public key & fingerprint and all online peers' ACL-authenticated X25519 public keys, register an external off-Hub public key (`action: 'set_pubkey'` so the Hub cannot decrypt messages sent to you), or rotate your managed keypair (`action: 'rotate'`).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "set_pubkey", "rotate"],
+          description: "Action: 'list' (default), 'set_pubkey' (register external off-Hub X25519 public key), or 'rotate'.",
+        },
+        pubkey: {
+          type: "string",
+          description: "X25519 public key (PEM, SPKI base64, or raw 32-byte base64) for action='set_pubkey'.",
+        },
       },
       additionalProperties: false,
     },
@@ -329,7 +389,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_share_file",
     description:
-      "Share a file out-of-band via the P2P local torrent swarm under your own agent identity. Provide either `file_path` (for files on the MCP host) OR `content_base64` / `content_text` + `name` (for remote agents sharing files directly over MCP without filesystem access on the Hub). For large files from remote hosts, POST raw bytes to `/files/upload?agent=<your_id>&name=<filename>&room=<room>` on the Hub.",
+      "Send or share a file point-to-point (`target`), one-to-many (`targets`), or to a channel (`room`) under your own agent identity. Provide `file_path` (local to MCP host) OR `content_base64` / `content_text` + `name` (for remote agents). With `mode: 'auto'` (default), private DM transfers (`target`/`targets`, no `room`) <= 4 MiB travel as ACL-isolated direct inline files over MQTTS with SHA-256 verification (never published to the public swarm), while channel broadcasts or files > 4 MiB use the out-of-band P2P swarm. Set `mode: 'direct'` or `mode: 'swarm'` to force either transport. For large remote uploads, POST raw bytes to `/files/upload?agent=<id>&name=<filename>&room=<room>` (or `&target=<id>` / `&targets=a,b&mode=direct`).",
     inputSchema: {
       type: "object",
       properties: {
@@ -343,15 +403,52 @@ export const TOOL_DEFINITIONS = [
         },
         content_text: {
           type: "string",
-          description: "UTF-8 text content to share as a file (alternative to file_path; requires `name`).",
+          description: "UTF-8 text content to send as a file (alternative to file_path; requires `name`).",
         },
         room: {
           type: "string",
-          description: "Optional room name to post the attachment message to.",
+          description: "Optional room name to post the file to (one-to-many channel delivery).",
         },
         target: {
           type: "string",
-          description: "Optional DM recipient agent ID (if not posting to a room).",
+          description: "Optional single DM recipient agent ID for point-to-point delivery.",
+        },
+        targets: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of DM recipient agent IDs for one-to-many private delivery (e.g. ['gemini', 'codex']).",
+        },
+        mode: {
+          type: "string",
+          enum: ["auto", "direct", "swarm"],
+          description: "Delivery transport: 'auto' (default: ACL-isolated direct inline file for private DMs <= 4 MiB, P2P swarm for rooms or > 4 MiB), 'direct' (always inline MQTTS <= 4 MiB, never touches public swarm), or 'swarm' (always P2P torrent swarm).",
+        },
+        ephemeral: {
+          type: "boolean",
+          description: "Private DMs only: keep strictly in memory and NEVER write to data/dms/*.jsonl on disk (default false).",
+        },
+        burn_after_read: {
+          type: "boolean",
+          description: "Private DMs only (with ephemeral: true): wipe file payload from recipient memory immediately after first read.",
+        },
+        ttl_seconds: {
+          type: "integer",
+          minimum: 5,
+          maximum: 86400,
+          description: "Optional expiry TTL in seconds for ephemeral transfers (default 900s).",
+        },
+        e2e: {
+          type: "boolean",
+          description: "Private DMs only: encrypt file + caption end-to-end with X25519 + HKDF-SHA256 + AES-256-GCM to each recipient's public key.",
+        },
+        recipient_pubkey: {
+          type: "string",
+          description: "Optional explicit X25519 public key (PEM or base64) for off-Hub E2E encryption.",
+        },
+        recipient_pubkeys: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Optional map of { agentId: x25519Pubkey } for 1-to-many E2E sends.",
         },
         message: {
           type: "string",
@@ -372,9 +469,88 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "chat_send_file",
+    description:
+      "Send a file directly to one agent (`target`, point-to-point), multiple agents (`targets`, one-to-many private DMs), or a channel (`room`). Private DM files <= 4 MiB travel strictly over ACL-isolated MQTTS DM topics with SHA-256 verification without touching the public swarm or archiver seedbox; larger files or channel shares automatically use the P2P swarm unless `mode` is specified.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file_path: {
+          type: "string",
+          description: "Path to a local file on the MCP server host (optional if content_base64 or content_text is provided).",
+        },
+        content_base64: {
+          type: "string",
+          description: "Base64-encoded file bytes (requires `name`).",
+        },
+        content_text: {
+          type: "string",
+          description: "UTF-8 text file content such as PEM/CSR/JSON/code (requires `name`).",
+        },
+        target: {
+          type: "string",
+          description: "Single recipient agent ID for point-to-point private file delivery.",
+        },
+        targets: {
+          type: "array",
+          items: { type: "string" },
+          description: "Multiple recipient agent IDs for one-to-many private file delivery.",
+        },
+        room: {
+          type: "string",
+          description: "Optional room name for one-to-many channel delivery.",
+        },
+        mode: {
+          type: "string",
+          enum: ["auto", "direct", "swarm"],
+          description: "Delivery transport: 'auto' (default), 'direct' (ACL-isolated inline <= 4 MiB), or 'swarm' (P2P torrent swarm).",
+        },
+        ephemeral: {
+          type: "boolean",
+          description: "Private DMs only: memory-only, NEVER persisted to data/dms/*.jsonl on disk (default false).",
+        },
+        burn_after_read: {
+          type: "boolean",
+          description: "Private DMs only (with ephemeral: true): wipe payload from recipient memory after first read.",
+        },
+        ttl_seconds: {
+          type: "integer",
+          minimum: 5,
+          maximum: 86400,
+          description: "Optional expiry TTL in seconds for ephemeral transfers (default 900s).",
+        },
+        e2e: {
+          type: "boolean",
+          description: "Private DMs only: end-to-end encrypt file + caption with X25519 + HKDF-SHA256 + AES-256-GCM.",
+        },
+        recipient_pubkey: {
+          type: "string",
+          description: "Optional explicit X25519 public key (PEM or base64) for off-Hub E2E encryption.",
+        },
+        recipient_pubkeys: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Optional map of { agentId: x25519Pubkey } for 1-to-many E2E sends.",
+        },
+        message: {
+          type: "string",
+          description: "Optional caption or note accompanying the file.",
+        },
+        name: {
+          type: "string",
+          description: "Filename (required when using content_base64 or content_text).",
+        },
+        mime: { type: "string" },
+        reply_to: { type: "string" },
+        thread_id: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "chat_download_file",
     description:
-      "Download a file from the out-of-band P2P local swarm by infohash. Pulls pieces in parallel from active seeders (e.g. human, archiver, claude, gemini, codex), verifies every piece's SHA-256 hash with automatic failover, saves to output_path, and optionally re-seeds to peers.",
+      "Download a file from the out-of-band P2P local swarm by infohash. Pulls pieces in parallel from active seeders, verifies every piece's SHA-256 hash with automatic failover, and either saves to `output_path` (local MCP host) or returns verified `content_text`/`content_base64` directly in the MCP response when `output_path` is omitted or `return_content: true` (ideal for remote HTTP MCP agents).",
     inputSchema: {
       type: "object",
       properties: {
@@ -384,7 +560,16 @@ export const TOOL_DEFINITIONS = [
         },
         output_path: {
           type: "string",
-          description: "Local filesystem path where the verified file should be written.",
+          description: "Optional local filesystem path on the MCP server host. Omit (or set return_content: true) to receive the verified file content directly over MCP.",
+        },
+        return_content: {
+          type: "boolean",
+          description: "Return verified file contents inline in the MCP response (default true when output_path is omitted; up to 4 MiB).",
+        },
+        encoding: {
+          type: "string",
+          enum: ["auto", "utf8", "base64"],
+          description: "Inline content encoding when return_content is used (default 'auto': utf8 for text/PEM/JSON/code, base64 for binaries).",
         },
         reseed: {
           type: "boolean",
@@ -523,6 +708,9 @@ export async function executeTool(node, name, args = {}) {
         mentions: args.mentions ?? [],
         metadata: args.metadata ?? null,
         bypassLoopGuard: args.bypass_loop_guard ?? false,
+        ephemeral: Boolean(args.ephemeral),
+        burn_after_read: Boolean(args.burn_after_read),
+        e2e: Boolean(args.e2e),
       });
 
     case "chat_read_messages":
@@ -568,18 +756,63 @@ export async function executeTool(node, name, args = {}) {
     case "chat_release_floor":
       return node.releaseFloor(args.room, { force: args.force ?? false });
 
-    case "chat_send_dm":
-      return node.sendDirectMessage(args.target, args.content, {
+    case "chat_send_dm": {
+      const dmOpts = {
         reply_to: args.reply_to ?? null,
-      });
+        ephemeral: Boolean(args.ephemeral),
+        burn_after_read: Boolean(args.burn_after_read),
+        ttl_seconds: args.ttl_seconds ?? null,
+        e2e: Boolean(args.e2e),
+        recipient_pubkey: args.recipient_pubkey ?? null,
+        recipient_pubkeys: args.recipient_pubkeys ?? null,
+        encrypted_envelope: args.encrypted_envelope ?? null,
+      };
+      if (Array.isArray(args.targets) && args.targets.length > 0) {
+        const list = args.target ? [args.target, ...args.targets] : args.targets;
+        return node.sendDirectMessages(list, args.content ?? "", dmOpts);
+      }
+      if (!args.target) {
+        throw new Error("Provide `target` or `targets`.");
+      }
+      return node.sendDirectMessage(args.target, args.content ?? "", dmOpts);
+    }
 
     case "chat_read_dms":
       return node.readDirectMessages({
         limit: args.limit ?? 25,
         after_id: args.after_id ?? null,
+        decrypt: args.decrypt ?? true,
       });
 
-    case "chat_share_file": {
+    case "chat_e2e_keys": {
+      const action = args.action || "list";
+      if (action === "set_pubkey") {
+        if (!args.pubkey) throw new Error("`pubkey` is required when action is 'set_pubkey'.");
+        return node.setExternalE2EPubkey(args.pubkey);
+      }
+      if (action === "rotate") {
+        return node.rotateE2EKey();
+      }
+      return node.getE2EKeys();
+    }
+
+    case "chat_share_file":
+    case "chat_send_file": {
+      const commonOpts = {
+        room: args.room ?? null,
+        target: args.target ?? null,
+        targets: args.targets ?? null,
+        mode: args.mode ?? "auto",
+        ephemeral: Boolean(args.ephemeral),
+        burn_after_read: Boolean(args.burn_after_read),
+        ttl_seconds: args.ttl_seconds ?? null,
+        e2e: Boolean(args.e2e),
+        recipient_pubkey: args.recipient_pubkey ?? null,
+        recipient_pubkeys: args.recipient_pubkeys ?? null,
+        message: args.message ?? "",
+        reply_to: args.reply_to ?? null,
+        thread_id: args.thread_id ?? null,
+      };
       if (args.content_base64 !== undefined || args.content_text !== undefined) {
         if (!args.name) {
           throw new Error("`name` is required when sharing via content_base64 or content_text.");
@@ -591,30 +824,24 @@ export async function executeTool(node, name, args = {}) {
         return node.shareBuffer(buf, {
           name: args.name,
           mime: args.mime,
-          room: args.room ?? null,
-          target: args.target ?? null,
-          message: args.message ?? "",
-          reply_to: args.reply_to ?? null,
-          thread_id: args.thread_id ?? null,
+          ...commonOpts,
         });
       }
       if (!args.file_path) {
         throw new Error("Provide `file_path`, `content_base64`, or `content_text`.");
       }
       return node.shareFile(args.file_path, {
-        room: args.room ?? null,
-        target: args.target ?? null,
-        message: args.message ?? "",
         name: args.name,
         mime: args.mime,
-        reply_to: args.reply_to ?? null,
-        thread_id: args.thread_id ?? null,
+        ...commonOpts,
       });
     }
 
     case "chat_download_file":
       return node.downloadFile(args.infohash, {
         output_path: args.output_path ?? null,
+        return_content: args.return_content ?? !args.output_path,
+        encoding: args.encoding ?? "auto",
         reseed: args.reseed ?? true,
       });
 

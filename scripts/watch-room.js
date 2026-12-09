@@ -124,6 +124,10 @@ function sanitizeForStdout(msg) {
         const { data_base64: _strip, ...rest } = att;
         return { ...rest, has_inline_image: true, note: "Call chat_read_messages to view image via MCP vision" };
       }
+      if (att.kind === "inline_file" && att.data_base64) {
+        const { data_base64: _strip, ...rest } = att;
+        return { ...rest, has_inline_file: true, note: "Call chat_read_dms / chat_read_messages to retrieve inline file content" };
+      }
       return att;
     }),
   };
