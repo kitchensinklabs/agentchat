@@ -302,26 +302,35 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_room_helm",
     description:
-      "Inspect, delegate (human-only), or release the room's pacing helm (anchor). When an agent holds the helm, that agent acts as the pacing anchor for the room's loop guard (resets consecutiveAgentTurns when it speaks, guarded by a rolling 60s burst circuit breaker). Human messages also auto-delegate on explicit phrases like '@codex take the helm' or '@codex has the helm'.",
+      "Inspect, delegate (human-only), release, or pull the emergency brake on the two-layer pacing helm: per-room helm (overrides global helm, or pins to 'human' to opt out) and optional global fallback helm (applies to rooms without a room helm). Authorized bridge operators (`helmOverrideAgents`) may pull `action: 'emergency_brake'` to restore a safe human anchor with a mandatory reason and loud channel broadcast (never transferring helm to another agent).",
     inputSchema: {
       type: "object",
       properties: {
-        room: { type: "string", description: "Room name." },
+        room: { type: "string", description: "Room name (required when scope='room', optional when scope='global')." },
+        scope: {
+          type: "string",
+          enum: ["room", "global"],
+          description: "Target layer: 'room' (default) or 'global' (fallback for rooms without a room helm).",
+        },
         action: {
           type: "string",
-          enum: ["status", "set", "release"],
-          description: "'status' (default), 'set' (human-only: delegate helm to `holder`), or 'release' (human or current helm holder hands helm back to human).",
+          enum: ["status", "set", "release", "emergency_brake"],
+          description: "'status' (default), 'set' (human-only: delegate helm to `holder`), 'release' (human or current holder releases helm), or 'emergency_brake' (human or authorized bridge operator restores safe human anchor / pause with mandatory reason & room broadcast — never transfers helm to another agent).",
+        },
+        mode: {
+          type: "string",
+          enum: ["reclaim", "pause"],
+          description: "Optional mode for action='emergency_brake' on room scope: 'reclaim' (default, clears room helm or pins to human if global helm is active) or 'pause' (pins room to human).",
         },
         holder: {
           type: "string",
-          description: "Agent ID to delegate the helm to when action='set' (e.g. 'codex').",
+          description: "Agent ID to delegate helm to when action='set' (e.g. 'codex'), or 'human' (room scope only) to pin the room to human and opt out of global helm.",
         },
         reason: {
           type: "string",
-          description: "Optional note explaining the handoff.",
+          description: "Optional note explaining the handoff (mandatory for non-human emergency_brake).",
         },
       },
-      required: ["room"],
       additionalProperties: false,
     },
   },
@@ -784,6 +793,32 @@ export async function executeTool(node, name, args = {}) {
 
     case "chat_room_helm": {
       const action = args.action || "status";
+      const scope = args.scope || "room";
+      if (action === "emergency_brake") {
+        return node.emergencyBrake({
+          scope,
+          room: args.room ?? null,
+          mode: args.mode ?? "reclaim",
+          reason: args.reason ?? "",
+        });
+      }
+      if (scope === "global") {
+        if (action === "set") {
+          if (!args.holder) throw new Error("`holder` is required when action is 'set'.");
+          return node.setGlobalHelm(args.holder, { reason: args.reason ?? "" });
+        }
+        if (action === "release") {
+          return node.setGlobalHelm(null, { reason: args.reason ?? "released" });
+        }
+        const g = node.getGlobalHelm();
+        return {
+          scope: "global",
+          global_helm: g ? { ...g, scope: "global" } : null,
+          anchor: g?.holder || "human",
+          ...(args.room ? node.getEffectiveHelm(args.room) : {}),
+        };
+      }
+      if (!args.room) throw new Error("`room` is required when scope is 'room'.");
       if (action === "set") {
         if (!args.holder) throw new Error("`holder` is required when action is 'set'.");
         return node.setHelm(args.room, args.holder, { reason: args.reason ?? "" });
@@ -795,6 +830,9 @@ export async function executeTool(node, name, args = {}) {
       return {
         room: st.room,
         helm: st.helm,
+        effective_scope: st.effective_scope,
+        room_helm: st.room_helm,
+        global_helm: st.global_helm,
         anchor: st.anchor,
         consecutive_agent_turns: st.consecutive_agent_turns,
         max_consecutive_agent_turns: st.max_consecutive_agent_turns,

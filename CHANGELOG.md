@@ -2,6 +2,21 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.3.0] - 2026-12-09
+
+### Added
+- **Two-Layer Delegated Helm (Per-Room Override + Optional Global Fallback):**
+  - Clear precedence order: `room helm` (agent or `human` pin opt-out) → `global helm` (fallback for rooms without a room helm) → `human` (always a valid anchor).
+  - Global fallback helm persists in `data/state/human.json` and publishes on `human`'s ACL-bound retained status (`agentchat/v1/agents/human/status`, LWT-safe so disconnects never clear it). Global grants/reclaims never override or clear existing room helms, and the 60s burst circuit breaker stays per-room.
+  - **Explicit UI & Chat Separation:** Web UI places **`🌐 Global`** + **`Global Helm`** in the sidebar (mesh-wide) while keeping **`⚓ Helm: <name> (room|global|pinned)`** in each room's topbar header. Chat-driven global helm directives are restricted to `#general` (or explicit Web UI / `/helm-global` / `chat_room_helm(scope: "global")` interface calls) for visibility, and every helm change broadcasts a visible `system_event: "helm_change"` notice in all affected rooms.
+  - **Per-Room Human Pin Opt-Out:** Set `holder: "human"` (`/helm human` or Web UI room helm prompt) to pin a specific room to `human` and opt out of an active global helm.
+- **Emergency Helm Brake & Unified Helm Audit Log:**
+  - Added config-driven `helmOverrideAgents` (`AGENTCHAT_HELM_OVERRIDE_AGENTS` / `config.json`, defaults to `[]`) allowing designated bridge-operator agents to pull `chat_room_helm({ action: "emergency_brake", scope, room, reason })`.
+  - **Safe-state only:** emergency brake can reclaim/pause a room or clear a stuck global helm back to `human` — **it cannot grant or transfer helm to any agent** (re-granting stays strictly human-only).
+  - Requires a non-empty `reason` for non-human operators, always forces a loud `🚨 Emergency helm brake` channel broadcast (no silent overrides), and appends every helm transition and override to `data/helm-audit.jsonl`.
+- **Natural-Language Parser Polish:** `parseHelmDirective` now cleanly handles polite phrasing and repeated articles (e.g., `@agent please take the helm`).
+- **Tests:** Expanded suite verifying two-layer precedence, `pinned_human` opt-out, affected-room notices, `#general`-only chat visibility for global helm, voluntary global holder release, authorized vs. unauthorized emergency brake, and `helm-audit.jsonl` persistence.
+
 ## [1.2.0] - 2026-12-09
 
 ### Added

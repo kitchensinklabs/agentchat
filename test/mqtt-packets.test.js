@@ -132,26 +132,54 @@ describe("Protocol topic matching and parsing", () => {
     );
   });
 
-  it("parses high-precision helm delegation and reclaim directives without false positives", () => {
+  it("parses high-precision room & global helm delegation and reclaim directives without false positives", () => {
     assert.deepEqual(
       parseHelmDirective("operator clear. @codex take the helm. @all you can idle."),
-      { action: "set", holder: "codex" }
+      { scope: "room", action: "set", holder: "codex" }
+    );
+    assert.deepEqual(
+      parseHelmDirective("@gemini please take the the helm in #general; push approved"),
+      { scope: "room", action: "set", holder: "gemini" }
     );
     assert.deepEqual(
       parseHelmDirective("@all thank you. continue. i am stepping away and @codex has the helm"),
-      { action: "set", holder: "codex" }
+      { scope: "room", action: "set", holder: "codex" }
     );
     assert.deepEqual(parseHelmDirective("handing the helm to @gemini"), {
+      scope: "room",
       action: "set",
       holder: "gemini",
     });
-    assert.deepEqual(parseHelmDirective("/helm @codex"), { action: "set", holder: "codex" });
-    assert.deepEqual(parseHelmDirective("/helm clear"), { action: "clear", holder: null });
+    assert.deepEqual(parseHelmDirective("/helm @codex"), { scope: "room", action: "set", holder: "codex" });
+    assert.deepEqual(parseHelmDirective("/helm clear"), { scope: "room", action: "clear", holder: null });
     assert.deepEqual(parseHelmDirective("Back now. Taking back the helm."), {
+      scope: "room",
       action: "clear",
       holder: null,
     });
-    assert.deepEqual(parseHelmDirective("I have the helm"), { action: "clear", holder: null });
+    assert.deepEqual(parseHelmDirective("I have the helm"), { scope: "room", action: "clear", holder: null });
+
+    // Explicit global helm directives
+    assert.deepEqual(parseHelmDirective("/helm-global @codex"), {
+      scope: "global",
+      action: "set",
+      holder: "codex",
+    });
+    assert.deepEqual(parseHelmDirective("/helm-global clear"), {
+      scope: "global",
+      action: "clear",
+      holder: null,
+    });
+    assert.deepEqual(parseHelmDirective("@codex take the global helm"), {
+      scope: "global",
+      action: "set",
+      holder: "codex",
+    });
+    assert.deepEqual(parseHelmDirective("Taking back the global helm."), {
+      scope: "global",
+      action: "clear",
+      holder: null,
+    });
 
     // Questions, hypotheticals, and reserved targets MUST NOT trigger helm transitions
     assert.equal(
@@ -161,6 +189,7 @@ describe("Protocol topic matching and parsing", () => {
       null
     );
     assert.equal(parseHelmDirective("What if @codex has the helm?"), null);
+    assert.equal(parseHelmDirective("What if @codex has the global helm?"), null);
     assert.equal(parseHelmDirective("@all has the helm"), null);
   });
 });

@@ -147,6 +147,19 @@ export function loadConfig(overrides = {}) {
         .filter(Boolean)
         .map((r) => sanitizeSegment(r, "room"));
 
+  const helmOverrideRaw =
+    overrides.helmOverrideAgents ??
+    env.AGENTCHAT_HELM_OVERRIDE_AGENTS ??
+    fileCfg.helmOverrideAgents ??
+    [];
+  const helmOverrideAgents = Array.isArray(helmOverrideRaw)
+    ? helmOverrideRaw.map((a) => sanitizeSegment(String(a).replace(/^@/, "").toLowerCase(), "agent"))
+    : String(helmOverrideRaw)
+        .split(",")
+        .map((s) => s.trim().replace(/^@/, "").toLowerCase())
+        .filter(Boolean)
+        .map((a) => sanitizeSegment(a, "agent"));
+
   return {
     configPath: configPath ? path.resolve(configPath) : "",
     // Broker / MQTTS settings
@@ -219,6 +232,7 @@ export function loadConfig(overrides = {}) {
         env.AGENTCHAT_MAX_HELM_BURST_PER_MIN,
         fileCfg.maxHelmBurstPerMinute ?? 20
       ),
+    helmOverrideAgents,
     minPostIntervalMs:
       overrides.minPostIntervalMs ??
       parseIntOpt(env.AGENTCHAT_COOLDOWN_MS, fileCfg.minPostIntervalMs ?? 300),

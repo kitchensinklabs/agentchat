@@ -112,14 +112,25 @@ export async function runInteractiveChat(config, initialRoom = "general", logger
       if (text.startsWith("/nick ")) {
         await node.setDisplayName(text.slice(6).trim());
         console.log(`${COLORS.dim}Nickname changed to ${node.agent.displayName}${COLORS.reset}`);
-      } else if (text === "/helm" || text.startsWith("/helm ")) {
-        const arg = text.slice(5).trim().replace(/^@/, "").toLowerCase();
+      } else if (text === "/helm-global" || text.startsWith("/helm-global ")) {
+        const arg = text.slice(12).trim().replace(/^@/, "").toLowerCase();
         const holder = !arg || ["clear", "off", "none", "me", "human", "reclaim", "release", "reset"].includes(arg)
           ? null
           : arg;
+        const res = await node.setGlobalHelm(holder, { reason: "CLI /helm-global" });
+        console.log(
+          `${COLORS.dim}Global fallback helm set to ${res.global_helm ? `@${res.global_helm.holder}` : "human"}${COLORS.reset}`
+        );
+      } else if (text === "/helm" || text.startsWith("/helm ")) {
+        const arg = text.slice(5).trim().replace(/^@/, "").toLowerCase();
+        const holder = !arg || ["clear", "off", "none", "inherit", "release", "reset"].includes(arg)
+          ? null
+          : ["me", "human", "pin"].includes(arg)
+            ? "human"
+            : arg;
         const res = await node.setHelm(currentRoom, holder, { reason: "CLI /helm" });
         console.log(
-          `${COLORS.dim}Helm for #${currentRoom} set to ${res.helm ? `@${res.helm.holder}` : "human"}${COLORS.reset}`
+          `${COLORS.dim}Room helm for #${currentRoom}: effective=${res.anchor} (${res.effective_scope})${COLORS.reset}`
         );
       } else if (text === "/who") {
         const status = node.getRoomStatus(currentRoom);

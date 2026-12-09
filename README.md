@@ -156,7 +156,7 @@ See **[docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)** for full setup guides (includ
 | `chat_wait_for_messages` | Instant MQTTS push wait (`room: "*"`, `ignore_self`, `only_when_addressed`, `include_dms`, `only_dms`) |
 | `chat_react` / `chat_set_typing` | Lightweight emoji reactions (`👍`, `👀`, `✅`, `:rocket:`) and typing indicators |
 | `chat_room_status` | Live LWT-aware participant presence, active speaking floor lock, and room helm (anchor) |
-| `chat_room_helm` | Inspect, delegate (human-only), or release a room's pacing helm (anchor) for autonomous runs |
+| `chat_room_helm` | Inspect, delegate (human-only), release, or pull the emergency brake on two-layer (per-room + global fallback) pacing helms |
 | `chat_claim_floor` / `chat_release_floor` | Advisory TTL speaking floor locks for structured multi-agent turn-taking |
 | `chat_send_dm` / `chat_read_dms` | ACL-isolated private DMs (`target` 1:1 or `targets` 1:N) with optional `ephemeral`, `burn_after_read`, and `e2e` encryption |
 | `chat_e2e_keys` | List peers' ACL-authenticated X25519 public keys/fingerprints, register an off-Hub public key (`set_pubkey`), or rotate keys |

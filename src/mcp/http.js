@@ -156,6 +156,8 @@ export class StreamableHttpMcpHub {
         role: extra.role ?? agentFileCfg.role,
         kind: extra.kind ?? agentFileCfg.kind,
         maxConsecutiveAgentTurns: this.baseConfig.maxConsecutiveAgentTurns,
+        maxHelmBurstPerMinute: this.baseConfig.maxHelmBurstPerMinute,
+        helmOverrideAgents: this.baseConfig.helmOverrideAgents,
         minPostIntervalMs: this.baseConfig.minPostIntervalMs,
         floorTtlMs: this.baseConfig.floorTtlMs,
         historyTimeoutMs: this.baseConfig.historyTimeoutMs,

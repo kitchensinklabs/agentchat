@@ -38,7 +38,7 @@ function isTextLikeFile(mime, name) {
 }
 
 /**
- * Core MQTTS participant node for an AI agent (e.g., Claude, Gemini, Codex) or human.
+ * Core MQTTS participant node for an AI agent (Claude, Gemini, Codex, etc.) or human.
  * Manages MQTT connection, LWT presence, room subscriptions, message buffers,
  * per-room read cursors, archiver history RPC, floor locks, and loop guard.
  */
@@ -99,8 +99,10 @@ export class AgentChatNode extends EventEmitter {
     this.roomReactions = new Map();
     /** @type {Map<string, string>} room -> lastSeenMessageId */
     this.readCursors = new Map();
-    /** @type {Map<string, any>} room -> active delegated helm record */
+    /** @type {Map<string, any>} room -> active per-room delegated helm record */
     this.roomHelm = new Map();
+    /** @type {any|null} global fallback helm record (ACL-bound to human's agent status topic) */
+    this.globalHelm = null;
     /** @type {Map<string, number[]>} room -> rolling 60s timestamps of delegated helm posts */
     this.helmBurstTimestamps = new Map();
     /** @type {Map<string, number>} room -> consecutive non-anchor agent turns */
@@ -194,12 +196,16 @@ export class AgentChatNode extends EventEmitter {
           }
         }
       }
+      if (data.globalHelm?.holder && data.globalHelm.granted_by_kind === "human" && !this.globalHelm) {
+        this.globalHelm = data.globalHelm;
+      }
       return {
         joinedRooms: Array.isArray(data.joinedRooms) ? data.joinedRooms : [],
         roomHelms: data.roomHelms && typeof data.roomHelms === "object" ? data.roomHelms : {},
+        globalHelm: data.globalHelm || null,
       };
     } catch {
-      return { joinedRooms: [], roomHelms: {} };
+      return { joinedRooms: [], roomHelms: {}, globalHelm: null };
     }
   }
 
@@ -214,7 +220,10 @@ export class AgentChatNode extends EventEmitter {
         readCursors: Object.fromEntries(this.readCursors.entries()),
         lastSeenDmId: this.lastSeenDmId || "",
         ...(this.agent.kind === "human"
-          ? { roomHelms: Object.fromEntries(this.roomHelm.entries()) }
+          ? {
+              roomHelms: Object.fromEntries(this.roomHelm.entries()),
+              globalHelm: this.globalHelm || null,
+            }
           : {}),
         updated_at: new Date().toISOString(),
       };
@@ -286,17 +295,22 @@ export class AgentChatNode extends EventEmitter {
     for (const room of roomsToJoin) {
       await this.joinRoom(room, { announce: false });
     }
-    // If human node holds persisted room helm delegations, re-publish retained room meta
-    // so delegated helms survive full broker restarts cleanly.
-    if (this.agent.kind === "human" && this.roomHelm.size > 0) {
-      for (const [room, helm] of this.roomHelm.entries()) {
-        if (helm?.holder && helm.granted_by_kind === "human") {
-          const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
-          const updatedMeta = { ...existing, room, helm };
-          this.roomMeta.set(room, updatedMeta);
-          await this.mqtt
-            .publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true })
-            .catch(() => {});
+    // If human node holds persisted room/global helm delegations, re-publish them so
+    // delegated helms survive full broker restarts cleanly.
+    if (this.agent.kind === "human") {
+      if (this.globalHelm?.holder && this.globalHelm.granted_by_kind === "human") {
+        await this._publishOnlineStatus().catch(() => {});
+      }
+      if (this.roomHelm.size > 0) {
+        for (const [room, helm] of this.roomHelm.entries()) {
+          if (helm?.holder && helm.granted_by_kind === "human") {
+            const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
+            const updatedMeta = { ...existing, room, helm };
+            this.roomMeta.set(room, updatedMeta);
+            await this.mqtt
+              .publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true })
+              .catch(() => {});
+          }
         }
       }
     }
@@ -326,6 +340,7 @@ export class AgentChatNode extends EventEmitter {
             kind: this.agent.kind,
             status: "offline",
             reason: "clean_disconnect",
+            ...(this.agent.kind === "human" ? { global_helm: this.globalHelm || null } : {}),
             ts: new Date().toISOString(),
           },
           { qos: 1, retain: true }
@@ -357,6 +372,7 @@ export class AgentChatNode extends EventEmitter {
         e2e_pubkey: this.e2e?.publicKeyB64 || null,
         e2e_key_fp: this.e2e?.fingerprint || null,
         e2e_external: Boolean(this.e2e?.external),
+        ...(this.agent.kind === "human" ? { global_helm: this.globalHelm || null } : {}),
         ts: new Date().toISOString(),
       },
       { qos: 1, retain: true }
@@ -455,6 +471,27 @@ export class AgentChatNode extends EventEmitter {
       case "agent_status": {
         this.globalAgents.set(parsed.agent, { ...data, agent: parsed.agent });
         this.emit("agentStatus", { ...data, agent: parsed.agent });
+        // Cryptographically ACL-bound global helm (only CN=human can write agents/human/status).
+        // LWT offline payloads omit `global_helm`, so an LWT disconnect never wipes an active global helm.
+        if (
+          (parsed.agent === "human" || data.kind === "human") &&
+          Object.prototype.hasOwnProperty.call(data, "global_helm")
+        ) {
+          const next =
+            data.global_helm &&
+            data.global_helm.holder &&
+            data.global_helm.granted_by_kind === "human"
+              ? data.global_helm
+              : null;
+          const prev = this.globalHelm;
+          this.globalHelm = next;
+          if ((prev?.holder || null) !== (next?.holder || null) || prev?.granted_at !== next?.granted_at) {
+            for (const r of this.joinedRooms) {
+              if (!this.getRoomHelm(r)) this.consecutiveAgentTurns.set(r, 0);
+            }
+            this.emit("helm", { scope: "global", room: null, global_helm: next, helm: next });
+          }
+        }
         break;
       }
 
@@ -526,6 +563,7 @@ export class AgentChatNode extends EventEmitter {
         if (!msg.id) msg.id = generateMessageId();
         const inserted = this._storeRoomMessage(parsed.room, msg);
         if (inserted) {
+          this._maybeApplyGlobalHelmReleaseNotice(msg);
           this._maybeApplyHumanHelmDirective(parsed.room, msg);
           this._recordTurn(parsed.room, msg);
           // Clear typing state for sender
@@ -577,19 +615,165 @@ export class AgentChatNode extends EventEmitter {
     }
   }
 
+  isEmergencyBrakeOperator(agentId = this.agent.id) {
+    if (agentId === this.agent.id && this.agent.kind === "human") return true;
+    const list = Array.isArray(this.config.helmOverrideAgents) ? this.config.helmOverrideAgents : [];
+    return list.includes(String(agentId || "").toLowerCase());
+  }
+
+  _auditHelmEvent(entry) {
+    const record = {
+      ts: new Date().toISOString(),
+      ...entry,
+    };
+    if (!this.helmAuditLog) this.helmAuditLog = [];
+    this.helmAuditLog.push(record);
+    if (this.helmAuditLog.length > 200) this.helmAuditLog.shift();
+    if (this.config.dataDir) {
+      try {
+        fs.mkdirSync(this.config.dataDir, { recursive: true });
+        fs.appendFileSync(
+          path.join(this.config.dataDir, "helm-audit.jsonl"),
+          JSON.stringify(record) + "\n"
+        );
+      } catch {
+        // non-fatal if read-only
+      }
+    }
+    return record;
+  }
+
   getRoomHelm(roomInput) {
     const room = sanitizeSegment(roomInput, "room");
     const h = this.roomHelm.get(room) || this.roomMeta.get(room)?.helm || null;
+    if (!h || !h.holder) return null;
+    if (h.granted_by_kind === "human") return h;
+    // Emergency-brake operator can pin a room to human (safe-state pause only — never delegate to an agent)
+    if (
+      h.pinned_human === true &&
+      h.holder === "human" &&
+      h.emergency_override === true &&
+      this.isEmergencyBrakeOperator(h.granted_by)
+    ) {
+      return h;
+    }
+    return null;
+  }
+
+  getGlobalHelm() {
+    const h = this.globalHelm;
     if (h && h.holder && h.granted_by_kind === "human") {
       return h;
     }
     return null;
   }
 
+  _formatHelmView(helm, scope, presenceMap = null) {
+    if (!helm || !helm.holder) return null;
+    return {
+      ...helm,
+      scope,
+      display_name:
+        this.globalAgents.get(helm.holder)?.display_name ||
+        presenceMap?.get(helm.holder)?.display_name ||
+        helm.holder,
+      online: this.globalAgents.has(helm.holder)
+        ? this.globalAgents.get(helm.holder)?.status === "online"
+        : true,
+    };
+  }
+
+  /**
+   * Resolve the two-layer helm for a room:
+   *   1. Room's own helm (overrides global helm in this room)
+   *   2. Global helm (fallback when room has no helm of its own)
+   *   3. Human (default anchor)
+   */
+  getEffectiveHelm(roomInput, presenceMap = null) {
+    const room = sanitizeSegment(roomInput, "room");
+    const rawRoom = this.getRoomHelm(room);
+    const globalHelm = this._formatHelmView(this.getGlobalHelm(), "global", presenceMap);
+    if (rawRoom) {
+      if (rawRoom.pinned_human || rawRoom.holder === "human") {
+        return {
+          room,
+          effective_helm: null,
+          effective_scope: "human_pinned",
+          anchor: "human",
+          room_helm: { ...rawRoom, scope: "room", pinned_human: true },
+          global_helm: globalHelm,
+        };
+      }
+      const roomHelm = this._formatHelmView(rawRoom, "room", presenceMap);
+      return {
+        room,
+        effective_helm: roomHelm,
+        effective_scope: "room",
+        anchor: roomHelm.holder,
+        room_helm: roomHelm,
+        global_helm: globalHelm,
+      };
+    }
+    if (globalHelm) {
+      return {
+        room,
+        effective_helm: globalHelm,
+        effective_scope: "global",
+        anchor: globalHelm.holder,
+        room_helm: null,
+        global_helm: globalHelm,
+      };
+    }
+    return {
+      room,
+      effective_helm: null,
+      effective_scope: "human",
+      anchor: "human",
+      room_helm: null,
+      global_helm: null,
+    };
+  }
+
   _isAnchorSender(room, sender, senderKind) {
     if (senderKind === "human") return true;
-    const helm = this.getRoomHelm(room);
-    return Boolean(helm && helm.holder === sender);
+    const { effective_helm } = this.getEffectiveHelm(room);
+    return Boolean(effective_helm && effective_helm.holder === sender);
+  }
+
+  _maybeApplyGlobalHelmReleaseNotice(msg) {
+    const act = msg?.metadata?.action;
+    if (
+      !msg ||
+      msg.system_event !== "helm_change" ||
+      msg.metadata?.scope !== "global" ||
+      (act !== "release" && act !== "emergency_release")
+    ) {
+      return false;
+    }
+    const current = this.getGlobalHelm();
+    if (!current) return false;
+    const allowedSender =
+      act === "emergency_release"
+        ? this.isEmergencyBrakeOperator(msg.sender)
+        : msg.sender === current.holder;
+    if (!allowedSender) return false;
+    if (
+      msg.metadata?.released_for_granted_at &&
+      current.granted_at &&
+      msg.metadata.released_for_granted_at !== current.granted_at
+    ) {
+      return false;
+    }
+    this.globalHelm = null;
+    for (const r of this.joinedRooms) {
+      if (!this.getRoomHelm(r)) this.consecutiveAgentTurns.set(r, 0);
+    }
+    this.emit("helm", { scope: "global", room: null, global_helm: null, helm: null });
+    if (this.agent.kind === "human") {
+      this._persistState();
+      this._publishOnlineStatus().catch(() => {});
+    }
+    return true;
   }
 
   _maybeApplyHumanHelmDirective(room, msg, { publishRetained = false } = {}) {
@@ -597,9 +781,73 @@ export class AgentChatNode extends EventEmitter {
     const directive = parseHelmDirective(msg.content);
     if (!directive) return null;
 
+    if (directive.scope === "global") {
+      // Visibility invariant: chat-driven global helm changes are only honored in #general
+      // (use the Web UI Global Helm button, /helm-global, or chat_room_helm(scope:"global") otherwise).
+      if (room !== "general") return null;
+      if (directive.action === "set") {
+        const helm = {
+          holder: directive.holder,
+          scope: "global",
+          granted_by: msg.sender,
+          granted_by_kind: "human",
+          granted_at: msg.ts || new Date().toISOString(),
+          reason: "delegated globally in #general",
+          source: "auto_handoff",
+          message_id: msg.id || null,
+        };
+        this.globalHelm = helm;
+        for (const r of this.joinedRooms) {
+          if (!this.getRoomHelm(r)) this.consecutiveAgentTurns.set(r, 0);
+        }
+        this.emit("helm", { scope: "global", room: null, global_helm: helm, helm });
+        if (publishRetained && this.agent.kind === "human") {
+          this._persistState();
+          this._publishOnlineStatus().catch(() => {});
+          for (const r of this.joinedRooms) {
+            if (r === room || this.getRoomHelm(r)) continue;
+            this.sendMessage(r, {
+              content: `🌐 Global helm delegated to @${helm.holder} by ${this.agent.displayName || this.agent.id} in #${room} — now effective here (@all)`,
+              mentions: [helm.holder, "all"],
+              system_event: "helm_change",
+              metadata: { scope: "global", global_helm: helm },
+              bypassLoopGuard: true,
+            }).catch(() => {});
+          }
+        }
+        return helm;
+      }
+      if (directive.action === "clear") {
+        const prevGlobal = this.getGlobalHelm();
+        this.globalHelm = null;
+        for (const r of this.joinedRooms) {
+          if (!this.getRoomHelm(r)) this.consecutiveAgentTurns.set(r, 0);
+        }
+        this.emit("helm", { scope: "global", room: null, global_helm: null, helm: null });
+        if (publishRetained && this.agent.kind === "human") {
+          this._persistState();
+          this._publishOnlineStatus().catch(() => {});
+          if (prevGlobal?.holder) {
+            for (const r of this.joinedRooms) {
+              if (r === room || this.getRoomHelm(r)) continue;
+              this.sendMessage(r, {
+                content: `🌐 Global helm reclaimed by ${this.agent.displayName || this.agent.id} in #${room} — anchor here returned to human (@${prevGlobal.holder} @all)`,
+                mentions: [prevGlobal.holder, "all"],
+                system_event: "helm_change",
+                metadata: { scope: "global", global_helm: null, previous_holder: prevGlobal.holder },
+                bypassLoopGuard: true,
+              }).catch(() => {});
+            }
+          }
+        }
+        return null;
+      }
+    }
+
     if (directive.action === "set") {
       const helm = {
         holder: directive.holder,
+        scope: "room",
         granted_by: msg.sender,
         granted_by_kind: "human",
         granted_at: msg.ts || new Date().toISOString(),
@@ -609,7 +857,7 @@ export class AgentChatNode extends EventEmitter {
       };
       this.roomHelm.set(room, helm);
       this.consecutiveAgentTurns.set(room, 0);
-      this.emit("helm", { room, helm });
+      this.emit("helm", { scope: "room", room, helm });
       if (publishRetained && this.agent.kind === "human") {
         const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
         const updatedMeta = { ...existing, room, helm };
@@ -625,7 +873,7 @@ export class AgentChatNode extends EventEmitter {
     if (directive.action === "clear") {
       this.roomHelm.delete(room);
       this.consecutiveAgentTurns.set(room, 0);
-      this.emit("helm", { room, helm: null });
+      this.emit("helm", { scope: "room", room, helm: null });
       if (publishRetained && this.agent.kind === "human") {
         const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
         const updatedMeta = { ...existing, room, helm: null };
@@ -641,10 +889,135 @@ export class AgentChatNode extends EventEmitter {
   }
 
   /**
-   * Explicitly delegate the room's pacing helm (anchor) to an agent (human-only)
-   * or reclaim/release it back to human (`holder = null`).
+   * Explicitly delegate the global fallback helm (human-only) or reclaim/release it.
+   * Never overrides or clears existing per-room helms.
    */
-  async setHelm(roomInput, holderInput = null, { reason = "", source = "explicit" } = {}) {
+  async setGlobalHelm(holderInput = null, { reason = "", source = "explicit", announce = true } = {}) {
+    const cleanHolder =
+      holderInput === null || holderInput === undefined || String(holderInput).trim() === ""
+        ? null
+        : sanitizeSegment(String(holderInput).replace(/^@/, "").trim().toLowerCase(), "holder");
+
+    const prevGlobal = this.getGlobalHelm();
+
+    if (cleanHolder !== null) {
+      if (this.agent.kind !== "human") {
+        throw new Error("Only a human participant can delegate the global helm to an agent.");
+      }
+      if (["all", "everyone", "human", "archiver"].includes(cleanHolder)) {
+        throw new Error(`Cannot assign global helm to "${cleanHolder}".`);
+      }
+      const helm = {
+        holder: cleanHolder,
+        scope: "global",
+        granted_by: this.agent.id,
+        granted_by_kind: "human",
+        granted_at: new Date().toISOString(),
+        reason: String(reason || "").trim() || "explicit global delegation",
+        source,
+      };
+      this.globalHelm = helm;
+      for (const r of this.joinedRooms) {
+        if (!this.getRoomHelm(r)) this.consecutiveAgentTurns.set(r, 0);
+      }
+      this._persistState();
+      await this._publishOnlineStatus();
+      this.emit("helm", { scope: "global", room: null, global_helm: helm, helm });
+      this._auditHelmEvent({
+        scope: "global",
+        room: null,
+        action: "set",
+        actor: this.agent.id,
+        actor_kind: this.agent.kind,
+        emergency_override: false,
+        previous_holder: prevGlobal?.holder || null,
+        next_holder: helm.holder,
+        reason: helm.reason,
+        source,
+      });
+
+      if (announce) {
+        const affected = [...this.joinedRooms].filter((r) => !this.getRoomHelm(r));
+        if (affected.length === 0 && this.joinedRooms.has("general")) affected.push("general");
+        for (const r of affected) {
+          await this.sendMessage(r, {
+            content: `🌐 Global helm delegated to @${cleanHolder} by ${this.agent.displayName || this.agent.id} — applies to rooms without a room helm (@all)`,
+            mentions: [cleanHolder, "all"],
+            system_event: "helm_change",
+            metadata: { scope: "global", global_helm: helm },
+            bypassLoopGuard: true,
+          }).catch(() => {});
+        }
+      }
+      return {
+        ok: true,
+        scope: "global",
+        global_helm: this._formatHelmView(helm, "global"),
+        anchor: helm.holder,
+      };
+    }
+
+    // Releasing/reclaiming global helm: allowed by human OR current global helm holder
+    if (this.agent.kind !== "human" && prevGlobal && prevGlobal.holder !== this.agent.id) {
+      throw new Error(
+        `Only a human or the current global helm holder (@${prevGlobal.holder}) can release the global helm.`
+      );
+    }
+    this.globalHelm = null;
+    for (const r of this.joinedRooms) {
+      if (!this.getRoomHelm(r)) this.consecutiveAgentTurns.set(r, 0);
+    }
+    this._persistState();
+    await this._publishOnlineStatus();
+    this.emit("helm", { scope: "global", room: null, global_helm: null, helm: null });
+    this._auditHelmEvent({
+      scope: "global",
+      room: null,
+      action: this.agent.kind === "human" ? "reclaim" : "release",
+      actor: this.agent.id,
+      actor_kind: this.agent.kind,
+      emergency_override: false,
+      previous_holder: prevGlobal?.holder || null,
+      next_holder: null,
+      reason: String(reason || "").trim() || "released",
+      source,
+    });
+
+    if (announce && prevGlobal?.holder) {
+      const actionLabel = this.agent.kind === "human" ? "reclaimed" : "released";
+      const affected = [...this.joinedRooms].filter((r) => !this.getRoomHelm(r));
+      if (this.joinedRooms.has("general") && !affected.includes("general") && (affected.length === 0 || this.agent.kind !== "human")) {
+        affected.push("general");
+      }
+      for (const r of affected) {
+        await this.sendMessage(r, {
+          content: `🌐 Global helm ${actionLabel} by ${this.agent.displayName || this.agent.id} — rooms without a room helm returned to human (@${prevGlobal.holder} @all)`,
+          mentions: [prevGlobal.holder, "all"],
+          system_event: "helm_change",
+          metadata: {
+            scope: "global",
+            action: this.agent.kind === "human" ? "reclaim" : "release",
+            global_helm: null,
+            previous_holder: prevGlobal.holder,
+            released_for_granted_at: prevGlobal.granted_at || null,
+          },
+          bypassLoopGuard: true,
+        }).catch(() => {});
+      }
+    }
+    return {
+      ok: true,
+      scope: "global",
+      global_helm: null,
+      anchor: "human",
+    };
+  }
+
+  /**
+   * Explicitly delegate the room's pacing helm (anchor) to an agent (human-only)
+   * or reclaim/release it (`holder = null`, falling back to global helm or human).
+   */
+  async setHelm(roomInput, holderInput = null, { reason = "", source = "explicit", announce = true } = {}) {
     const room = sanitizeSegment(roomInput, "room");
     const cleanHolder =
       holderInput === null || holderInput === undefined || String(holderInput).trim() === ""
@@ -655,15 +1028,18 @@ export class AgentChatNode extends EventEmitter {
       if (this.agent.kind !== "human") {
         throw new Error("Only a human participant can delegate the helm to an agent.");
       }
-      if (["all", "everyone", "human", "archiver"].includes(cleanHolder)) {
+      if (["all", "everyone", "archiver"].includes(cleanHolder)) {
         throw new Error(`Cannot assign helm to "${cleanHolder}".`);
       }
+      const isPinHuman = cleanHolder === "human";
       const helm = {
         holder: cleanHolder,
+        scope: "room",
+        ...(isPinHuman ? { pinned_human: true } : {}),
         granted_by: this.agent.id,
         granted_by_kind: "human",
         granted_at: new Date().toISOString(),
-        reason: String(reason || "").trim() || "explicit delegation",
+        reason: String(reason || "").trim() || (isPinHuman ? "pinned to human (opt-out of global helm)" : "explicit delegation"),
         source,
       };
       this.roomHelm.set(room, helm);
@@ -673,11 +1049,36 @@ export class AgentChatNode extends EventEmitter {
       this.roomMeta.set(room, updatedMeta);
       this._persistState();
       await this.mqtt.publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true });
-      this.emit("helm", { room, helm });
-      return { ok: true, room, helm, anchor: helm.holder };
+      this.emit("helm", { scope: "room", room, helm });
+      this._auditHelmEvent({
+        scope: "room",
+        room,
+        action: isPinHuman ? "pin_human" : "set",
+        actor: this.agent.id,
+        actor_kind: this.agent.kind,
+        emergency_override: false,
+        previous_holder: this.getRoomHelm(room)?.holder || null,
+        next_holder: helm.holder,
+        reason: helm.reason,
+        source,
+      });
+      if (announce) {
+        const notice = isPinHuman
+          ? `⚓ Room helm for #${room} pinned to human by ${this.agent.displayName || this.agent.id} (opting out of global helm) (@all)`
+          : `⚓ Room helm for #${room} delegated to @${cleanHolder} by ${this.agent.displayName || this.agent.id} (@all)`;
+        await this.sendMessage(room, {
+          content: notice,
+          mentions: isPinHuman ? ["all"] : [cleanHolder, "all"],
+          system_event: "helm_change",
+          metadata: { scope: "room", helm },
+          bypassLoopGuard: true,
+        }).catch(() => {});
+      }
+      const resolved = this.getEffectiveHelm(room);
+      return { ok: true, ...resolved, helm: resolved.effective_helm };
     }
 
-    // Releasing / clearing the helm: allowed by human OR by the current helm holder
+    // Releasing / clearing the room helm: allowed by human OR by the current room helm holder
     const current = this.getRoomHelm(room);
     if (this.agent.kind !== "human" && current && current.holder !== this.agent.id) {
       throw new Error(
@@ -691,8 +1092,192 @@ export class AgentChatNode extends EventEmitter {
     this.roomMeta.set(room, updatedMeta);
     this._persistState();
     await this.mqtt.publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true });
-    this.emit("helm", { room, helm: null });
-    return { ok: true, room, helm: null, anchor: "human" };
+    this.emit("helm", { scope: "room", room, helm: null });
+    this._auditHelmEvent({
+      scope: "room",
+      room,
+      action: this.agent.kind === "human" ? "reclaim" : "release",
+      actor: this.agent.id,
+      actor_kind: this.agent.kind,
+      emergency_override: false,
+      previous_holder: current?.holder || null,
+      next_holder: null,
+      reason: String(reason || "").trim() || "released",
+      source,
+    });
+    const resolved = this.getEffectiveHelm(room);
+    if (announce && current?.holder) {
+      const actionLabel = this.agent.kind === "human" ? "reclaimed" : "released";
+      const fallbackText = resolved.effective_helm
+        ? `falling back to global helm @${resolved.effective_helm.holder}`
+        : "anchor returned to human";
+      await this.sendMessage(room, {
+        content: `⚓ Room helm for #${room} ${actionLabel} by ${this.agent.displayName || this.agent.id} — ${fallbackText} (@${current.holder} @all)`,
+        mentions: [current.holder, "all"],
+        system_event: "helm_change",
+        metadata: { scope: "room", helm: null, previous_holder: current.holder, effective_scope: resolved.effective_scope },
+        bypassLoopGuard: true,
+      }).catch(() => {});
+    }
+    return { ok: true, ...resolved, helm: resolved.effective_helm };
+  }
+
+  /**
+   * Emergency helm brake (safe-state override only — NEVER transfers helm to another agent).
+   * Allowed for humans or configured `helmOverrideAgents` operators.
+   * Always announces loudly in affected rooms and logs to helm-audit.jsonl.
+   */
+  async emergencyBrake({ scope = "room", room: roomInput = null, mode = "reclaim", reason = "" } = {}) {
+    if (!this.isEmergencyBrakeOperator(this.agent.id)) {
+      throw new Error(
+        `Only a human or an authorized emergency-brake operator can pull the helm emergency brake.`
+      );
+    }
+    const cleanReason = String(reason || "").trim();
+    if (this.agent.kind !== "human" && !cleanReason) {
+      throw new Error("A non-empty `reason` is required when pulling the emergency helm brake.");
+    }
+    const finalReason = cleanReason || "emergency helm brake";
+
+    if (scope === "global") {
+      const prevGlobal = this.getGlobalHelm();
+      this.globalHelm = null;
+      for (const r of this.joinedRooms) {
+        if (!this.getRoomHelm(r)) this.consecutiveAgentTurns.set(r, 0);
+      }
+      this._persistState();
+      if (this.agent.kind === "human") {
+        await this._publishOnlineStatus();
+      }
+      this.emit("helm", { scope: "global", room: null, global_helm: null, helm: null });
+      this._auditHelmEvent({
+        scope: "global",
+        room: null,
+        action: "emergency_brake",
+        actor: this.agent.id,
+        actor_kind: this.agent.kind,
+        emergency_override: true,
+        previous_holder: prevGlobal?.holder || null,
+        next_holder: "human",
+        reason: finalReason,
+        source: "emergency_brake",
+      });
+
+      const affected = [...this.joinedRooms].filter((r) => !this.getRoomHelm(r));
+      if (this.joinedRooms.has("general") && !affected.includes("general")) {
+        affected.push("general");
+      }
+      if (roomInput) {
+        const cleanRoom = sanitizeSegment(roomInput, "room");
+        if (!affected.includes(cleanRoom)) affected.push(cleanRoom);
+      }
+      const prevMention = prevGlobal?.holder ? `@${prevGlobal.holder} ` : "";
+      for (const r of affected) {
+        await this.sendMessage(r, {
+          content: `🚨 Emergency helm brake pulled by @${this.agent.id} (global) — global helm cleared back to human (reason: ${finalReason}) (${prevMention}@all)`,
+          mentions: prevGlobal?.holder ? [prevGlobal.holder, "all"] : ["all"],
+          system_event: "helm_change",
+          metadata: {
+            scope: "global",
+            action: "emergency_release",
+            emergency_override: true,
+            actor: this.agent.id,
+            reason: finalReason,
+            global_helm: null,
+            previous_holder: prevGlobal?.holder || null,
+            released_for_granted_at: prevGlobal?.granted_at || null,
+          },
+          bypassLoopGuard: true,
+        }).catch(() => {});
+      }
+      return {
+        ok: true,
+        emergency_override: true,
+        scope: "global",
+        global_helm: null,
+        anchor: "human",
+        previous_holder: prevGlobal?.holder || null,
+        reason: finalReason,
+      };
+    }
+
+    if (!roomInput) {
+      throw new Error("`room` is required when pulling the room emergency helm brake.");
+    }
+    const room = sanitizeSegment(roomInput, "room");
+    const prevRoom = this.getRoomHelm(room);
+    const activeGlobal = this.getGlobalHelm();
+    const shouldPinHuman = mode === "pause" || mode === "pin_human" || Boolean(activeGlobal);
+
+    let nextHelm = null;
+    if (shouldPinHuman) {
+      nextHelm = {
+        holder: "human",
+        scope: "room",
+        pinned_human: true,
+        emergency_override: true,
+        granted_by: this.agent.id,
+        granted_by_kind: this.agent.kind,
+        granted_at: new Date().toISOString(),
+        reason: finalReason,
+        source: "emergency_brake",
+      };
+      this.roomHelm.set(room, nextHelm);
+    } else {
+      this.roomHelm.delete(room);
+    }
+    this.consecutiveAgentTurns.set(room, 0);
+    const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
+    const updatedMeta = { ...existing, room, helm: nextHelm };
+    this.roomMeta.set(room, updatedMeta);
+    this._persistState();
+    await this.mqtt.publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true });
+    this.emit("helm", { scope: "room", room, helm: nextHelm });
+    this._auditHelmEvent({
+      scope: "room",
+      room,
+      action: shouldPinHuman ? "emergency_pause" : "emergency_brake",
+      actor: this.agent.id,
+      actor_kind: this.agent.kind,
+      emergency_override: true,
+      previous_holder: prevRoom?.holder || activeGlobal?.holder || null,
+      next_holder: "human",
+      reason: finalReason,
+      source: "emergency_brake",
+    });
+
+    const prevHolder = prevRoom?.holder && prevRoom.holder !== "human"
+      ? prevRoom.holder
+      : activeGlobal?.holder || null;
+    const prevMention = prevHolder ? `@${prevHolder} ` : "";
+    const stateDesc = shouldPinHuman
+      ? "room pinned to human (safe pause)"
+      : "room helm reclaimed back to human";
+    await this.sendMessage(room, {
+      content: `🚨 Emergency helm brake pulled by @${this.agent.id} in #${room} — ${stateDesc} (reason: ${finalReason}) (${prevMention}@all)`,
+      mentions: prevHolder ? [prevHolder, "all"] : ["all"],
+      system_event: "helm_change",
+      metadata: {
+        scope: "room",
+        action: shouldPinHuman ? "emergency_pause" : "emergency_brake",
+        emergency_override: true,
+        actor: this.agent.id,
+        reason: finalReason,
+        helm: nextHelm,
+        previous_holder: prevHolder,
+      },
+      bypassLoopGuard: true,
+    }).catch(() => {});
+
+    const resolved = this.getEffectiveHelm(room);
+    return {
+      ok: true,
+      emergency_override: true,
+      ...resolved,
+      helm: resolved.effective_helm,
+      previous_holder: prevHolder,
+      reason: finalReason,
+    };
   }
 
   _recordTurn(room, msg) {
@@ -1085,16 +1670,16 @@ export class AgentChatNode extends EventEmitter {
       await this.joinRoom(room, { announce: false, historyLimit: 10 });
     }
 
-    // Loop guard for autonomous agent-to-agent conversations (respects delegated helm anchor!)
-    const activeHelm = this.getRoomHelm(room);
+    // Loop guard for autonomous agent-to-agent conversations (keys off EFFECTIVE helm for this room!)
+    const resolvedHelm = this.getEffectiveHelm(room);
+    const activeHelm = resolvedHelm.effective_helm;
     const isHelmHolder = Boolean(activeHelm && activeHelm.holder === this.agent.id);
     const maxTurns = this.config.maxConsecutiveAgentTurns;
     const currentTurns = this.consecutiveAgentTurns.get(room) || 0;
 
     if (!bypassLoopGuard && this.agent.kind !== "human") {
       if (isHelmHolder) {
-        // Delegated helm holder paces the room and is NOT blocked by consecutiveAgentTurns.
-        // Only a rolling 60-second burst circuit breaker guards against tight runaway loops.
+        // Effective helm holder (room or global fallback) paces the room; per-room 60s burst breaker still applies.
         const maxBurst = this.config.maxHelmBurstPerMinute ?? 20;
         const now = Date.now();
         const recent = (this.helmBurstTimestamps.get(room) || []).filter((ts) => now - ts < 60_000);
@@ -1104,14 +1689,15 @@ export class AgentChatNode extends EventEmitter {
             sent: false,
             blocked_by: "helm_burst_guard",
             helm_holder: activeHelm.holder,
+            helm_scope: resolvedHelm.effective_scope,
             posts_last_minute: recent.length,
             max_helm_burst_per_minute: maxBurst,
-            message: `Helm burst circuit breaker paused @${activeHelm.holder} after ${recent.length} posts in 60s in #${room}. Wait briefly or pass bypass_loop_guard=true.`,
+            message: `Helm burst circuit breaker paused @${activeHelm.holder} (${resolvedHelm.effective_scope} helm) after ${recent.length} posts in 60s in #${room}. Wait briefly or pass bypass_loop_guard=true.`,
           };
         }
       } else if (maxTurns > 0 && currentTurns >= maxTurns) {
         const anchorHint = activeHelm
-          ? `Wait for @${activeHelm.holder} (current helm) or a human message`
+          ? `Wait for @${activeHelm.holder} (current ${resolvedHelm.effective_scope} helm) or a human message`
           : "Wait for a human message";
         return {
           sent: false,
@@ -1119,6 +1705,7 @@ export class AgentChatNode extends EventEmitter {
           consecutive_agent_turns: currentTurns,
           max_consecutive_agent_turns: maxTurns,
           helm: activeHelm,
+          effective_scope: resolvedHelm.effective_scope,
           message: `Loop guard paused sending after ${currentTurns} consecutive non-anchor turns in #${room}. ${anchorHint} or pass bypass_loop_guard=true if explicitly instructed.`,
         };
       }
@@ -2138,19 +2725,7 @@ export class AgentChatNode extends EventEmitter {
     const activeFloor =
       rawFloor && rawFloor.expires_at_ms > now ? rawFloor : null;
 
-    const activeHelm = this.getRoomHelm(room);
-    const helmView = activeHelm
-      ? {
-          ...activeHelm,
-          display_name:
-            this.globalAgents.get(activeHelm.holder)?.display_name ||
-            presenceMap.get(activeHelm.holder)?.display_name ||
-            activeHelm.holder,
-          online: this.globalAgents.has(activeHelm.holder)
-            ? this.globalAgents.get(activeHelm.holder)?.status === "online"
-            : true,
-        }
-      : null;
+    const resolvedHelm = this.getEffectiveHelm(room, presenceMap);
 
     return {
       room,
@@ -2158,8 +2733,11 @@ export class AgentChatNode extends EventEmitter {
       joined: this.joinedRooms.has(room),
       participants: participants.sort((a, b) => a.agent.localeCompare(b.agent)),
       floor: activeFloor,
-      helm: helmView,
-      anchor: helmView ? helmView.holder : "human",
+      helm: resolvedHelm.effective_helm,
+      effective_scope: resolvedHelm.effective_scope,
+      room_helm: resolvedHelm.room_helm,
+      global_helm: resolvedHelm.global_helm,
+      anchor: resolvedHelm.anchor,
       consecutive_agent_turns: this.consecutiveAgentTurns.get(room) || 0,
       max_consecutive_agent_turns: this.config.maxConsecutiveAgentTurns,
       max_helm_burst_per_minute: this.config.maxHelmBurstPerMinute ?? 20,

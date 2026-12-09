@@ -235,6 +235,7 @@ export class WebChatServer {
         files: this.node.listSwarmFiles(),
         initial_room: this.initialRoom,
         configured_agents: this.configuredAgents,
+        global_helm: this.node.getGlobalHelm(),
       });
       return;
     }
@@ -245,6 +246,17 @@ export class WebChatServer {
       const whoami = await this.node.setDisplayName(body.display_name || body.nick || "");
       this._broadcast("profile", { agent: whoami.agent });
       this._sendJson(res, 200, { ok: true, whoami });
+      return;
+    }
+
+    // Global fallback helm (human-only)
+    if (method === "POST" && pathname === "/api/helm/global") {
+      const body = await this._readJson(req);
+      const result = await this.node.setGlobalHelm(body.holder ?? null, {
+        reason: body.reason || "Web UI global helm control",
+        source: "explicit",
+      });
+      this._sendJson(res, 200, result);
       return;
     }
 

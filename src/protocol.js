@@ -192,26 +192,40 @@ const RESERVED_HELM_TARGETS = new Set([
 
 /**
  * Parse a high-precision helm delegation or reclaim directive from a verified
- * human message. Deliberately ignores questions and hypotheticals (e.g.
- * "when I give the helm to @codex, can you...?") to avoid false positives.
+ * human message. Distinguishes room-scoped vs explicit global-scoped directives,
+ * and deliberately ignores questions and hypotheticals to avoid false positives.
  *
  * @param {string} text
- * @returns {{ action: "set", holder: string } | { action: "clear", holder: null } | null}
+ * @returns {{ scope: "room" | "global", action: "set", holder: string } | { scope: "room" | "global", action: "clear", holder: null } | null}
  */
 export function parseHelmDirective(text) {
   if (!text || typeof text !== "string") return null;
   const trimmed = text.trim();
   if (!trimmed) return null;
 
-  // Explicit slash command always wins (e.g. "/helm @codex" or "/helm clear")
+  // Explicit slash commands always win:
+  //   /helm @codex | /helm clear
+  //   /helm-global @codex | /helm-global clear
+  const slashGlobal = /^\/helm-global(?:\s+(.+))?$/i.exec(trimmed);
+  if (slashGlobal) {
+    const arg = String(slashGlobal[1] || "").trim().replace(/^@/, "").toLowerCase();
+    if (!arg || ["clear", "off", "none", "me", "human", "reclaim", "release", "reset"].includes(arg)) {
+      return { scope: "global", action: "clear", holder: null };
+    }
+    if (!RESERVED_HELM_TARGETS.has(arg) && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(arg)) {
+      return { scope: "global", action: "set", holder: arg };
+    }
+    return null;
+  }
+
   const slash = /^\/helm(?:\s+(.+))?$/i.exec(trimmed);
   if (slash) {
     const arg = String(slash[1] || "").trim().replace(/^@/, "").toLowerCase();
     if (!arg || ["clear", "off", "none", "me", "human", "reclaim", "release", "reset"].includes(arg)) {
-      return { action: "clear", holder: null };
+      return { scope: "room", action: "clear", holder: null };
     }
     if (!RESERVED_HELM_TARGETS.has(arg) && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(arg)) {
-      return { action: "set", holder: arg };
+      return { scope: "room", action: "set", holder: arg };
     }
     return null;
   }
@@ -238,31 +252,34 @@ export function parseHelmDirective(text) {
       continue;
     }
 
+    const isGlobal = /\bglobal(?:ly)?\b/i.test(clause);
+    const scope = isGlobal ? "global" : "room";
+
     // Reclaim / clear helm
     if (
-      /\b(?:i\s+(?:have|got|am\s+taking|will\s+take)|i'm\s+taking|taking\s+back|reclaiming|back\s+at)\s+the\s+helm\b/i.test(
+      /\b(?:i\s+(?:have|got|am\s+taking|will\s+take)|i'm\s+taking|taking\s+back|reclaiming|back\s+at)\s+(?:the\s+)+(?:global\s+)?helm\b/i.test(
         clause
       ) ||
-      /\b(?:clear|release|reset|drop)\s+(?:the\s+)?helm\b/i.test(clause) ||
-      /\bhelm\s*(?:->|:|=)\s*(?:human|me|none|off|clear)\b/i.test(clause)
+      /\b(?:clear|release|reset|drop)\s+(?:the\s+)*(?:global\s+)?helm\b/i.test(clause) ||
+      /\b(?:global\s+)?helm\s*(?:->|:|=)\s*(?:human|me|none|off|clear)\b/i.test(clause)
     ) {
-      result = { action: "clear", holder: null };
+      result = { scope, action: "clear", holder: null };
       continue;
     }
 
     // Grant helm to a specific @agent
     const grantPatterns = [
-      /(?:^|[\s([{"'—-])@([a-z0-9][a-z0-9._-]{0,63})\s+(?:has|takes?|took|got)\s+the\s+helm\b/i,
-      /(?:^|[\s([{"'—-])@([a-z0-9][a-z0-9._-]{0,63})[,:]?\s+you\s+(?:have|got)\s+the\s+helm\b/i,
-      /\b(?:giving|handing|passing|delegating|give|hand|pass)\s+the\s+helm\s+to\s+@([a-z0-9][a-z0-9._-]{0,63})\b/i,
-      /\bhelm\s*(?:->|:|=)\s*@?([a-z0-9][a-z0-9._-]{0,63})\b/i,
+      /(?:^|[\s([{"'—-])@([a-z0-9][a-z0-9._-]{0,63})[,:]?\s+(?:please\s+)?(?:has|takes?|took|got)\s+(?:the\s+)+(?:global\s+)?helm\b/i,
+      /(?:^|[\s([{"'—-])@([a-z0-9][a-z0-9._-]{0,63})[,:]?\s+you\s+(?:have|got)\s+(?:the\s+)+(?:global\s+)?helm\b/i,
+      /\b(?:giving|handing|passing|delegating|give|hand|pass)\s+(?:the\s+)+(?:global\s+)?helm\s+to\s+@([a-z0-9][a-z0-9._-]{0,63})\b/i,
+      /\b(?:global\s+)?helm\s*(?:->|:|=)\s*@?([a-z0-9][a-z0-9._-]{0,63})\b/i,
     ];
     for (const re of grantPatterns) {
       const m = re.exec(clause);
       if (m) {
         const candidate = m[1].toLowerCase();
         if (!RESERVED_HELM_TARGETS.has(candidate)) {
-          result = { action: "set", holder: candidate };
+          result = { scope, action: "set", holder: candidate };
           break;
         }
       }

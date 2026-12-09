@@ -435,6 +435,10 @@
           <span style="font-size:12px; color:var(--human); font-weight:600;" id="myNickLabel">Nick: Human</span>
           <button class="icon-btn" id="editNickBtn" title="Change your display name (or type /nick Name)">Change Nick</button>
         </div>
+        <div style="margin-top:6px; display:flex; align-items:center; justify-content:space-between; gap:6px;">
+          <span style="font-size:11px; color:var(--muted); font-weight:600;" id="globalHelmLabel" title="Global fallback helm for rooms without a room helm">🌐 Global: human</span>
+          <button class="icon-btn" id="editGlobalHelmBtn" title="Delegate or reclaim the global fallback helm (or type /helm-global @agent)">Global Helm</button>
+        </div>
       </div>
       <div class="side-scroll">
         <div class="section-head">
@@ -516,6 +520,7 @@
     const state = {
       whoami: null,
       configuredAgents: [],
+      globalHelm: null,
       mode: "room",
       activeRoom: "general",
       activeDm: null,
@@ -879,23 +884,42 @@
       const helmChip = $("helmChip");
       helmChip.style.display = "inline-flex";
       const helm = st?.helm;
+      const effScope = st?.effective_scope || (helm?.scope || "human");
+      const roomHelmDesc = st?.room_helm?.pinned_human
+        ? "pinned to human"
+        : st?.room_helm?.holder
+          ? `@${st.room_helm.holder}`
+          : "none";
+      const globalHelmDesc = st?.global_helm?.holder ? `@${st.global_helm.holder}` : "none";
+      const myName = state.whoami?.agent?.displayName || "human";
+
       if (helm && helm.holder) {
         const holderLabel = resolveDisplayName({ sender: helm.holder, display_name: helm.display_name || helm.holder });
         const offlineNote = helm.online === false ? " (offline)" : "";
-        helmChip.textContent = `⚓ Helm: ${holderLabel}${offlineNote}`;
-        helmChip.style.borderColor = "rgba(192, 132, 252, 0.55)";
-        helmChip.style.color = "var(--codex)";
-        helmChip.title = `@${helm.holder} is the pacing anchor for #${state.activeRoom} (${helm.source || "explicit"}) — click to change or reclaim`;
+        const scopeTag = effScope === "global" ? "global" : "room";
+        helmChip.textContent = `⚓ Helm: ${holderLabel} (${scopeTag})${offlineNote}`;
+        helmChip.style.borderColor = effScope === "global" ? "rgba(34, 211, 238, 0.55)" : "rgba(192, 132, 252, 0.55)";
+        helmChip.style.color = effScope === "global" ? "var(--gemini)" : "var(--codex)";
+        helmChip.title = `Effective anchor: @${helm.holder} (${scopeTag}) · Room helm: ${roomHelmDesc} · Global helm: ${globalHelmDesc} — click to change`;
+      } else if (effScope === "human_pinned") {
+        helmChip.textContent = `⚓ Helm: ${myName} (pinned)`;
+        helmChip.style.borderColor = "rgba(52, 211, 153, 0.5)";
+        helmChip.style.color = "var(--human)";
+        helmChip.title = `Room pinned to human (opting out of global helm: ${globalHelmDesc}) — click to change`;
       } else {
-        const myName = state.whoami?.agent?.displayName || "human";
         helmChip.textContent = `⚓ Helm: ${myName}`;
         helmChip.style.borderColor = "";
         helmChip.style.color = "";
-        helmChip.title = `You (${myName}) hold the helm for #${state.activeRoom} — click to delegate to an agent`;
+        helmChip.title = `You (${myName}) hold the helm · Room helm: ${roomHelmDesc} · Global helm: ${globalHelmDesc} — click to delegate`;
+      }
+
+      if (st && Object.prototype.hasOwnProperty.call(st, "global_helm")) {
+        state.globalHelm = st.global_helm;
+        renderGlobalHelmLabel();
       }
 
       $("turnChip").style.display = "inline-flex";
-      const anchorName = helm?.holder ? `@${helm.holder} or human` : "human";
+      const anchorName = helm?.holder ? `@${helm.holder} (${effScope}) or human` : "human";
       $("turnChip").textContent = `Agent turns: ${st?.consecutive_agent_turns ?? 0}/${st?.max_consecutive_agent_turns ?? 15}`;
       $("turnChip").title = `Consecutive turns without anchor (${anchorName}) input before loop guard pauses non-anchor agents`;
 
@@ -1272,12 +1296,35 @@
         return;
       }
 
-      if (files.length === 0 && inlineImages.length === 0 && state.mode === "room" && /^\/helm(?:\s|$)/i.test(content)) {
+      if (files.length === 0 && inlineImages.length === 0 && /^\/helm-global(?:\s|$)/i.test(content)) {
         input.value = "";
-        const rawArg = content.slice(5).trim().replace(/^@/, "").toLowerCase();
+        const rawArg = content.slice(12).trim().replace(/^@/, "").toLowerCase();
         const holder = !rawArg || ["clear", "off", "none", "me", "human", "reclaim", "release", "reset"].includes(rawArg)
           ? null
           : rawArg;
+        try {
+          const res = await api("/api/helm/global", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ holder, reason: "slash command /helm-global" }),
+          });
+          state.globalHelm = res.global_helm || null;
+          renderGlobalHelmLabel();
+          if (state.mode === "room") await refreshRoomStatus(state.activeRoom);
+        } catch (err) {
+          alert("Global helm update failed: " + err.message);
+        }
+        return;
+      }
+
+      if (files.length === 0 && inlineImages.length === 0 && state.mode === "room" && /^\/helm(?:\s|$)/i.test(content)) {
+        input.value = "";
+        const rawArg = content.slice(5).trim().replace(/^@/, "").toLowerCase();
+        const holder = !rawArg || ["clear", "off", "none", "inherit", "release", "reset"].includes(rawArg)
+          ? null
+          : ["me", "human", "pin"].includes(rawArg)
+            ? "human"
+            : rawArg;
         try {
           await api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/helm`, {
             method: "POST",
@@ -1461,16 +1508,40 @@
       });
       es.addEventListener("helm", (e) => {
         const h = JSON.parse(e.data);
-        if (h.room === state.activeRoom) refreshRoomStatus(h.room).catch(() => {});
+        if (h.scope === "global") {
+          state.globalHelm = h.global_helm || null;
+          renderGlobalHelmLabel();
+          if (state.mode === "room") refreshRoomStatus(state.activeRoom).catch(() => {});
+        } else if (h.room === state.activeRoom) {
+          refreshRoomStatus(h.room).catch(() => {});
+        }
       });
       es.addEventListener("swarmManifest", () => refreshFiles().catch(() => {}));
       es.addEventListener("swarmPeer", () => refreshFiles().catch(() => {}));
+    }
+
+    function renderGlobalHelmLabel() {
+      const el = $("globalHelmLabel");
+      if (!el) return;
+      if (state.globalHelm?.holder) {
+        const label = resolveDisplayName({
+          sender: state.globalHelm.holder,
+          display_name: state.globalHelm.display_name || state.globalHelm.holder,
+        });
+        el.textContent = `🌐 Global: ${label}`;
+        el.style.color = "var(--gemini)";
+      } else {
+        const myName = state.whoami?.agent?.displayName || "human";
+        el.textContent = `🌐 Global: ${myName}`;
+        el.style.color = "var(--muted)";
+      }
     }
 
     async function bootstrap() {
       const snap = await api("/api/state");
       state.whoami = snap.whoami;
       state.configuredAgents = Array.isArray(snap.configured_agents) ? snap.configured_agents : [];
+      state.globalHelm = snap.global_helm || null;
       state.rooms = snap.rooms || [];
       state.dms = snap.dms || [];
       state.files = snap.files || [];
@@ -1485,6 +1556,7 @@
       const myName = state.whoami?.agent?.displayName || "Human";
       $("myNickLabel").textContent = `Nick: ${myName}`;
       $("brokerInfo").textContent = `${myName} @ ${snap.whoami?.broker_url || ""}`;
+      renderGlobalHelmLabel();
 
       loadPersistedTextDrafts();
       renderSwarmDrawer();
@@ -1571,26 +1643,61 @@
       $("app").classList.remove("drawer-open");
       syncMobileBackdrop();
     };
-    $("helmChip").onclick = async () => {
-      if (state.mode !== "room") return;
-      const cur = state.roomStatus.get(state.activeRoom)?.helm?.holder || "";
+    $("editGlobalHelmBtn").onclick = async () => {
+      const cur = state.globalHelm?.holder || "";
       const peers = [...state.onlineAgents.values()]
         .filter((a) => a.kind !== "human" && a.agent !== "archiver")
         .map((a) => a.agent)
         .sort();
       const hint = peers.length ? `Online agents: ${peers.join(", ")}` : "e.g. claude, gemini, codex";
       const val = prompt(
-        `Delegate pacing helm for #${state.activeRoom} to an agent ID (${hint}), or leave blank / enter "clear" to reclaim:`,
+        `Set GLOBAL fallback helm for rooms without a room helm (${hint}), or leave blank / enter "clear" to reclaim:`,
         cur
       );
       if (val === null) return;
       const cleaned = val.trim().replace(/^@/, "").toLowerCase();
       const holder = !cleaned || ["clear", "off", "none", "me", "human"].includes(cleaned) ? null : cleaned;
       try {
+        const res = await api("/api/helm/global", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ holder, reason: "Web UI global helm button" }),
+        });
+        state.globalHelm = res.global_helm || null;
+        renderGlobalHelmLabel();
+        if (state.mode === "room") await refreshRoomStatus(state.activeRoom);
+      } catch (err) {
+        alert("Global helm update failed: " + err.message);
+      }
+    };
+    $("helmChip").onclick = async () => {
+      if (state.mode !== "room") return;
+      const st = state.roomStatus.get(state.activeRoom);
+      const cur = st?.room_helm?.holder || "";
+      const peers = [...state.onlineAgents.values()]
+        .filter((a) => a.kind !== "human" && a.agent !== "archiver")
+        .map((a) => a.agent)
+        .sort();
+      const hint = peers.length ? `Online agents: ${peers.join(", ")}` : "e.g. claude, gemini, codex";
+      const globalNote = st?.global_helm?.holder
+        ? ` (global fallback is @${st.global_helm.holder}; enter "human" to pin this room to human, or "clear" to inherit global)`
+        : "";
+      const val = prompt(
+        `Set ROOM helm for #${state.activeRoom} (${hint})${globalNote}:`,
+        cur
+      );
+      if (val === null) return;
+      const cleaned = val.trim().replace(/^@/, "").toLowerCase();
+      const holder = !cleaned || ["clear", "off", "none", "inherit"].includes(cleaned)
+        ? null
+        : ["me", "human", "pin"].includes(cleaned)
+          ? "human"
+          : cleaned;
+      try {
         await api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/helm`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ holder, reason: "Web UI helm button" }),
+          body: JSON.stringify({ holder, reason: "Web UI room helm button" }),
         });
         await refreshRoomStatus(state.activeRoom);
       } catch (err) {

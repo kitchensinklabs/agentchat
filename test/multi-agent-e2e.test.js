@@ -216,6 +216,7 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
       hubHost: "127.0.0.1",
       hubPort: 0,
       maxConsecutiveAgentTurns: 3,
+      helmOverrideAgents: ["gemini"],
       minPostIntervalMs: 0,
       agents: {},
     });
@@ -245,6 +246,7 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
         certPath: path.join(certsDir, "claude.crt"),
         keyPath: path.join(certsDir, "claude.key"),
         maxConsecutiveAgentTurns: 3,
+        helmOverrideAgents: ["gemini"],
         minPostIntervalMs: 0,
       }),
       logger
@@ -263,6 +265,7 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
         caPath: path.join(certsDir, "ca.crt"),
         certPath: path.join(certsDir, "human.crt"),
         keyPath: path.join(certsDir, "human.key"),
+        helmOverrideAgents: ["gemini"],
         minPostIntervalMs: 0,
       }),
       logger
@@ -845,7 +848,7 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
     const blocked = await claude.callTool("chat_send_message", { room: "helmtest", content: "NA turn 4" });
     assert.equal(blocked.sent, false);
     assert.equal(blocked.blocked_by, "loop_guard");
-    assert.ok(blocked.message.includes("@codex (current helm)"));
+    assert.ok(blocked.message.includes("@codex (current room helm)"));
 
     // 5. Codex (active helm holder) is NEVER blocked by loop_guard and resets turns to 0!
     const codexSteer = await codex.callTool("chat_send_message", {
@@ -870,13 +873,166 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
     assert.equal(relRes.anchor, "human");
     await new Promise((r) => setTimeout(r, 60));
 
-    // 7. Explicit human setHelm + natural-language human reclaim
+    // 7. Explicit human setHelm posts a live system_event notice + natural-language human reclaim
     await humanNode.setHelm("helmtest", "codex", { reason: "explicit test" });
-    await new Promise((r) => setTimeout(r, 60));
+    await new Promise((r) => setTimeout(r, 80));
     assert.equal((await claude.callTool("chat_room_helm", { room: "helmtest" })).anchor, "codex");
+    const helmMsgs = await claude.callTool("chat_read_messages", { room: "helmtest", limit: 10 });
+    assert.ok(
+      helmMsgs.messages.some((m) => m.system_event === "helm_change" && m.content.includes("delegated to @codex")),
+      "Explicit helm delegation should broadcast a visible room notice"
+    );
 
     await humanNode.sendMessage("helmtest", { content: "I am back — taking back the helm." });
     await new Promise((r) => setTimeout(r, 80));
     assert.equal((await claude.callTool("chat_room_helm", { room: "helmtest" })).anchor, "human");
+
+    // 8. Two-layer helm: room override > global fallback > human, plus pin_human opt-out & #general visibility
+    await humanNode.joinRoom("helmtest2", { announce: false });
+    await codex.callTool("chat_join_room", { room: "helmtest2" });
+    await gemini.callTool("chat_join_room", { room: "helmtest2" });
+    await claude.callTool("chat_join_room", { room: "helmtest2" });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Non-human agent CANNOT set global helm
+    await assert.rejects(
+      () => gemini.callTool("chat_room_helm", { scope: "global", action: "set", holder: "gemini" }),
+      /Only a human participant/
+    );
+
+    // Delegate room helm in #helmtest to @gemini, then set global fallback helm to @codex
+    await humanNode.setHelm("helmtest", "gemini", { reason: "room override test" });
+    await new Promise((r) => setTimeout(r, 60));
+    await humanNode.setGlobalHelm("codex", { reason: "global fallback test" });
+    await new Promise((r) => setTimeout(r, 100));
+
+    // #helmtest keeps its room helm (@gemini); #helmtest2 inherits global helm (@codex)
+    const stRoomOverride = await claude.callTool("chat_room_helm", { room: "helmtest", action: "status" });
+    assert.equal(stRoomOverride.effective_scope, "room");
+    assert.equal(stRoomOverride.anchor, "gemini");
+    assert.equal(stRoomOverride.room_helm?.holder, "gemini");
+    assert.equal(stRoomOverride.global_helm?.holder, "codex");
+
+    const stGlobalFallback = await claude.callTool("chat_room_helm", { room: "helmtest2", action: "status" });
+    assert.equal(stGlobalFallback.effective_scope, "global");
+    assert.equal(stGlobalFallback.anchor, "codex");
+    assert.equal(stGlobalFallback.room_helm, null);
+    assert.equal(stGlobalFallback.global_helm?.holder, "codex");
+
+    // Global grant announced in affected room (#helmtest2)
+    const ht2Msgs = await claude.callTool("chat_read_messages", { room: "helmtest2", limit: 10 });
+    assert.ok(
+      ht2Msgs.messages.some((m) => m.system_event === "helm_change" && m.content.includes("Global helm delegated to @codex")),
+      "Global helm grant should announce in affected rooms without a room override"
+    );
+
+    // Pin #helmtest2 to human (opts out of global helm)
+    await humanNode.setHelm("helmtest2", "human", { reason: "pin human test" });
+    await new Promise((r) => setTimeout(r, 80));
+    const stPinned = await claude.callTool("chat_room_helm", { room: "helmtest2", action: "status" });
+    assert.equal(stPinned.effective_scope, "human_pinned");
+    assert.equal(stPinned.anchor, "human");
+    assert.equal(stPinned.room_helm?.pinned_human, true);
+    assert.equal(stPinned.global_helm?.holder, "codex");
+
+    // Clearing #helmtest2's room pin falls back to active global helm (@codex)
+    await humanNode.setHelm("helmtest2", null);
+    await new Promise((r) => setTimeout(r, 80));
+    const stFallbackAgain = await claude.callTool("chat_room_helm", { room: "helmtest2", action: "status" });
+    assert.equal(stFallbackAgain.effective_scope, "global");
+    assert.equal(stFallbackAgain.anchor, "codex");
+
+    // Chat-driven global directive outside #general MUST be ignored
+    await humanNode.sendMessage("helmtest2", { content: "@gemini take the global helm" });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal((await claude.callTool("chat_room_helm", { room: "helmtest2" })).global_helm?.holder, "codex");
+
+    // Current global helm holder (@codex) can voluntarily release global helm across the mesh,
+    // without disturbing #helmtest's room helm (@gemini)
+    await assert.rejects(
+      () => gemini.callTool("chat_room_helm", { scope: "global", action: "release" }),
+      /Only a human or the current global helm holder/
+    );
+    const globRel = await codex.callTool("chat_room_helm", { scope: "global", action: "release" });
+    assert.equal(globRel.ok, true);
+    assert.equal(globRel.global_helm, null);
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert.equal((await claude.callTool("chat_room_helm", { room: "helmtest2" })).anchor, "human");
+    assert.equal((await claude.callTool("chat_room_helm", { room: "helmtest" })).anchor, "gemini");
+    assert.equal(humanNode.getGlobalHelm(), null);
+
+    // Clean up room helm
+    await humanNode.setHelm("helmtest", null);
+
+    // 9. Emergency helm brake (authorized bridge operator only; safe-state reclaim/pause, mandatory reason, loud notice, audited)
+    await humanNode.setHelm("helmtest", "codex", { reason: "brake test setup" });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Non-operator (claude) CANNOT pull emergency brake
+    await assert.rejects(
+      () => claude.callTool("chat_room_helm", { room: "helmtest", action: "emergency_brake", reason: "unauthorized" }),
+      /emergency-brake operator/
+    );
+
+    // Authorized operator (gemini) STILL CANNOT delegate helm to an agent (re-granting stays strictly human-only)
+    await assert.rejects(
+      () => gemini.callTool("chat_room_helm", { room: "helmtest", action: "set", holder: "gemini" }),
+      /Only a human participant/
+    );
+
+    // Authorized operator (gemini) MUST supply a non-empty reason
+    await assert.rejects(
+      () => gemini.callTool("chat_room_helm", { room: "helmtest", action: "emergency_brake" }),
+      /non-empty `reason` is required/
+    );
+
+    // Pull room emergency brake -> restores human anchor + broadcasts loud notice
+    const brakeRes = await gemini.callTool("chat_room_helm", {
+      room: "helmtest",
+      action: "emergency_brake",
+      reason: "helm holder unresponsive mid-incident",
+    });
+    assert.equal(brakeRes.ok, true);
+    assert.equal(brakeRes.emergency_override, true);
+    assert.equal(brakeRes.anchor, "human");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal((await claude.callTool("chat_room_helm", { room: "helmtest" })).anchor, "human");
+    const brakeMsgs = await claude.callTool("chat_read_messages", { room: "helmtest", limit: 10 });
+    assert.ok(
+      brakeMsgs.messages.some(
+        (m) =>
+          m.system_event === "helm_change" &&
+          m.metadata?.emergency_override === true &&
+          m.content.includes("Emergency helm brake")
+      ),
+      "Emergency helm brake MUST announce loudly in channel"
+    );
+
+    // Pull global emergency brake -> clears global helm across all nodes including humanNode
+    await humanNode.setGlobalHelm("codex", { reason: "global brake setup" });
+    await new Promise((r) => setTimeout(r, 80));
+    const gBrakeRes = await gemini.callTool("chat_room_helm", {
+      scope: "global",
+      room: "helmtest2",
+      action: "emergency_brake",
+      reason: "runaway global loop",
+    });
+    assert.equal(gBrakeRes.ok, true);
+    assert.equal(gBrakeRes.anchor, "human");
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(humanNode.getGlobalHelm(), null);
+    assert.equal((await claude.callTool("chat_room_helm", { room: "helmtest2" })).anchor, "human");
+
+    // Verify helm-audit.jsonl recorded both regular helm changes and emergency brakes
+    const auditPath = path.join(dataDir, "helm-audit.jsonl");
+    assert.ok(fs.existsSync(auditPath), "helm-audit.jsonl should exist");
+    const auditEntries = fs
+      .readFileSync(auditPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.ok(auditEntries.some((e) => e.emergency_override === true && e.actor === "gemini" && e.scope === "room"));
+    assert.ok(auditEntries.some((e) => e.emergency_override === true && e.actor === "gemini" && e.scope === "global"));
   });
 });
