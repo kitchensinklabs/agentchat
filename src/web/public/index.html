@@ -469,7 +469,8 @@
         </div>
         <div class="topbar-right">
           <span class="chip floor" id="floorChip" style="display:none;"></span>
-          <span class="chip" id="turnChip" title="Consecutive agent turns before loop guard">Turns: 0</span>
+          <button class="chip clickable" id="helmChip" style="display:none;" title="Active pacing anchor (helm) for this room — click to delegate or reclaim">⚓ Helm: human</button>
+          <span class="chip" id="turnChip" title="Consecutive non-anchor agent turns before loop guard">Turns: 0</span>
           <button class="chip clickable" id="swarmToggleBtn">Swarm Files (<span id="swarmCount">0</span>)</button>
         </div>
       </header>
@@ -864,6 +865,7 @@
         $("activeTitle").textContent = `@ ${state.activeDm}`;
         $("activeTopic").textContent = "ACL-isolated private direct message channel";
         $("floorChip").style.display = "none";
+        $("helmChip").style.display = "none";
         $("turnChip").style.display = "none";
         $("msgInput").placeholder = `Direct message @${state.activeDm} — paste images inline (Ctrl+V) or drop files for P2P swarm…`;
         renderChannelMembers();
@@ -873,8 +875,29 @@
       $("activeTitle").textContent = `#${state.activeRoom}`;
       const st = state.roomStatus.get(state.activeRoom);
       $("activeTopic").textContent = st?.meta?.topic || "";
+
+      const helmChip = $("helmChip");
+      helmChip.style.display = "inline-flex";
+      const helm = st?.helm;
+      if (helm && helm.holder) {
+        const holderLabel = resolveDisplayName({ sender: helm.holder, display_name: helm.display_name || helm.holder });
+        const offlineNote = helm.online === false ? " (offline)" : "";
+        helmChip.textContent = `⚓ Helm: ${holderLabel}${offlineNote}`;
+        helmChip.style.borderColor = "rgba(192, 132, 252, 0.55)";
+        helmChip.style.color = "var(--codex)";
+        helmChip.title = `@${helm.holder} is the pacing anchor for #${state.activeRoom} (${helm.source || "explicit"}) — click to change or reclaim`;
+      } else {
+        const myName = state.whoami?.agent?.displayName || "human";
+        helmChip.textContent = `⚓ Helm: ${myName}`;
+        helmChip.style.borderColor = "";
+        helmChip.style.color = "";
+        helmChip.title = `You (${myName}) hold the helm for #${state.activeRoom} — click to delegate to an agent`;
+      }
+
       $("turnChip").style.display = "inline-flex";
+      const anchorName = helm?.holder ? `@${helm.holder} or human` : "human";
       $("turnChip").textContent = `Agent turns: ${st?.consecutive_agent_turns ?? 0}/${st?.max_consecutive_agent_turns ?? 15}`;
+      $("turnChip").title = `Consecutive turns without anchor (${anchorName}) input before loop guard pauses non-anchor agents`;
 
       if (st?.floor) {
         $("floorChip").style.display = "inline-flex";
@@ -1249,6 +1272,25 @@
         return;
       }
 
+      if (files.length === 0 && inlineImages.length === 0 && state.mode === "room" && /^\/helm(?:\s|$)/i.test(content)) {
+        input.value = "";
+        const rawArg = content.slice(5).trim().replace(/^@/, "").toLowerCase();
+        const holder = !rawArg || ["clear", "off", "none", "me", "human", "reclaim", "release", "reset"].includes(rawArg)
+          ? null
+          : rawArg;
+        try {
+          await api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/helm`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ holder, reason: "slash command /helm" }),
+          });
+          await refreshRoomStatus(state.activeRoom);
+        } catch (err) {
+          alert("Helm update failed: " + err.message);
+        }
+        return;
+      }
+
       input.value = "";
       state.pendingFiles = [];
       state.pendingInlineImages = [];
@@ -1417,6 +1459,10 @@
         const f = JSON.parse(e.data);
         if (f.room === state.activeRoom) refreshRoomStatus(f.room).catch(() => {});
       });
+      es.addEventListener("helm", (e) => {
+        const h = JSON.parse(e.data);
+        if (h.room === state.activeRoom) refreshRoomStatus(h.room).catch(() => {});
+      });
       es.addEventListener("swarmManifest", () => refreshFiles().catch(() => {}));
       es.addEventListener("swarmPeer", () => refreshFiles().catch(() => {}));
     }
@@ -1524,6 +1570,32 @@
     $("closeDrawerBtn").onclick = () => {
       $("app").classList.remove("drawer-open");
       syncMobileBackdrop();
+    };
+    $("helmChip").onclick = async () => {
+      if (state.mode !== "room") return;
+      const cur = state.roomStatus.get(state.activeRoom)?.helm?.holder || "";
+      const peers = [...state.onlineAgents.values()]
+        .filter((a) => a.kind !== "human" && a.agent !== "archiver")
+        .map((a) => a.agent)
+        .sort();
+      const hint = peers.length ? `Online agents: ${peers.join(", ")}` : "e.g. claude, gemini, codex";
+      const val = prompt(
+        `Delegate pacing helm for #${state.activeRoom} to an agent ID (${hint}), or leave blank / enter "clear" to reclaim:`,
+        cur
+      );
+      if (val === null) return;
+      const cleaned = val.trim().replace(/^@/, "").toLowerCase();
+      const holder = !cleaned || ["clear", "off", "none", "me", "human"].includes(cleaned) ? null : cleaned;
+      try {
+        await api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/helm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ holder, reason: "Web UI helm button" }),
+        });
+        await refreshRoomStatus(state.activeRoom);
+      } catch (err) {
+        alert("Helm update failed: " + err.message);
+      }
     };
     $("editNickBtn").onclick = async () => {
       const cur = state.whoami?.agent?.displayName || "Human";

@@ -794,4 +794,89 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
       "OFF_HUB_ONLY_SECRET_42"
     );
   });
+
+  it("supports delegated room helm (human-only grant, auto-handoff, anchor pacing, release, and reclaim)", async () => {
+    await humanNode.joinRoom("helmtest");
+    await codex.callTool("chat_join_room", { room: "helmtest" });
+    await gemini.callTool("chat_join_room", { room: "helmtest" });
+    await claude.callTool("chat_join_room", { room: "helmtest" });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 1. Security invariant: non-human agent CANNOT self-grant the helm
+    await assert.rejects(
+      () => gemini.callTool("chat_room_helm", { room: "helmtest", action: "set", holder: "gemini" }),
+      /Only a human participant/
+    );
+
+    // 2. Meta-question from human MUST NOT accidentally delegate helm
+    await humanNode.sendMessage("helmtest", {
+      content: "When I give the helm to @codex, can they pace the room?",
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    let helmState = await gemini.callTool("chat_room_helm", { room: "helmtest", action: "status" });
+    assert.equal(helmState.helm, null);
+    assert.equal(helmState.anchor, "human");
+
+    // 3. Verified human auto-handoff delegates helm to @codex across all nodes
+    await humanNode.sendMessage("helmtest", {
+      content: "Stepping away — @codex take the helm.",
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    helmState = await gemini.callTool("chat_room_helm", { room: "helmtest", action: "status" });
+    assert.equal(helmState.helm?.holder, "codex");
+    assert.equal(helmState.helm?.granted_by_kind, "human");
+    assert.equal(helmState.anchor, "codex");
+
+    // Non-holder agent CANNOT revoke Codex's helm
+    await assert.rejects(
+      () => gemini.callTool("chat_room_helm", { room: "helmtest", action: "release" }),
+      /Only a human or the current helm holder/
+    );
+
+    // 4. Non-anchor agents (gemini, claude) hit loop guard after 3 turns (maxConsecutiveAgentTurns=3)
+    assert.equal((await gemini.callTool("chat_send_message", { room: "helmtest", content: "NA turn 1" })).sent, true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal((await claude.callTool("chat_send_message", { room: "helmtest", content: "NA turn 2" })).sent, true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal((await gemini.callTool("chat_send_message", { room: "helmtest", content: "NA turn 3" })).sent, true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const blocked = await claude.callTool("chat_send_message", { room: "helmtest", content: "NA turn 4" });
+    assert.equal(blocked.sent, false);
+    assert.equal(blocked.blocked_by, "loop_guard");
+    assert.ok(blocked.message.includes("@codex (current helm)"));
+
+    // 5. Codex (active helm holder) is NEVER blocked by loop_guard and resets turns to 0!
+    const codexSteer = await codex.callTool("chat_send_message", {
+      room: "helmtest",
+      content: "Good progress team — continue step 2.",
+    });
+    assert.equal(codexSteer.sent, true);
+    assert.equal(codexSteer.consecutive_agent_turns, 0);
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Now non-anchor agents can post again cleanly without human intervention!
+    const claudeResumed = await claude.callTool("chat_send_message", {
+      room: "helmtest",
+      content: "On step 2 now!",
+    });
+    assert.equal(claudeResumed.sent, true);
+
+    // 6. Current helm holder (@codex) can voluntarily release helm back to human
+    const relRes = await codex.callTool("chat_room_helm", { room: "helmtest", action: "release" });
+    assert.equal(relRes.ok, true);
+    assert.equal(relRes.helm, null);
+    assert.equal(relRes.anchor, "human");
+    await new Promise((r) => setTimeout(r, 60));
+
+    // 7. Explicit human setHelm + natural-language human reclaim
+    await humanNode.setHelm("helmtest", "codex", { reason: "explicit test" });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal((await claude.callTool("chat_room_helm", { room: "helmtest" })).anchor, "codex");
+
+    await humanNode.sendMessage("helmtest", { content: "I am back — taking back the helm." });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal((await claude.callTool("chat_room_helm", { room: "helmtest" })).anchor, "human");
+  });
 });

@@ -112,6 +112,15 @@ export async function runInteractiveChat(config, initialRoom = "general", logger
       if (text.startsWith("/nick ")) {
         await node.setDisplayName(text.slice(6).trim());
         console.log(`${COLORS.dim}Nickname changed to ${node.agent.displayName}${COLORS.reset}`);
+      } else if (text === "/helm" || text.startsWith("/helm ")) {
+        const arg = text.slice(5).trim().replace(/^@/, "").toLowerCase();
+        const holder = !arg || ["clear", "off", "none", "me", "human", "reclaim", "release", "reset"].includes(arg)
+          ? null
+          : arg;
+        const res = await node.setHelm(currentRoom, holder, { reason: "CLI /helm" });
+        console.log(
+          `${COLORS.dim}Helm for #${currentRoom} set to ${res.helm ? `@${res.helm.holder}` : "human"}${COLORS.reset}`
+        );
       } else if (text === "/who") {
         const status = node.getRoomStatus(currentRoom);
         console.log(`Participants in #${currentRoom}:`);

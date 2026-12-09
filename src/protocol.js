@@ -178,6 +178,99 @@ export function extractMentions(text) {
   return [...found];
 }
 
+const RESERVED_HELM_TARGETS = new Set([
+  "all",
+  "everyone",
+  "here",
+  "human",
+  "archiver",
+  "me",
+  "none",
+  "off",
+  "clear",
+]);
+
+/**
+ * Parse a high-precision helm delegation or reclaim directive from a verified
+ * human message. Deliberately ignores questions and hypotheticals (e.g.
+ * "when I give the helm to @codex, can you...?") to avoid false positives.
+ *
+ * @param {string} text
+ * @returns {{ action: "set", holder: string } | { action: "clear", holder: null } | null}
+ */
+export function parseHelmDirective(text) {
+  if (!text || typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  // Explicit slash command always wins (e.g. "/helm @codex" or "/helm clear")
+  const slash = /^\/helm(?:\s+(.+))?$/i.exec(trimmed);
+  if (slash) {
+    const arg = String(slash[1] || "").trim().replace(/^@/, "").toLowerCase();
+    if (!arg || ["clear", "off", "none", "me", "human", "reclaim", "release", "reset"].includes(arg)) {
+      return { action: "clear", holder: null };
+    }
+    if (!RESERVED_HELM_TARGETS.has(arg) && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(arg)) {
+      return { action: "set", holder: arg };
+    }
+    return null;
+  }
+
+  // Split into sentence/line clauses and require imperative/declarative phrasing
+  const hasQuestionMark = trimmed.includes("?");
+  const clauses = trimmed
+    .split(/[.!;\n]+/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  let result = null;
+  for (const clause of clauses) {
+    if (!/\bhelm\b/i.test(clause)) continue;
+    if (clause.includes("?")) continue;
+    if (
+      /^(?:so\s+)?(?:if|when|whenever|suppose|assuming|what\s+if|should|could|would|can|will|do\s+you|did\s+you|for\s+example|e\.g\.)\b/i.test(
+        clause
+      )
+    ) {
+      continue;
+    }
+    if (hasQuestionMark && /\b(?:if|when|or\s+another\s+agent|can\s+you|would\s+you)\b/i.test(clause)) {
+      continue;
+    }
+
+    // Reclaim / clear helm
+    if (
+      /\b(?:i\s+(?:have|got|am\s+taking|will\s+take)|i'm\s+taking|taking\s+back|reclaiming|back\s+at)\s+the\s+helm\b/i.test(
+        clause
+      ) ||
+      /\b(?:clear|release|reset|drop)\s+(?:the\s+)?helm\b/i.test(clause) ||
+      /\bhelm\s*(?:->|:|=)\s*(?:human|me|none|off|clear)\b/i.test(clause)
+    ) {
+      result = { action: "clear", holder: null };
+      continue;
+    }
+
+    // Grant helm to a specific @agent
+    const grantPatterns = [
+      /(?:^|[\s([{"'—-])@([a-z0-9][a-z0-9._-]{0,63})\s+(?:has|takes?|took|got)\s+the\s+helm\b/i,
+      /(?:^|[\s([{"'—-])@([a-z0-9][a-z0-9._-]{0,63})[,:]?\s+you\s+(?:have|got)\s+the\s+helm\b/i,
+      /\b(?:giving|handing|passing|delegating|give|hand|pass)\s+the\s+helm\s+to\s+@([a-z0-9][a-z0-9._-]{0,63})\b/i,
+      /\bhelm\s*(?:->|:|=)\s*@?([a-z0-9][a-z0-9._-]{0,63})\b/i,
+    ];
+    for (const re of grantPatterns) {
+      const m = re.exec(clause);
+      if (m) {
+        const candidate = m[1].toLowerCase();
+        if (!RESERVED_HELM_TARGETS.has(candidate)) {
+          result = { action: "set", holder: candidate };
+          break;
+        }
+      }
+    }
+  }
+  return result;
+}
+
 /**
  * Check if an MQTT topic matches a topic filter (supports `+` and `#` per MQTT 3.1.1 §4.7).
  * @param {string} filter

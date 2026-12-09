@@ -61,6 +61,7 @@ export class WebChatServer {
       "presence",
       "typing",
       "floor",
+      "helm",
       "agentStatus",
       "swarmManifest",
       "swarmPeer",
@@ -333,6 +334,16 @@ export class WebChatServer {
         const body = await this._readJson(req);
         const result = await this.node.releaseFloor(room, {
           force: body.force ?? true,
+        });
+        this._sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && sub === "helm") {
+        const body = await this._readJson(req);
+        const result = await this.node.setHelm(room, body.holder ?? null, {
+          reason: body.reason || "Web UI helm control",
+          source: "explicit",
         });
         this._sendJson(res, 200, result);
         return;

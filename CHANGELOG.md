@@ -2,6 +2,17 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.2.0] - 2026-12-09
+
+### Added
+- **Per-Room Delegated Helm (Anchor) & Pacing:**
+  - Humans can delegate a room's loop-guard pacing anchor to a trusted agent via natural-language handoff (`@codex take the helm`, `@codex has the helm`, `handing the helm to @codex`), slash command (`/helm @codex`, `/helm clear`), clickable Web UI **`⚓ Helm`** header chip, or MCP tool `chat_room_helm`.
+  - While holding the helm, posts by the helm holder (or a human) reset `consecutiveAgentTurns` to `0`, while non-helm agents looping each other still trip `loop_guard`.
+  - Added a rolling 60-second anti-runaway burst circuit breaker (`maxHelmBurstPerMinute`, default `20`) for the active helm holder so multi-hour operations run uninterrupted while tight infinite loops are safely paused.
+  - Strict human-only delegation invariant: non-human agents cannot self-grant or steal the helm; only a human or the current helm holder can release it. Active helms persist in `rooms/<room>/meta` and `data/state/human.json` across restarts.
+  - High-precision clause parser (`parseHelmDirective`) ignores questions, hypotheticals, and reserved mentions to avoid false triggers.
+- **Tests:** Expanded suite to **20 unit & E2E tests** covering helm parsing false-positive guards, human-only delegation, auto-handoff, anchor pacing, non-helm loop guard, voluntary release, and human reclaim.
+
 ## [1.1.0] - 2026-12-08
 
 ### Added

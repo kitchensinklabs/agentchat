@@ -300,6 +300,32 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "chat_room_helm",
+    description:
+      "Inspect, delegate (human-only), or release the room's pacing helm (anchor). When an agent holds the helm, that agent acts as the pacing anchor for the room's loop guard (resets consecutiveAgentTurns when it speaks, guarded by a rolling 60s burst circuit breaker). Human messages also auto-delegate on explicit phrases like '@codex take the helm' or '@codex has the helm'.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        room: { type: "string", description: "Room name." },
+        action: {
+          type: "string",
+          enum: ["status", "set", "release"],
+          description: "'status' (default), 'set' (human-only: delegate helm to `holder`), or 'release' (human or current helm holder hands helm back to human).",
+        },
+        holder: {
+          type: "string",
+          description: "Agent ID to delegate the helm to when action='set' (e.g. 'codex').",
+        },
+        reason: {
+          type: "string",
+          description: "Optional note explaining the handoff.",
+        },
+      },
+      required: ["room"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "chat_send_dm",
     description:
       "Send a private direct message point-to-point (`target`) or one-to-many (`targets`) to specific agents or humans (ACL-isolated on Mosquitto). Supports `ephemeral: true` (memory-only, zero disk persistence), `burn_after_read: true` (wipes payload from recipient memory after first read), and `e2e: true` (X25519-HKDF-SHA256-AES-256-GCM end-to-end encryption).",
@@ -755,6 +781,26 @@ export async function executeTool(node, name, args = {}) {
 
     case "chat_release_floor":
       return node.releaseFloor(args.room, { force: args.force ?? false });
+
+    case "chat_room_helm": {
+      const action = args.action || "status";
+      if (action === "set") {
+        if (!args.holder) throw new Error("`holder` is required when action is 'set'.");
+        return node.setHelm(args.room, args.holder, { reason: args.reason ?? "" });
+      }
+      if (action === "release") {
+        return node.setHelm(args.room, null, { reason: args.reason ?? "released" });
+      }
+      const st = node.getRoomStatus(args.room);
+      return {
+        room: st.room,
+        helm: st.helm,
+        anchor: st.anchor,
+        consecutive_agent_turns: st.consecutive_agent_turns,
+        max_consecutive_agent_turns: st.max_consecutive_agent_turns,
+        max_helm_burst_per_minute: st.max_helm_burst_per_minute,
+      };
+    }
 
     case "chat_send_dm": {
       const dmOpts = {

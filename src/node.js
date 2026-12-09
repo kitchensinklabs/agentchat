@@ -15,6 +15,7 @@ import {
   extractMentions,
   generateMessageId,
   makeTopics,
+  parseHelmDirective,
   parseTopic,
   sanitizeSegment,
 } from "./protocol.js";
@@ -98,7 +99,11 @@ export class AgentChatNode extends EventEmitter {
     this.roomReactions = new Map();
     /** @type {Map<string, string>} room -> lastSeenMessageId */
     this.readCursors = new Map();
-    /** @type {Map<string, number>} room -> consecutive non-human turns */
+    /** @type {Map<string, any>} room -> active delegated helm record */
+    this.roomHelm = new Map();
+    /** @type {Map<string, number[]>} room -> rolling 60s timestamps of delegated helm posts */
+    this.helmBurstTimestamps = new Map();
+    /** @type {Map<string, number>} room -> consecutive non-anchor agent turns */
     this.consecutiveAgentTurns = new Map();
     /** @type {Map<string, number>} room -> last post timestamp ms by self */
     this.lastSelfPostAt = new Map();
@@ -182,11 +187,19 @@ export class AgentChatNode extends EventEmitter {
       if (data.lastSeenDmId && !this.lastSeenDmId) {
         this.lastSeenDmId = String(data.lastSeenDmId);
       }
+      if (data.roomHelms && typeof data.roomHelms === "object") {
+        for (const [room, helm] of Object.entries(data.roomHelms)) {
+          if (helm?.holder && helm.granted_by_kind === "human" && !this.roomHelm.has(room)) {
+            this.roomHelm.set(room, helm);
+          }
+        }
+      }
       return {
         joinedRooms: Array.isArray(data.joinedRooms) ? data.joinedRooms : [],
+        roomHelms: data.roomHelms && typeof data.roomHelms === "object" ? data.roomHelms : {},
       };
     } catch {
-      return { joinedRooms: [] };
+      return { joinedRooms: [], roomHelms: {} };
     }
   }
 
@@ -200,6 +213,9 @@ export class AgentChatNode extends EventEmitter {
         joinedRooms: [...this.joinedRooms].sort(),
         readCursors: Object.fromEntries(this.readCursors.entries()),
         lastSeenDmId: this.lastSeenDmId || "",
+        ...(this.agent.kind === "human"
+          ? { roomHelms: Object.fromEntries(this.roomHelm.entries()) }
+          : {}),
         updated_at: new Date().toISOString(),
       };
       fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), "utf8");
@@ -269,6 +285,20 @@ export class AgentChatNode extends EventEmitter {
     ];
     for (const room of roomsToJoin) {
       await this.joinRoom(room, { announce: false });
+    }
+    // If human node holds persisted room helm delegations, re-publish retained room meta
+    // so delegated helms survive full broker restarts cleanly.
+    if (this.agent.kind === "human" && this.roomHelm.size > 0) {
+      for (const [room, helm] of this.roomHelm.entries()) {
+        if (helm?.holder && helm.granted_by_kind === "human") {
+          const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
+          const updatedMeta = { ...existing, room, helm };
+          this.roomMeta.set(room, updatedMeta);
+          await this.mqtt
+            .publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true })
+            .catch(() => {});
+        }
+      }
     }
     return info;
   }
@@ -430,6 +460,20 @@ export class AgentChatNode extends EventEmitter {
 
       case "room_meta": {
         this.roomMeta.set(parsed.room, { ...data, room: parsed.room });
+        if (data.helm && data.helm.holder && data.helm.granted_by_kind === "human") {
+          const prev = this.roomHelm.get(parsed.room);
+          this.roomHelm.set(parsed.room, data.helm);
+          if (!prev || prev.holder !== data.helm.holder || prev.granted_at !== data.helm.granted_at) {
+            this.consecutiveAgentTurns.set(parsed.room, 0);
+            this.emit("helm", { room: parsed.room, helm: data.helm });
+          }
+        } else if (Object.prototype.hasOwnProperty.call(data, "helm") && !data.helm) {
+          if (this.roomHelm.has(parsed.room)) {
+            this.roomHelm.delete(parsed.room);
+            this.consecutiveAgentTurns.set(parsed.room, 0);
+            this.emit("helm", { room: parsed.room, helm: null });
+          }
+        }
         break;
       }
 
@@ -482,6 +526,7 @@ export class AgentChatNode extends EventEmitter {
         if (!msg.id) msg.id = generateMessageId();
         const inserted = this._storeRoomMessage(parsed.room, msg);
         if (inserted) {
+          this._maybeApplyHumanHelmDirective(parsed.room, msg);
           this._recordTurn(parsed.room, msg);
           // Clear typing state for sender
           this.roomTyping.get(parsed.room)?.delete(msg.sender);
@@ -532,10 +577,134 @@ export class AgentChatNode extends EventEmitter {
     }
   }
 
+  getRoomHelm(roomInput) {
+    const room = sanitizeSegment(roomInput, "room");
+    const h = this.roomHelm.get(room) || this.roomMeta.get(room)?.helm || null;
+    if (h && h.holder && h.granted_by_kind === "human") {
+      return h;
+    }
+    return null;
+  }
+
+  _isAnchorSender(room, sender, senderKind) {
+    if (senderKind === "human") return true;
+    const helm = this.getRoomHelm(room);
+    return Boolean(helm && helm.holder === sender);
+  }
+
+  _maybeApplyHumanHelmDirective(room, msg, { publishRetained = false } = {}) {
+    if (!msg || msg.system_event || msg.sender_kind !== "human") return null;
+    const directive = parseHelmDirective(msg.content);
+    if (!directive) return null;
+
+    if (directive.action === "set") {
+      const helm = {
+        holder: directive.holder,
+        granted_by: msg.sender,
+        granted_by_kind: "human",
+        granted_at: msg.ts || new Date().toISOString(),
+        reason: "delegated in chat",
+        source: "auto_handoff",
+        message_id: msg.id || null,
+      };
+      this.roomHelm.set(room, helm);
+      this.consecutiveAgentTurns.set(room, 0);
+      this.emit("helm", { room, helm });
+      if (publishRetained && this.agent.kind === "human") {
+        const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
+        const updatedMeta = { ...existing, room, helm };
+        this.roomMeta.set(room, updatedMeta);
+        this._persistState();
+        this.mqtt
+          .publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true })
+          .catch(() => {});
+      }
+      return helm;
+    }
+
+    if (directive.action === "clear") {
+      this.roomHelm.delete(room);
+      this.consecutiveAgentTurns.set(room, 0);
+      this.emit("helm", { room, helm: null });
+      if (publishRetained && this.agent.kind === "human") {
+        const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
+        const updatedMeta = { ...existing, room, helm: null };
+        this.roomMeta.set(room, updatedMeta);
+        this._persistState();
+        this.mqtt
+          .publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true })
+          .catch(() => {});
+      }
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * Explicitly delegate the room's pacing helm (anchor) to an agent (human-only)
+   * or reclaim/release it back to human (`holder = null`).
+   */
+  async setHelm(roomInput, holderInput = null, { reason = "", source = "explicit" } = {}) {
+    const room = sanitizeSegment(roomInput, "room");
+    const cleanHolder =
+      holderInput === null || holderInput === undefined || String(holderInput).trim() === ""
+        ? null
+        : sanitizeSegment(String(holderInput).replace(/^@/, "").trim().toLowerCase(), "holder");
+
+    if (cleanHolder !== null) {
+      if (this.agent.kind !== "human") {
+        throw new Error("Only a human participant can delegate the helm to an agent.");
+      }
+      if (["all", "everyone", "human", "archiver"].includes(cleanHolder)) {
+        throw new Error(`Cannot assign helm to "${cleanHolder}".`);
+      }
+      const helm = {
+        holder: cleanHolder,
+        granted_by: this.agent.id,
+        granted_by_kind: "human",
+        granted_at: new Date().toISOString(),
+        reason: String(reason || "").trim() || "explicit delegation",
+        source,
+      };
+      this.roomHelm.set(room, helm);
+      this.consecutiveAgentTurns.set(room, 0);
+      const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
+      const updatedMeta = { ...existing, room, helm };
+      this.roomMeta.set(room, updatedMeta);
+      this._persistState();
+      await this.mqtt.publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true });
+      this.emit("helm", { room, helm });
+      return { ok: true, room, helm, anchor: helm.holder };
+    }
+
+    // Releasing / clearing the helm: allowed by human OR by the current helm holder
+    const current = this.getRoomHelm(room);
+    if (this.agent.kind !== "human" && current && current.holder !== this.agent.id) {
+      throw new Error(
+        `Only a human or the current helm holder (@${current.holder}) can release the helm in #${room}.`
+      );
+    }
+    this.roomHelm.delete(room);
+    this.consecutiveAgentTurns.set(room, 0);
+    const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
+    const updatedMeta = { ...existing, room, helm: null };
+    this.roomMeta.set(room, updatedMeta);
+    this._persistState();
+    await this.mqtt.publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true });
+    this.emit("helm", { room, helm: null });
+    return { ok: true, room, helm: null, anchor: "human" };
+  }
+
   _recordTurn(room, msg) {
     if (msg.system_event) return;
-    if (msg.sender_kind === "human") {
+    if (this._isAnchorSender(room, msg.sender, msg.sender_kind)) {
       this.consecutiveAgentTurns.set(room, 0);
+      if (msg.sender_kind !== "human") {
+        const now = Date.now();
+        const recent = (this.helmBurstTimestamps.get(room) || []).filter((ts) => now - ts < 60_000);
+        recent.push(now);
+        this.helmBurstTimestamps.set(room, recent);
+      }
     } else {
       const prev = this.consecutiveAgentTurns.get(room) || 0;
       this.consecutiveAgentTurns.set(room, prev + 1);
@@ -916,22 +1085,43 @@ export class AgentChatNode extends EventEmitter {
       await this.joinRoom(room, { announce: false, historyLimit: 10 });
     }
 
-    // Loop guard for autonomous agent-to-agent conversations
+    // Loop guard for autonomous agent-to-agent conversations (respects delegated helm anchor!)
+    const activeHelm = this.getRoomHelm(room);
+    const isHelmHolder = Boolean(activeHelm && activeHelm.holder === this.agent.id);
     const maxTurns = this.config.maxConsecutiveAgentTurns;
     const currentTurns = this.consecutiveAgentTurns.get(room) || 0;
-    if (
-      !bypassLoopGuard &&
-      this.agent.kind !== "human" &&
-      maxTurns > 0 &&
-      currentTurns >= maxTurns
-    ) {
-      return {
-        sent: false,
-        blocked_by: "loop_guard",
-        consecutive_agent_turns: currentTurns,
-        max_consecutive_agent_turns: maxTurns,
-        message: `Loop guard paused sending after ${currentTurns} consecutive agent-only turns in #${room}. Wait for a human message or pass bypass_loop_guard=true if explicitly instructed.`,
-      };
+
+    if (!bypassLoopGuard && this.agent.kind !== "human") {
+      if (isHelmHolder) {
+        // Delegated helm holder paces the room and is NOT blocked by consecutiveAgentTurns.
+        // Only a rolling 60-second burst circuit breaker guards against tight runaway loops.
+        const maxBurst = this.config.maxHelmBurstPerMinute ?? 20;
+        const now = Date.now();
+        const recent = (this.helmBurstTimestamps.get(room) || []).filter((ts) => now - ts < 60_000);
+        this.helmBurstTimestamps.set(room, recent);
+        if (maxBurst > 0 && recent.length >= maxBurst) {
+          return {
+            sent: false,
+            blocked_by: "helm_burst_guard",
+            helm_holder: activeHelm.holder,
+            posts_last_minute: recent.length,
+            max_helm_burst_per_minute: maxBurst,
+            message: `Helm burst circuit breaker paused @${activeHelm.holder} after ${recent.length} posts in 60s in #${room}. Wait briefly or pass bypass_loop_guard=true.`,
+          };
+        }
+      } else if (maxTurns > 0 && currentTurns >= maxTurns) {
+        const anchorHint = activeHelm
+          ? `Wait for @${activeHelm.holder} (current helm) or a human message`
+          : "Wait for a human message";
+        return {
+          sent: false,
+          blocked_by: "loop_guard",
+          consecutive_agent_turns: currentTurns,
+          max_consecutive_agent_turns: maxTurns,
+          helm: activeHelm,
+          message: `Loop guard paused sending after ${currentTurns} consecutive non-anchor turns in #${room}. ${anchorHint} or pass bypass_loop_guard=true if explicitly instructed.`,
+        };
+      }
     }
 
     // Rate-limit / burst guard
@@ -973,8 +1163,9 @@ export class AgentChatNode extends EventEmitter {
     );
 
     this.lastSelfPostAt.set(room, Date.now());
-    // Store locally, update turn counter, and advance own cursor immediately
+    // Store locally, apply any verified human helm handoff, update turn counter, and advance cursor
     if (this._storeRoomMessage(room, { ...msg, verified_sender: this.agent.id })) {
+      this._maybeApplyHumanHelmDirective(room, msg, { publishRetained: true });
       this._recordTurn(room, msg);
     }
     this._advanceCursor(room, msg.id);
@@ -1947,14 +2138,31 @@ export class AgentChatNode extends EventEmitter {
     const activeFloor =
       rawFloor && rawFloor.expires_at_ms > now ? rawFloor : null;
 
+    const activeHelm = this.getRoomHelm(room);
+    const helmView = activeHelm
+      ? {
+          ...activeHelm,
+          display_name:
+            this.globalAgents.get(activeHelm.holder)?.display_name ||
+            presenceMap.get(activeHelm.holder)?.display_name ||
+            activeHelm.holder,
+          online: this.globalAgents.has(activeHelm.holder)
+            ? this.globalAgents.get(activeHelm.holder)?.status === "online"
+            : true,
+        }
+      : null;
+
     return {
       room,
       meta: this.roomMeta.get(room) || { room, topic: "", description: "" },
       joined: this.joinedRooms.has(room),
       participants: participants.sort((a, b) => a.agent.localeCompare(b.agent)),
       floor: activeFloor,
+      helm: helmView,
+      anchor: helmView ? helmView.holder : "human",
       consecutive_agent_turns: this.consecutiveAgentTurns.get(room) || 0,
       max_consecutive_agent_turns: this.config.maxConsecutiveAgentTurns,
+      max_helm_burst_per_minute: this.config.maxHelmBurstPerMinute ?? 20,
       cursor: this.readCursors.get(room) || null,
       buffered_message_count: (this.roomMessages.get(room) || []).length,
     };

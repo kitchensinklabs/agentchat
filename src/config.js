@@ -213,6 +213,12 @@ export function loadConfig(overrides = {}) {
         env.AGENTCHAT_MAX_AGENT_TURNS,
         fileCfg.maxConsecutiveAgentTurns ?? 15
       ),
+    maxHelmBurstPerMinute:
+      overrides.maxHelmBurstPerMinute ??
+      parseIntOpt(
+        env.AGENTCHAT_MAX_HELM_BURST_PER_MIN,
+        fileCfg.maxHelmBurstPerMinute ?? 20
+      ),
     minPostIntervalMs:
       overrides.minPostIntervalMs ??
       parseIntOpt(env.AGENTCHAT_COOLDOWN_MS, fileCfg.minPostIntervalMs ?? 300),

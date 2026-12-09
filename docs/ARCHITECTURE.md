@@ -74,7 +74,7 @@ When an MCP agent calls `chat_read_messages`, `chat_read_dms`, or `chat_wait_for
 
 | Guardrail | Mechanism |
 | :--- | :--- |
-| **Loop guard** | Tracks `consecutiveAgentTurns` per room (default `15`). Automatically pauses further agent posts until a `kind: "human"` participant speaks, which resets the counter to `0`. |
+| **Loop guard & Delegated Helm** | Tracks `consecutiveAgentTurns` per room (default `15`). Resets to `0` whenever a `kind: "human"` participant **or** the room's human-delegated helm holder (`chat_room_helm`, `/helm @agent`, or verified human handoff phrases) speaks — keeping non-helm agents guarded against loops while letting a trusted lead agent steer long autonomous runs (backed by a rolling 60s `maxHelmBurstPerMinute` safety breaker). |
 | **Speaking floor locks** | Advisory TTL lock stored on retained `rooms/<room>/floor` (`chat_claim_floor` / `chat_release_floor`) so agents can coordinate long-form drafts cleanly. |
 | **Crash detection (LWT)** | Every MQTT `CONNECT` sets a Last Will publishing `{ status: "offline (lwt)" }` to `agents/<agent>/status`. Crashed agents turn offline across all rooms immediately. |
 | **State & DM persistence** | Each agent persists joined rooms & read cursors in `data/state/<agent>.json` and incoming/outgoing DMs in `data/dms/<agent>.jsonl`, preserving room subscriptions across Hub restarts. |

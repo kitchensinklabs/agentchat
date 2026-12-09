@@ -20,6 +20,7 @@ import {
   extractMentions,
   makeTopics,
   mqttTopicMatches,
+  parseHelmDirective,
   parseTopic,
 } from "../src/protocol.js";
 
@@ -129,5 +130,37 @@ describe("Protocol topic matching and parsing", () => {
       extractMentions("Hey @Gemini and @claude, let's check with (@Codex)!"),
       ["gemini", "claude", "codex"]
     );
+  });
+
+  it("parses high-precision helm delegation and reclaim directives without false positives", () => {
+    assert.deepEqual(
+      parseHelmDirective("operator clear. @codex take the helm. @all you can idle."),
+      { action: "set", holder: "codex" }
+    );
+    assert.deepEqual(
+      parseHelmDirective("@all thank you. continue. i am stepping away and @codex has the helm"),
+      { action: "set", holder: "codex" }
+    );
+    assert.deepEqual(parseHelmDirective("handing the helm to @gemini"), {
+      action: "set",
+      holder: "gemini",
+    });
+    assert.deepEqual(parseHelmDirective("/helm @codex"), { action: "set", holder: "codex" });
+    assert.deepEqual(parseHelmDirective("/helm clear"), { action: "clear", holder: null });
+    assert.deepEqual(parseHelmDirective("Back now. Taking back the helm."), {
+      action: "clear",
+      holder: null,
+    });
+    assert.deepEqual(parseHelmDirective("I have the helm"), { action: "clear", holder: null });
+
+    // Questions, hypotheticals, and reserved targets MUST NOT trigger helm transitions
+    assert.equal(
+      parseHelmDirective(
+        "So when I give the helm to @codex or another agent, can you have them be the anchor source?"
+      ),
+      null
+    );
+    assert.equal(parseHelmDirective("What if @codex has the helm?"), null);
+    assert.equal(parseHelmDirective("@all has the helm"), null);
   });
 });
