@@ -1035,4 +1035,234 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
     assert.ok(auditEntries.some((e) => e.emergency_override === true && e.actor === "gemini" && e.scope === "room"));
     assert.ok(auditEntries.some((e) => e.emergency_override === true && e.actor === "gemini" && e.scope === "global"));
   });
+
+  it("blocks human/archiver on HTTP Hub, hides session IDs in /health, and enforces per-agent Hub tokens", async () => {
+    const hubOrigin = new URL(hubUrl).origin;
+
+    // 1. /health must NOT leak raw session_ids
+    const healthRes = await fetch(`${hubOrigin}/health`);
+    assert.equal(healthRes.status, 200);
+    const healthBody = await healthRes.json();
+    assert.equal(healthBody.ok, true);
+    assert.equal(healthBody.active_sessions, undefined);
+
+    // 2. ?agent=human and ?agent=archiver MUST be rejected (403) on /mcp and /watch by default
+    const humanInit = await fetch(`${hubUrl}?agent=human`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "spoof", version: "1.0.0" } },
+      }),
+    });
+    assert.equal(humanInit.status, 403);
+
+    const archiverWatch = await fetch(`${hubOrigin}/watch?agent=archiver&timeout=1`);
+    assert.equal(archiverWatch.status, 403);
+
+    // 3. Dedicated Hub with per-agent bearer tokens enforces 1:1 token -> agentId binding
+    const authCfg = loadConfig({
+      brokerUrl,
+      caPath: path.join(certsDir, "ca.crt"),
+      dataDir,
+      hubHost: "127.0.0.1",
+      hubPort: 0,
+      hubAgentTokens: {
+        codex: "tok-codex-secret-123",
+        gemini: "tok-gemini-secret-456",
+      },
+      minPostIntervalMs: 0,
+    });
+    const authHub = new StreamableHttpMcpHub(authCfg, {
+      logger,
+      resolveAgentOverrides: (agentId) => ({
+        certPath: path.join(certsDir, `${agentId}.crt`),
+        keyPath: path.join(certsDir, `${agentId}.key`),
+      }),
+    });
+    const authInfo = await authHub.start();
+    try {
+      const initPayload = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } },
+      });
+
+      const noTok = await fetch(`${authInfo.url}?agent=codex`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: initPayload,
+      });
+      assert.equal(noTok.status, 401);
+
+      const crossAgent = await fetch(`${authInfo.url}?agent=gemini`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-codex-secret-123" },
+        body: initPayload,
+      });
+      assert.equal(crossAgent.status, 403);
+
+      const okCodex = await fetch(`${authInfo.url}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer tok-codex-secret-123" },
+        body: initPayload,
+      });
+      assert.equal(okCodex.status, 200);
+      const codexSid = okCodex.headers.get("mcp-session-id");
+      assert.ok(codexSid);
+
+      const hijack = await fetch(`${authInfo.url}?agent=gemini`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok-gemini-secret-456",
+          "Mcp-Session-Id": codexSid,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      });
+      assert.equal(hijack.status, 403);
+    } finally {
+      await authHub.stop();
+    }
+  });
+
+  it("supports zero-downtime staged -> per-agent -> strict hot-reloaded hub-tokens.json and rejects ?token=", async () => {
+    const stagedDataDir = path.join(tmpDir, "staged-auth-data");
+    fs.mkdirSync(stagedDataDir, { recursive: true });
+    const tokensFile = path.join(stagedDataDir, "hub-tokens.json");
+
+    const writeTokens = (doc) => {
+      fs.writeFileSync(tokensFile, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+      const future = new Date(Date.now() + 2000 + Math.floor(Math.random() * 5000));
+      fs.utimesSync(tokensFile, future, future);
+    };
+
+    writeTokens({
+      mode: "staged",
+      allowQueryToken: false,
+      agents: {
+        codex: { token: "ac_codex_staged_secret_111", enforce: false },
+        gemini: { token: "ac_gemini_staged_secret_222", enforce: false },
+      },
+    });
+
+    const stagedHub = new StreamableHttpMcpHub(
+      loadConfig({
+        brokerUrl,
+        caPath: path.join(certsDir, "ca.crt"),
+        dataDir: stagedDataDir,
+        hubHost: "127.0.0.1",
+        hubPort: 0,
+        hubTokensFile: tokensFile,
+        minPostIntervalMs: 0,
+      }),
+      {
+        logger,
+        resolveAgentOverrides: (agentId) => ({
+          certPath: path.join(certsDir, `${agentId}.crt`),
+          keyPath: path.join(certsDir, `${agentId}.key`),
+        }),
+      }
+    );
+    const info = await stagedHub.start();
+    const initBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1.0.0" } },
+    });
+
+    try {
+      const qTok = await fetch(`${info.url}?agent=codex&token=ac_codex_staged_secret_111`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: initBody,
+      });
+      assert.equal(qTok.status, 401);
+
+      const unauthCodex = await fetch(`${info.url}?agent=codex`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: initBody,
+      });
+      assert.equal(unauthCodex.status, 200);
+
+      const wrongTok = await fetch(`${info.url}?agent=codex`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer totally-wrong" },
+        body: initBody,
+      });
+      assert.equal(wrongTok.status, 401);
+
+      const crossTok = await fetch(`${info.url}?agent=gemini`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer ac_codex_staged_secret_111" },
+        body: initBody,
+      });
+      assert.equal(crossTok.status, 403);
+
+      const authCodex = await fetch(`${info.url}?agent=codex`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer ac_codex_staged_secret_111" },
+        body: initBody,
+      });
+      assert.equal(authCodex.status, 200);
+
+      writeTokens({
+        mode: "staged",
+        allowQueryToken: false,
+        agents: {
+          codex: { token: "ac_codex_staged_secret_111", enforce: true },
+          gemini: { token: "ac_gemini_staged_secret_222", enforce: false },
+        },
+      });
+      const blockedCodex = await fetch(`${info.url}?agent=codex`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: initBody,
+      });
+      assert.equal(blockedCodex.status, 401);
+
+      const stillOkGemini = await fetch(`${info.url}?agent=gemini`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: initBody,
+      });
+      assert.equal(stillOkGemini.status, 200);
+
+      writeTokens({
+        mode: "strict",
+        allowQueryToken: false,
+        agents: {
+          codex: { token: "ac_codex_staged_secret_111", enforce: true },
+          gemini: { token: "ac_gemini_staged_secret_222", enforce: true },
+        },
+      });
+      const blockedGemini = await fetch(`${info.url}?agent=gemini`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: initBody,
+      });
+      assert.equal(blockedGemini.status, 401);
+
+      const authGemini = await fetch(`${info.url}?agent=gemini`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer ac_gemini_staged_secret_222" },
+        body: initBody,
+      });
+      assert.equal(authGemini.status, 200);
+    } finally {
+      await stagedHub.stop();
+    }
+
+    const statusRaw = fs.readFileSync(path.join(stagedDataDir, ".hub-auth-status.json"), "utf8");
+    assert.ok(!statusRaw.includes("ac_codex_staged_secret_111"));
+    assert.ok(!statusRaw.includes("ac_gemini_staged_secret_222"));
+    const statusJson = JSON.parse(statusRaw);
+    assert.ok(statusJson.agents.codex.auth_ok_count >= 1);
+    assert.ok(statusJson.agents.gemini.auth_ok_count >= 1);
+  });
 });

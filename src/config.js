@@ -326,6 +326,29 @@ export function loadConfig(overrides = {}) {
       parseIntOpt(env.AGENTCHAT_HUB_PORT, fileCfg.hubPort ?? 3847),
     hubToken:
       overrides.hubToken ?? env.AGENTCHAT_HUB_TOKEN ?? fileCfg.hubToken ?? "",
+    hubTokensFile:
+      overrides.hubTokensFile ??
+      env.AGENTCHAT_HUB_TOKENS_FILE ??
+      fileCfg.hubTokensFile ??
+      path.join(
+        overrides.dataDir ?? env.AGENTCHAT_DATA_DIR ?? fileCfg.dataDir ?? path.resolve(process.cwd(), "data"),
+        "hub-tokens.json"
+      ),
+    hubAllowQueryToken:
+      overrides.hubAllowQueryToken ??
+      parseBool(env.AGENTCHAT_HUB_ALLOW_QUERY_TOKEN, fileCfg.hubAllowQueryToken ?? false),
+    hubAgentTokens: {
+      ...(fileCfg.hubAgentTokens || {}),
+      ...Object.fromEntries(
+        Object.entries(fileCfg.agents || {})
+          .filter(([, v]) => v && typeof v.hubToken === "string" && v.hubToken.trim())
+          .map(([k, v]) => [sanitizeSegment(k, "agent"), v.hubToken.trim()])
+      ),
+      ...(overrides.hubAgentTokens || {}),
+    },
+    hubAllowHuman:
+      overrides.hubAllowHuman ??
+      parseBool(env.AGENTCHAT_HUB_ALLOW_HUMAN, fileCfg.hubAllowHuman ?? false),
     agentsConfig: fileCfg.agents || {},
 
     logLevel:

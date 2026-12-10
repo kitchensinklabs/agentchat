@@ -33,6 +33,9 @@ export class StreamableHttpMcpHub {
     this.nodesByAgent = new Map();
     /** @type {Map<string, Promise<AgentChatNode>>} */
     this._connectingNodes = new Map();
+    this._tokensFileCache = { path: null, mtimeMs: -1, data: null };
+    this._authTelemetry = new Map();
+    this._authStatusTimer = null;
   }
 
   start() {
@@ -52,6 +55,16 @@ export class StreamableHttpMcpHub {
         const addr = this.server.address();
         const port = typeof addr === "object" && addr ? addr.port : this.baseConfig.hubPort;
         const url = `http://${this.baseConfig.hubHost}:${port}/mcp`;
+        const isLoopback = ["127.0.0.1", "::1", "localhost"].includes(this.baseConfig.hubHost);
+        const liveAuth = this._loadLiveAuthConfig();
+        const hasAuth =
+          Boolean(liveAuth.hubToken) ||
+          Object.keys(liveAuth.agentTokenEntries || {}).length > 0;
+        if (!isLoopback && !hasAuth) {
+          this.logger?.warn(
+            `[SECURITY] HTTP MCP Hub bound to non-loopback host "${this.baseConfig.hubHost}" without hubToken or hub-tokens.json. Set hubHost="127.0.0.1" or run scripts/mint-hub-tokens.js.`
+          );
+        }
         this.logger?.info(`Streamable HTTP MCP Hub listening on ${url}`);
         resolve({ host: this.baseConfig.hubHost, port, url });
       });
@@ -66,16 +79,306 @@ export class StreamableHttpMcpHub {
       await node.disconnect().catch(() => {});
     }
     this.nodesByAgent.clear();
+    if (this._authStatusTimer) {
+      clearTimeout(this._authStatusTimer);
+      this._authStatusTimer = null;
+    }
+    this._flushAuthTelemetry();
     if (!this.server) return;
     this.server.closeAllConnections?.();
     await new Promise((resolve) => this.server.close(() => resolve()));
     this.server = null;
   }
 
-  _checkAuth(req) {
-    if (!this.baseConfig.hubToken) return true;
-    const auth = req.headers["authorization"] || "";
-    return auth === `Bearer ${this.baseConfig.hubToken}`;
+  _tokenEquals(a, b) {
+    if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+    const ba = Buffer.from(a, "utf8");
+    const bb = Buffer.from(b, "utf8");
+    if (ba.length !== bb.length) return false;
+    return crypto.timingSafeEqual(ba, bb);
+  }
+
+  _extractPresentedToken(req, url, allowQueryToken = false) {
+    const auth = String(req.headers["authorization"] || "");
+    if (auth.toLowerCase().startsWith("bearer ")) {
+      return { token: auth.slice(7).trim(), source: "bearer" };
+    }
+    const headerTok = req.headers["x-hub-token"];
+    if (typeof headerTok === "string" && headerTok.trim()) {
+      return { token: headerTok.trim(), source: "header" };
+    }
+    const queryTok = url?.searchParams?.get("token");
+    if (queryTok && queryTok.trim()) {
+      if (!allowQueryToken) {
+        return { token: queryTok.trim(), source: "query_disallowed" };
+      }
+      return { token: queryTok.trim(), source: "query" };
+    }
+    return { token: "", source: "none" };
+  }
+
+  _readHubTokensFile(filePath) {
+    if (!filePath) return null;
+    try {
+      const st = fs.statSync(filePath);
+      if (this._tokensFileCache.path === filePath && this._tokensFileCache.mtimeMs === st.mtimeMs) {
+        return this._tokensFileCache.data;
+      }
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      this._tokensFileCache = { path: filePath, mtimeMs: st.mtimeMs, data: parsed };
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  _recordAuthTelemetry(agentId, outcome, source = "none") {
+    if (!agentId) return;
+    const now = new Date().toISOString();
+    const prev = this._authTelemetry.get(agentId) || {
+      agent: agentId,
+      auth_ok_count: 0,
+      unauth_allowed_count: 0,
+      rejected_count: 0,
+      last_auth_ok_at: null,
+      last_auth_source: null,
+      last_unauth_at: null,
+      last_rejected_at: null,
+    };
+    if (outcome === "auth_ok") {
+      prev.auth_ok_count += 1;
+      prev.last_auth_ok_at = now;
+      prev.last_auth_source = source;
+    } else if (outcome === "unauth_allowed") {
+      prev.unauth_allowed_count += 1;
+      prev.last_unauth_at = now;
+    } else if (outcome === "rejected") {
+      prev.rejected_count += 1;
+      prev.last_rejected_at = now;
+    }
+    this._authTelemetry.set(agentId, prev);
+    if (!this._authStatusTimer) {
+      this._authStatusTimer = setTimeout(() => {
+        this._authStatusTimer = null;
+        this._flushAuthTelemetry();
+      }, 400);
+      this._authStatusTimer.unref?.();
+    }
+  }
+
+  _flushAuthTelemetry() {
+    if (!this.baseConfig.dataDir || this._authTelemetry.size === 0) return;
+    try {
+      const statusPath = path.join(this.baseConfig.dataDir, ".hub-auth-status.json");
+      const tmpPath = `${statusPath}.tmp.${process.pid}`;
+      const live = this._loadLiveAuthConfig();
+      const payload = {
+        updated_at: new Date().toISOString(),
+        mode: live.enforcementMode,
+        allow_query_token: live.allowQueryToken,
+        agents: Object.fromEntries(this._authTelemetry.entries()),
+      };
+      fs.mkdirSync(this.baseConfig.dataDir, { recursive: true });
+      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+      fs.renameSync(tmpPath, statusPath);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  _loadLiveAuthConfig() {
+    let hubToken = this.baseConfig.hubToken || "";
+    /** @type {Record<string, { token: string, enforce: boolean }>} */
+    const agentTokenEntries = {};
+    for (const [k, v] of Object.entries(this.baseConfig.hubAgentTokens || {})) {
+      if (typeof v === "string" && v.trim()) {
+        agentTokenEntries[sanitizeSegment(k, "agent")] = { token: v.trim(), enforce: true };
+      }
+    }
+    let agentsMap = this.baseConfig.agentsConfig || {};
+    let allowHuman = Boolean(this.baseConfig.hubAllowHuman);
+    let allowQueryToken = Boolean(this.baseConfig.hubAllowQueryToken);
+    let enforcementMode = "strict";
+    let tokensFile = this.baseConfig.hubTokensFile || "";
+
+    if (this.baseConfig.configPath && fs.existsSync(this.baseConfig.configPath)) {
+      try {
+        const latest = JSON.parse(fs.readFileSync(this.baseConfig.configPath, "utf8"));
+        if (typeof latest.hubToken === "string" && latest.hubToken.trim() && !hubToken) {
+          hubToken = latest.hubToken.trim();
+        }
+        if (latest.hubAllowHuman !== undefined) {
+          allowHuman = Boolean(latest.hubAllowHuman);
+        }
+        if (latest.hubAllowQueryToken !== undefined) {
+          allowQueryToken = Boolean(latest.hubAllowQueryToken);
+        }
+        if (typeof latest.hubTokensFile === "string" && latest.hubTokensFile.trim()) {
+          tokensFile = latest.hubTokensFile.trim();
+        }
+        if (latest.hubAgentTokens && typeof latest.hubAgentTokens === "object") {
+          for (const [k, v] of Object.entries(latest.hubAgentTokens)) {
+            if (typeof v === "string" && v.trim()) {
+              agentTokenEntries[sanitizeSegment(k, "agent")] = { token: v.trim(), enforce: true };
+            }
+          }
+        }
+        if (latest.agents && typeof latest.agents === "object") {
+          agentsMap = latest.agents;
+          for (const [k, v] of Object.entries(latest.agents)) {
+            if (v && typeof v.hubToken === "string" && v.hubToken.trim()) {
+              agentTokenEntries[sanitizeSegment(k, "agent")] = { token: v.hubToken.trim(), enforce: true };
+            }
+          }
+        }
+      } catch {
+        // fall back to startup config
+      }
+    }
+
+    // Load dedicated chmod 600 hub-tokens.json store (supports zero-downtime staged rollout)
+    const fileData = this._readHubTokensFile(tokensFile);
+    if (fileData && typeof fileData === "object") {
+      if (fileData.mode === "staged" || fileData.mode === "strict") {
+        enforcementMode = fileData.mode;
+      }
+      if (fileData.allowQueryToken !== undefined) {
+        allowQueryToken = Boolean(fileData.allowQueryToken);
+      }
+      if (fileData.agents && typeof fileData.agents === "object") {
+        for (const [k, v] of Object.entries(fileData.agents)) {
+          const aid = sanitizeSegment(k, "agent");
+          if (typeof v === "string" && v.trim()) {
+            agentTokenEntries[aid] = { token: v.trim(), enforce: enforcementMode === "strict" };
+          } else if (v && typeof v === "object" && typeof v.token === "string" && v.token.trim()) {
+            agentTokenEntries[aid] = {
+              token: v.token.trim(),
+              enforce: enforcementMode === "strict" ? true : Boolean(v.enforce),
+            };
+          }
+        }
+      }
+    }
+
+    return { hubToken, agentTokenEntries, agentsMap, allowHuman, allowQueryToken, enforcementMode };
+  }
+
+  _isAgentPermittedOnHub(cleanId, agentsMap, allowHuman) {
+    if (cleanId === "archiver") {
+      return { ok: false, status: 403, error: `Identity "archiver" is reserved and not permitted on the MCP Hub.` };
+    }
+    const entry = agentsMap?.[cleanId];
+    const isHuman = cleanId === "human" || entry?.kind === "human";
+    if (isHuman && !allowHuman) {
+      return {
+        ok: false,
+        status: 403,
+        error: `Human identity "${cleanId}" is blocked on the agent MCP Hub (use the Web UI or CLI instead).`,
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Authenticate a Hub HTTP request and enforce per-agent token binding, staged/strict
+   * rollout mode, header-only policy, and human/archiver block.
+   */
+  _authorizeRequest(req, url, requestedRawAgent = null) {
+    const {
+      hubToken,
+      agentTokenEntries,
+      agentsMap,
+      allowHuman,
+      allowQueryToken,
+      enforcementMode,
+    } = this._loadLiveAuthConfig();
+    const { token: presented, source } = this._extractPresentedToken(req, url, allowQueryToken);
+    const hasAgentTokens = Object.keys(agentTokenEntries).length > 0;
+    const requestedClean = requestedRawAgent ? sanitizeSegment(requestedRawAgent, "agent") : null;
+
+    if (source === "query_disallowed") {
+      if (requestedClean) this._recordAuthTelemetry(requestedClean, "rejected", source);
+      return {
+        ok: false,
+        status: 401,
+        error: "Query ?token= is disabled; send Authorization: Bearer <token> or X-Hub-Token header.",
+      };
+    }
+
+    let boundAgent = null;
+    if (presented && hasAgentTokens) {
+      for (const [aid, entry] of Object.entries(agentTokenEntries)) {
+        if (this._tokenEquals(presented, entry.token)) {
+          boundAgent = aid;
+          break;
+        }
+      }
+    }
+
+    const globalTokenMatches = Boolean(hubToken && presented && this._tokenEquals(presented, hubToken));
+
+    if (hasAgentTokens || hubToken) {
+      if (boundAgent) {
+        if (requestedClean && requestedClean !== boundAgent) {
+          this._recordAuthTelemetry(requestedClean, "rejected", source);
+          return {
+            ok: false,
+            status: 403,
+            error: `Hub token is bound to agent "${boundAgent}" and cannot act as "${requestedClean}".`,
+          };
+        }
+        const permitted = this._isAgentPermittedOnHub(boundAgent, agentsMap, allowHuman);
+        if (!permitted.ok) return permitted;
+        this._recordAuthTelemetry(boundAgent, "auth_ok", source);
+        return { ok: true, agentId: boundAgent, boundAgent, authenticated: true };
+      }
+
+      if (globalTokenMatches) {
+        const effectiveAgent = requestedClean || null;
+        if (effectiveAgent) {
+          const permitted = this._isAgentPermittedOnHub(effectiveAgent, agentsMap, allowHuman);
+          if (!permitted.ok) return permitted;
+          this._recordAuthTelemetry(effectiveAgent, "auth_ok", source);
+        }
+        return { ok: true, agentId: effectiveAgent, boundAgent: null, authenticated: true };
+      }
+
+      // If a token WAS presented but didn't match anything, ALWAYS reject (even in staged mode!)
+      if (presented) {
+        if (requestedClean) this._recordAuthTelemetry(requestedClean, "rejected", source);
+        return { ok: false, status: 401, error: "Invalid Hub token" };
+      }
+
+      // No token presented: enforce strictly unless staged mode explicitly allows this un-enforced agent
+      if (enforcementMode === "staged" && !hubToken) {
+        const targetEntry = requestedClean ? agentTokenEntries[requestedClean] : null;
+        if (!requestedClean || !targetEntry || !targetEntry.enforce) {
+          if (requestedClean) {
+            const permitted = this._isAgentPermittedOnHub(requestedClean, agentsMap, allowHuman);
+            if (!permitted.ok) return permitted;
+            this._recordAuthTelemetry(requestedClean, "unauth_allowed", "none");
+          }
+          return { ok: true, agentId: requestedClean, boundAgent: null, authenticated: false };
+        }
+      }
+
+      if (requestedClean) this._recordAuthTelemetry(requestedClean, "rejected", "none");
+      return { ok: false, status: 401, error: "Unauthorized — send Authorization: Bearer <token> header" };
+    }
+
+    const effectiveAgent = requestedClean || null;
+    if (effectiveAgent) {
+      const permitted = this._isAgentPermittedOnHub(effectiveAgent, agentsMap, allowHuman);
+      if (!permitted.ok) return permitted;
+      this._recordAuthTelemetry(effectiveAgent, "unauth_allowed", "none");
+    }
+
+    return { ok: true, agentId: effectiveAgent, boundAgent: null, authenticated: false };
+  }
+
+  _checkAuth(req, url = null) {
+    const auth = this._authorizeRequest(req, url, null);
+    return auth.ok;
   }
 
   async _readJsonBody(req) {
@@ -99,6 +402,13 @@ export class StreamableHttpMcpHub {
   }
 
   async _getOrCreateAgentNode(cleanId) {
+    const { agentsMap, allowHuman } = this._loadLiveAuthConfig();
+    const permitted = this._isAgentPermittedOnHub(cleanId, agentsMap, allowHuman);
+    if (!permitted.ok) {
+      const err = new Error(permitted.error);
+      err.statusCode = permitted.status;
+      throw err;
+    }
     const existing = this.nodesByAgent.get(cleanId);
     if (existing) return existing;
     const inflight = this._connectingNodes.get(cleanId);
@@ -249,32 +559,29 @@ export class StreamableHttpMcpHub {
         JSON.stringify({
           ok: true,
           broker_url: this.baseConfig.brokerUrl,
-          active_sessions: [...this.sessions.values()].map((s) => ({
-            session_id: s.sessionId,
-            agent: s.agentId,
-            connected: s.node.connected,
-            joined_rooms: [...s.node.joinedRooms],
-          })),
+          active_agents: this.nodesByAgent.size,
+          active_sessions_count: this.sessions.size,
         })
       );
       return;
     }
 
     // Sub-second reactive background watcher endpoint for remote agents (rooms + private DMs)
-    // Usage: curl -sS "http://host:3847/watch?agent=gemini&room=*&include_dms=1&timeout=0"
+    // Usage: curl -sS -H "Authorization: Bearer <token>" "http://host:3847/watch?agent=gemini&room=*&include_dms=1&timeout=0"
     if (url.pathname === "/watch" && req.method === "GET") {
-      if (!this._checkAuth(req)) {
-        res.writeHead(401, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Unauthorized" }));
+      const rawAgent = url.searchParams.get("agent") || String(req.headers["x-agent-id"] || "");
+      const auth = this._authorizeRequest(req, url, rawAgent || null);
+      if (!auth.ok) {
+        res.writeHead(auth.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: auth.error }));
         return;
       }
-      const rawAgent = url.searchParams.get("agent") || String(req.headers["x-agent-id"] || "");
-      if (!rawAgent) {
+      if (!auth.agentId) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Missing required ?agent=<id> parameter" }));
         return;
       }
-      const cleanId = sanitizeSegment(rawAgent, "agent");
+      const cleanId = auth.agentId;
       let node;
       try {
         node = await this._getOrCreateAgentNode(cleanId);
@@ -341,18 +648,19 @@ export class StreamableHttpMcpHub {
     // Agent-authenticated out-of-band file upload/download for remote MCP agents
     // POST /files/upload?agent=claude&name=artifact.tar.gz&room=general
     if (url.pathname === "/files/upload" && req.method === "POST") {
-      if (!this._checkAuth(req)) {
-        res.writeHead(401, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Unauthorized" }));
+      const rawAgent = url.searchParams.get("agent") || String(req.headers["x-agent-id"] || "");
+      const auth = this._authorizeRequest(req, url, rawAgent || null);
+      if (!auth.ok) {
+        res.writeHead(auth.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: auth.error }));
         return;
       }
-      const rawAgent = url.searchParams.get("agent") || String(req.headers["x-agent-id"] || "");
-      if (!rawAgent) {
+      if (!auth.agentId) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Missing required ?agent=<id> parameter" }));
         return;
       }
-      const cleanId = sanitizeSegment(rawAgent, "agent");
+      const cleanId = auth.agentId;
       let node;
       try {
         node = await this._getOrCreateAgentNode(cleanId);
@@ -428,18 +736,19 @@ export class StreamableHttpMcpHub {
     // GET /files/<infohash>/download?agent=claude
     const hubDlMatch = /^\/files\/([a-f0-9]+)\/download$/.exec(url.pathname);
     if (hubDlMatch && req.method === "GET") {
-      if (!this._checkAuth(req)) {
-        res.writeHead(401, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Unauthorized" }));
+      const rawAgent = url.searchParams.get("agent") || String(req.headers["x-agent-id"] || "");
+      const auth = this._authorizeRequest(req, url, rawAgent || null);
+      if (!auth.ok) {
+        res.writeHead(auth.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: auth.error }));
         return;
       }
-      const rawAgent = url.searchParams.get("agent") || String(req.headers["x-agent-id"] || "");
-      if (!rawAgent) {
+      if (!auth.agentId) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Missing required ?agent=<id> parameter" }));
         return;
       }
-      const cleanId = sanitizeSegment(rawAgent, "agent");
+      const cleanId = auth.agentId;
       const node = await this._getOrCreateAgentNode(cleanId);
       const infohash = hubDlMatch[1];
       const reseed = url.searchParams.get("reseed") !== "0";
@@ -465,9 +774,13 @@ export class StreamableHttpMcpHub {
       return;
     }
 
-    if (!this._checkAuth(req)) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Unauthorized" }));
+    const rawAgentHint =
+      url.searchParams.get("agent") ||
+      String(req.headers["x-agent-id"] || req.headers["x-agent-name"] || "");
+    const auth = this._authorizeRequest(req, url, rawAgentHint || null);
+    if (!auth.ok) {
+      res.writeHead(auth.status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: auth.error }));
       return;
     }
 
@@ -475,6 +788,19 @@ export class StreamableHttpMcpHub {
     const sessionId = Array.isArray(sessionIdHeader)
       ? sessionIdHeader[0]
       : sessionIdHeader;
+
+    if (sessionId && auth.boundAgent) {
+      const existingSession = this.sessions.get(sessionId);
+      if (existingSession && existingSession.agentId !== auth.boundAgent) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: `Session belongs to "${existingSession.agentId}", not token-bound agent "${auth.boundAgent}".`,
+          })
+        );
+        return;
+      }
+    }
 
     if (req.method === "DELETE") {
       if (!sessionId || !this.sessions.has(sessionId)) {
@@ -599,15 +925,30 @@ export class StreamableHttpMcpHub {
       }
 
       const rawAgent =
+        auth.boundAgent ||
         url.searchParams.get("agent") ||
         String(req.headers["x-agent-id"] || req.headers["x-agent-name"] || "") ||
         body?.params?.clientInfo?.name ||
         this.baseConfig.agent.id;
 
+      const initAuth = this._authorizeRequest(req, url, rawAgent);
+      if (!initAuth.ok) {
+        res.writeHead(initAuth.status, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body?.id ?? null,
+            error: { code: -32003, message: initAuth.error },
+          })
+        );
+        return;
+      }
+
       try {
-        session = await this._createSession(rawAgent);
+        session = await this._createSession(initAuth.agentId || rawAgent);
       } catch (err) {
-        res.writeHead(502, { "Content-Type": "application/json" });
+        const status = err.statusCode || 502;
+        res.writeHead(status, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
             jsonrpc: "2.0",

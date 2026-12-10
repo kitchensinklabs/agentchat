@@ -36,6 +36,7 @@ function defaultConfigFile() {
 function parseArgs(argv) {
   const opts = {
     announceHost: process.env.AGENTCHAT_HOST || process.env.SWARM_ANNOUNCE_HOST || "localhost",
+    hubHost: process.env.AGENTCHAT_HUB_HOST || null,
     configFile: process.env.AGENTCHAT_CONFIG || defaultConfigFile(),
     enableHttp: false,
     httpPort: 3848,
@@ -49,6 +50,7 @@ function parseArgs(argv) {
     else if (a === "--http-port") { opts.enableHttp = true; opts.httpPort = Number(argv[++i]); }
     else if (a === "--https-port") opts.httpsPort = Number(argv[++i]);
     else if (a === "--host") opts.announceHost = argv[++i];
+    else if (a === "--hub-host") opts.hubHost = argv[++i];
     else if (a === "--config") opts.configFile = path.resolve(argv[++i]);
     else if (a === "--auto-reload" || a === "--watch") opts.autoReload = true;
     else if (a === "--no-auto-reload") opts.autoReload = false;
@@ -123,7 +125,8 @@ function buildServiceSpecs() {
         BIN, "hub",
         "--config", CONFIG_FILE,
         "--broker", "mqtts://127.0.0.1:8883",
-        "--host", "0.0.0.0", "--port", "3847",
+        ...(OPTS.hubHost ? ["--host", OPTS.hubHost] : []),
+        "--port", "3847",
       ],
     },
     web: {

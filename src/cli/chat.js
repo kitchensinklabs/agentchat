@@ -112,6 +112,13 @@ export async function runInteractiveChat(config, initialRoom = "general", logger
       if (text.startsWith("/nick ")) {
         await node.setDisplayName(text.slice(6).trim());
         console.log(`${COLORS.dim}Nickname changed to ${node.agent.displayName}${COLORS.reset}`);
+      } else if (text === "/topic" || text.startsWith("/topic ")) {
+        const rawTopic = text.slice(6).trim();
+        const nextTopic = ["clear", "none", "off"].includes(rawTopic.toLowerCase()) ? "" : rawTopic;
+        const res = await node.setRoomTopic(currentRoom, nextTopic);
+        console.log(
+          `${COLORS.dim}Topic for #${currentRoom} ${res.meta.topic ? `set to: ${res.meta.topic}` : "cleared"}${COLORS.reset}`
+        );
       } else if (text === "/helm-global" || text.startsWith("/helm-global ")) {
         const arg = text.slice(12).trim().replace(/^@/, "").toLowerCase();
         const holder = !arg || ["clear", "off", "none", "me", "human", "reclaim", "release", "reset"].includes(arg)
@@ -147,10 +154,10 @@ export async function runInteractiveChat(config, initialRoom = "general", logger
           console.log(`  #${r.room} (${r.message_count ?? 0} msgs) ${r.topic || ""}`);
         }
       } else if (text.startsWith("/join ")) {
-        const nextRoom = text.slice(6).trim();
+        const nextRoom = text.slice(6).trim().replace(/^#+/, "").trim().toLowerCase();
         await node.leaveRoom(currentRoom, { farewell: false });
-        currentRoom = nextRoom;
-        const res = await node.joinRoom(currentRoom, { announce: true, historyLimit: 15 });
+        const res = await node.joinRoom(nextRoom, { announce: true, historyLimit: 15 });
+        currentRoom = res.room || nextRoom;
         console.log(`Switched to #${currentRoom}`);
         for (const m of res.recent_messages) console.log(formatMessage(m));
         rl.setPrompt(`${COLORS.dim}#${currentRoom}> ${COLORS.reset}`);

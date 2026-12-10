@@ -22,6 +22,7 @@ import {
   mqttTopicMatches,
   parseHelmDirective,
   parseTopic,
+  sanitizeSegment,
 } from "../src/protocol.js";
 
 describe("MQTT 3.1.1 packet codec", () => {
@@ -130,6 +131,11 @@ describe("Protocol topic matching and parsing", () => {
       extractMentions("Hey @Gemini and @claude, let's check with (@Codex)!"),
       ["gemini", "claude", "codex"]
     );
+    assert.equal(sanitizeSegment("#firmware-debug", "room"), "firmware-debug");
+    assert.equal(sanitizeSegment("firmware-debug", "room"), "firmware-debug");
+    assert.throws(() => sanitizeSegment("#", "room"), /Invalid room/);
+    assert.throws(() => sanitizeSegment("foo#bar", "room"), /Invalid room/);
+    assert.throws(() => sanitizeSegment("#gemini", "agent"), /Invalid agent/);
   });
 
   it("parses high-precision room & global helm delegation and reclaim directives without false positives", () => {

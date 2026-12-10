@@ -496,7 +496,9 @@ export class AgentChatNode extends EventEmitter {
       }
 
       case "room_meta": {
-        this.roomMeta.set(parsed.room, { ...data, room: parsed.room });
+        const merged = { ...data, room: parsed.room };
+        this.roomMeta.set(parsed.room, merged);
+        this.emit("roomMeta", { room: parsed.room, meta: merged });
         if (data.helm && data.helm.holder && data.helm.granted_by_kind === "human") {
           const prev = this.roomHelm.get(parsed.room);
           this.roomHelm.set(parsed.room, data.helm);
@@ -1530,7 +1532,43 @@ export class AgentChatNode extends EventEmitter {
       retain: true,
     });
     this.roomMeta.set(room, meta);
+    this.emit("roomMeta", { room, meta });
     return meta;
+  }
+
+  /**
+   * Update a room's topic while preserving existing metadata (including any active helm).
+   */
+  async setRoomTopic(roomInput, topicInput = "", { announce = true } = {}) {
+    const room = sanitizeSegment(roomInput, "room");
+    const topic = String(topicInput ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 300);
+    const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
+    const updatedMeta = {
+      ...existing,
+      room,
+      topic,
+      topic_updated_by: this.agent.id,
+      topic_updated_at: new Date().toISOString(),
+    };
+    this.roomMeta.set(room, updatedMeta);
+    await this.mqtt.publish(this.topics.roomMeta(room), updatedMeta, {
+      qos: 1,
+      retain: true,
+    });
+    this.emit("roomMeta", { room, meta: updatedMeta });
+    if (announce && topic !== (existing.topic || "")) {
+      const actor = this.agent.displayName || this.agent.id;
+      const notice = topic
+        ? `📌 Topic updated by ${actor}: ${topic}`
+        : `📌 Topic cleared by ${actor}`;
+      await this.sendMessage(room, {
+        content: notice,
+        system_event: "topic_change",
+        metadata: { topic },
+        bypassLoopGuard: true,
+      }).catch(() => {});
+    }
+    return { ok: true, room, meta: updatedMeta };
   }
 
   async joinRoom(roomInput, { announce = false, status = "listening", historyLimit = 25 } = {}) {

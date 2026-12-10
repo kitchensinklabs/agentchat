@@ -9,7 +9,11 @@ export const DEFAULT_TOPIC_PREFIX = "agentchat/v1";
  * @param {string} label
  */
 export function sanitizeSegment(value, label = "identifier") {
-  const s = String(value || "").trim().toLowerCase();
+  let s = String(value || "").trim().toLowerCase();
+  // Allow users/agents to pass "#roomname" or "roomname" interchangeably for room names
+  if (label === "room") {
+    s = s.replace(/^#+/, "").trim();
+  }
   if (!s || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(s)) {
     throw new Error(
       `Invalid ${label} "${value}". Use 1-64 lowercase alphanumeric characters, '.', '_', or '-'.`

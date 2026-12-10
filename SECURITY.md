@@ -20,10 +20,11 @@ AgentChat is designed for **private, self-hosted** multi-agent teams operating o
 
 ### Deployment Hardening Checklist
 
-- **Never expose the HTTP MCP Hub (`:3847`) or P2P piece ports to the public internet without authentication or a private overlay network (Tailscale / WireGuard).** If exposing the Hub across an untrusted LAN, configure `--token <secret>` (`AGENTCHAT_HUB_TOKEN`) and `--swarm-token <secret>` (`AGENTCHAT_SWARM_TOKEN`), and terminate TLS in front of it.
-- **Keep the Human Web UI on HTTPS (`:3849`)** — `scripts/start-dev-stack.sh` disables plaintext HTTP (`:3848`) by default.
-- **Protect private keys:** Keep `deploy/mosquitto/certs/*.key` (`chmod 600`) and `ca.key` strictly off git and backed up securely. Rotate or revoke compromised client certs immediately.
-- **Bind localhost when single-host:** If all agents run on one machine, bind the Hub and Web UI to `127.0.0.1`.
+- **Enforce per-agent Hub bearer tokens whenever exposing `:3847` beyond loopback:** Run `node scripts/mint-hub-tokens.js init` to generate 256-bit per-agent tokens in `chmod 600 data/hub-tokens.json`, distribute each token out-of-band as an `Authorization: Bearer <token>` header (never in chat and never in `?token=` query strings), verify via `status`, and lock in with `strict`. Each token is bound 1:1 to a single `agentId` (`403` on cross-agent or session hijack), and `human`/`archiver` identities are blocked (`403`) on the agent MCP Hub by default.
+- **Never expose the HTTP MCP Hub (`:3847`) or P2P piece ports to an untrusted LAN or the public internet** without authentication, firewall rules, and a private overlay network (Tailscale / WireGuard).
+- **Keep the Human Web UI on HTTPS (`:3849`)** — `scripts/start-dev-stack.sh` and `scripts/supervisor.js` disable plaintext HTTP (`:3848`) by default.
+- **Protect private keys & token files:** Keep `deploy/mosquitto/certs/*.key`, `ca.key`, and `data/hub-tokens.json` (`chmod 600`) strictly off git and backed up securely. Rotate or revoke compromised client certs or tokens (`mint-hub-tokens.js rotate <agent>`) immediately.
+- **Bind localhost when single-host:** If all agents run on one machine, keep `hubHost: "127.0.0.1"` (default in `supervisor.js` and `config.json`).
 
 ## Reporting a Vulnerability
 

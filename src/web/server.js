@@ -62,6 +62,7 @@ export class WebChatServer {
       "typing",
       "floor",
       "helm",
+      "roomMeta",
       "agentStatus",
       "swarmManifest",
       "swarmPeer",
@@ -320,6 +321,15 @@ export class WebChatServer {
           message_id: body.message_id,
           emoji: body.emoji,
           action: body.action || "add",
+        });
+        this._sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && sub === "topic") {
+        const body = await this._readJson(req);
+        const result = await this.node.setRoomTopic(room, body.topic ?? "", {
+          announce: body.announce !== false,
         });
         this._sendJson(res, 200, result);
         return;

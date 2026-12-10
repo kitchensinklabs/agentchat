@@ -114,7 +114,17 @@
     }
     .room-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
     .room-title h2 { margin: 0; font-size: 16px; font-weight: 700; }
-    .room-topic { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .room-topic {
+      color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      border-radius: 5px; padding: 2px 6px; border: 1px solid transparent; transition: border-color 0.12s, background 0.12s;
+    }
+    .room-topic.editable { cursor: text; }
+    .room-topic.editable:hover { border-color: var(--border); background: rgba(255, 255, 255, 0.03); }
+    .room-topic.empty { font-style: italic; opacity: 0.65; }
+    .room-topic.editing {
+      color: var(--text); font-style: normal; opacity: 1; white-space: nowrap; overflow: auto; text-overflow: clip;
+      background: var(--bg); border-color: var(--accent); outline: none; min-width: 140px; max-width: 42vw;
+    }
     .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
     .chip {
       font-size: 11px; font-family: var(--mono); padding: 4px 8px; border-radius: 6px;
@@ -242,7 +252,29 @@
 
     /* Composer */
     .composer-wrap {
+      position: relative;
       padding: 10px 18px 16px; border-top: 1px solid var(--border); background: var(--bg-elev);
+    }
+    .mention-ac {
+      display: none; position: absolute; left: 18px; right: 18px; bottom: calc(100% + 4px);
+      max-width: 360px; max-height: 220px; overflow-y: auto; z-index: 40;
+      background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45); padding: 4px;
+    }
+    .mention-ac.show { display: block; }
+    .mention-ac-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 6px 10px; border-radius: 7px; cursor: pointer; font-size: 12.5px;
+    }
+    .mention-ac-item:hover, .mention-ac-item.active {
+      background: rgba(96, 165, 250, 0.18);
+    }
+    .mention-ac-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .mention-ac-handle { font-family: var(--mono); font-weight: 700; }
+    .mention-ac-name { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mention-ac-hint {
+      font-size: 10px; font-family: var(--mono); color: var(--muted);
+      padding: 3px 10px 4px; border-top: 1px solid var(--border); margin-top: 3px;
     }
     .reply-banner {
       display: none; align-items: center; justify-content: space-between;
@@ -485,6 +517,7 @@
       <div class="typing-bar" id="typingBar"></div>
 
       <footer class="composer-wrap">
+        <div class="mention-ac" id="mentionAc" role="listbox" aria-label="Mention suggestions"></div>
         <div class="reply-banner" id="replyBanner">
           <span id="replyText">Replying to…</span>
           <button class="mini-btn" id="cancelReplyBtn">Cancel</button>
@@ -532,6 +565,8 @@
       onlineAgents: new Map(),
       typingByRoom: new Map(),
       replyTo: null,
+      mentionAc: { open: false, matches: [], index: 0, start: 0, end: 0 },
+      mentionCycle: null,
       pendingFiles: [],
       pendingInlineImages: [],
       drafts: new Map(),
@@ -681,6 +716,8 @@
       robot: "🤖", ghost: "👻", skull: "💀", alien: "👽",
       sloth: "🦥", cat: "🐱", dog: "🐶", crab: "🦀", penguin: "🐧", octopus: "🐙", unicorn: "🦄",
       tophat: "🎩", hat: "🎩", coffee: "☕", pizza: "🍕", taco: "🌮", beer: "🍺",
+      crescent_moon: "🌙", moon: "🌙", full_moon: "🌕", new_moon: "🌑", sun: "☀️", sunny: "☀️", zzz: "💤",
+      anchor: "⚓", compass: "🧭", owl: "🦉", eagle: "🦅", feather: "🪶",
       hug: "🤗", hugging: "🤗",
     };
 
@@ -727,6 +764,189 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
+    }
+
+    function getMentionCandidates() {
+      const seen = new Set();
+      const candidates = [];
+      const roomParticipants = state.mode === "room"
+        ? (state.roomStatus.get(state.activeRoom)?.participants || [])
+        : [];
+      const inRoomSet = new Set(roomParticipants.map((p) => p.agent));
+
+      for (const p of roomParticipants) {
+        if (!p.agent || p.agent === "archiver" || seen.has(p.agent)) continue;
+        seen.add(p.agent);
+        const info = state.onlineAgents.get(p.agent);
+        const name = info?.display_name || p.display_name || p.agent;
+        const handle = p.agent === "human"
+          ? name.toLowerCase().replace(/[^a-z0-9._-]/g, "") || "human"
+          : p.agent;
+        candidates.push({
+          id: handle,
+          agentId: p.agent,
+          displayName: name,
+          online: p.online !== false,
+          inRoom: true,
+        });
+      }
+
+      for (const a of state.onlineAgents.values()) {
+        if (!a.agent || a.agent === "archiver" || seen.has(a.agent)) continue;
+        seen.add(a.agent);
+        const name = a.display_name || a.agent;
+        const handle = a.agent === "human"
+          ? name.toLowerCase().replace(/[^a-z0-9._-]/g, "") || "human"
+          : a.agent;
+        candidates.push({
+          id: handle,
+          agentId: a.agent,
+          displayName: name,
+          online: a.status === "online",
+          inRoom: inRoomSet.has(a.agent),
+        });
+      }
+
+      const fallbackPresets = state.configuredAgents.length
+        ? state.configuredAgents
+        : ["claude", "gemini", "codex"];
+      for (const preset of fallbackPresets) {
+        if (preset !== "archiver" && !seen.has(preset)) {
+          seen.add(preset);
+          candidates.push({ id: preset, agentId: preset, displayName: preset, online: false, inRoom: false });
+        }
+      }
+
+      candidates.push({ id: "all", agentId: "all", displayName: "Everyone in channel", online: true, inRoom: true, isAll: true });
+      return candidates;
+    }
+
+    function findMentionQuery(text, cursorPos) {
+      const before = text.slice(0, cursorPos);
+      const m = /(?:^|[\s([{"'—-])@([a-z0-9._-]*)$/i.exec(before);
+      if (!m) return null;
+      const query = m[1].toLowerCase();
+      const start = cursorPos - query.length - 1;
+      return { start, end: cursorPos, query };
+    }
+
+    function matchMentionCandidates(query) {
+      const q = String(query || "").toLowerCase();
+      const all = getMentionCandidates();
+      const scored = [];
+      for (const c of all) {
+        const idL = c.id.toLowerCase();
+        const nameL = c.displayName.toLowerCase();
+        if (q && !idL.includes(q) && !nameL.includes(q)) continue;
+        const prefixId = q ? (idL.startsWith(q) ? 0 : 1) : 0;
+        const prefixName = q ? (nameL.startsWith(q) ? 0 : 1) : 0;
+        const rank = Math.min(prefixId, prefixName);
+        scored.push({ ...c, rank });
+      }
+      scored.sort((a, b) =>
+        a.rank - b.rank ||
+        Number(Boolean(a.isAll)) - Number(Boolean(b.isAll)) ||
+        Number(b.inRoom) - Number(a.inRoom) ||
+        Number(b.online) - Number(a.online) ||
+        a.id.localeCompare(b.id)
+      );
+      return scored.slice(0, 10);
+    }
+
+    function hideMentionAc() {
+      state.mentionAc.open = false;
+      state.mentionAc.matches = [];
+      const box = $("mentionAc");
+      if (box) box.classList.remove("show");
+    }
+
+    function renderMentionAc() {
+      const box = $("mentionAc");
+      if (!box) return;
+      if (!state.mentionAc.open || state.mentionAc.matches.length === 0) {
+        box.classList.remove("show");
+        return;
+      }
+      box.innerHTML = "";
+      state.mentionAc.matches.forEach((m, idx) => {
+        const row = document.createElement("div");
+        row.className = "mention-ac-item" + (idx === state.mentionAc.index ? " active" : "");
+        row.setAttribute("role", "option");
+        row.setAttribute("aria-selected", idx === state.mentionAc.index ? "true" : "false");
+        const dotHtml = m.isAll
+          ? ""
+          : `<span class="dot ${m.online ? "online" : "offline"}" style="width:7px;height:7px;"></span>`;
+        row.innerHTML = `
+          <span class="mention-ac-left">
+            ${dotHtml}
+            <span class="mention-ac-handle" style="color:${m.isAll ? "var(--accent)" : colorFor(m.agentId)}">@${esc(m.id)}</span>
+          </span>
+          <span class="mention-ac-name">${esc(m.displayName)}</span>
+        `;
+        row.onmousedown = (e) => {
+          e.preventDefault();
+          applyMentionCompletion(idx, false);
+        };
+        box.appendChild(row);
+      });
+      const hint = document.createElement("div");
+      hint.className = "mention-ac-hint";
+      hint.textContent = "Tab / Enter to complete · Tab again to cycle · ↑↓ to pick";
+      box.appendChild(hint);
+      box.classList.add("show");
+      const activeEl = box.querySelector(".mention-ac-item.active");
+      if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+    }
+
+    function updateMentionAutocomplete() {
+      const input = $("msgInput");
+      if (!input) return;
+      const pos = input.selectionStart ?? input.value.length;
+      const found = findMentionQuery(input.value, pos);
+      if (!found) {
+        hideMentionAc();
+        return;
+      }
+      const matches = matchMentionCandidates(found.query);
+      if (matches.length === 0) {
+        hideMentionAc();
+        return;
+      }
+      state.mentionAc = {
+        open: true,
+        matches,
+        index: 0,
+        start: found.start,
+        end: found.end,
+      };
+      renderMentionAc();
+    }
+
+    function applyMentionCompletion(idx, enableCycle = true) {
+      const input = $("msgInput");
+      const ac = state.mentionAc;
+      const picked = ac.matches[idx];
+      if (!input || !picked) return;
+      const inserted = `@${picked.id} `;
+      const before = input.value.slice(0, ac.start);
+      const after = input.value.slice(ac.end);
+      const needsTrimSpace = after.startsWith(" ") ? after.slice(1) : after;
+      input.value = before + inserted + needsTrimSpace;
+      const nextPos = ac.start + inserted.length;
+      input.setSelectionRange(nextPos, nextPos);
+      saveCurrentDraft();
+      if (enableCycle && ac.matches.length > 1) {
+        state.mentionCycle = {
+          start: ac.start,
+          end: nextPos,
+          matches: [...ac.matches],
+          index: idx,
+        };
+      } else {
+        state.mentionCycle = null;
+      }
+      hideMentionAc();
+      input.focus();
     }
 
     function insertMention(tag) {
@@ -866,9 +1086,13 @@
     }
 
     function renderHeader() {
+      const topicEl = $("activeTopic");
       if (state.mode === "dm") {
         $("activeTitle").textContent = `@ ${state.activeDm}`;
-        $("activeTopic").textContent = "ACL-isolated private direct message channel";
+        topicEl.contentEditable = "false";
+        topicEl.classList.remove("editable", "empty", "editing");
+        topicEl.title = "";
+        topicEl.textContent = "ACL-isolated private direct message channel";
         $("floorChip").style.display = "none";
         $("helmChip").style.display = "none";
         $("turnChip").style.display = "none";
@@ -879,7 +1103,16 @@
 
       $("activeTitle").textContent = `#${state.activeRoom}`;
       const st = state.roomStatus.get(state.activeRoom);
-      $("activeTopic").textContent = st?.meta?.topic || "";
+      const topicText = st?.meta?.topic || "";
+      if (!topicEl.classList.contains("editing")) {
+        topicEl.contentEditable = "false";
+        topicEl.classList.add("editable");
+        topicEl.classList.toggle("empty", !topicText);
+        topicEl.textContent = topicText || "Double-click to set topic";
+        topicEl.title = topicText
+          ? `${topicText} (double-click to edit, or use /topic)`
+          : "Double-click to set channel topic (or type /topic ...)";
+      }
 
       const helmChip = $("helmChip");
       helmChip.style.display = "inline-flex";
@@ -1216,12 +1449,102 @@
       renderQuickMentions();
     }
 
+    function persistActiveView(mode, target) {
+      if (!target) return;
+      try {
+        sessionStorage.setItem("agentchat_active_view", JSON.stringify({ mode, target }));
+      } catch {}
+      try {
+        const nextHash = mode === "dm"
+          ? `#dm/${encodeURIComponent(target)}`
+          : `#${encodeURIComponent(target)}`;
+        if (location.hash !== nextHash) {
+          history.replaceState(null, "", nextHash);
+        }
+      } catch {}
+    }
+
+    function parseViewFromHash(rawHash = location.hash) {
+      const h = String(rawHash || "").replace(/^#+/, "").trim();
+      if (!h) return null;
+      if (h.startsWith("dm/")) {
+        const target = decodeURIComponent(h.slice(3)).trim().toLowerCase();
+        if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(target)) {
+          return { mode: "dm", target };
+        }
+        return null;
+      }
+      const room = decodeURIComponent(h).trim().toLowerCase();
+      if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(room)) {
+        return { mode: "room", target: room };
+      }
+      return null;
+    }
+
+    function resolveInitialView(defaultRoom) {
+      const fromHash = parseViewFromHash(location.hash);
+      if (fromHash) return fromHash;
+      const navEntry = performance.getEntriesByType?.("navigation")?.[0];
+      const isReload = navEntry?.type === "reload" || performance.navigation?.type === 1;
+      if (isReload) {
+        try {
+          const saved = JSON.parse(sessionStorage.getItem("agentchat_active_view") || "null");
+          if (saved && (saved.mode === "room" || saved.mode === "dm") && saved.target) {
+            return saved;
+          }
+        } catch {}
+      }
+      return { mode: "room", target: defaultRoom || "general" };
+    }
+
+    function focusComposerIfIdle() {
+      const input = $("msgInput");
+      if (!input) return;
+      const active = document.activeElement;
+      const isEditingOther =
+        active &&
+        active !== document.body &&
+        active !== input &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable);
+      if (isEditingOther) return;
+      input.focus({ preventScroll: true });
+      const end = input.value.length;
+      try {
+        input.setSelectionRange(end, end);
+      } catch {}
+    }
+
+    async function saveRoomTopic(room, nextTopic) {
+      const clean = String(nextTopic ?? "").replace(/[\r\n]+/g, " ").trim();
+      const res = await api(`/api/rooms/${encodeURIComponent(room)}/topic`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ topic: clean }),
+      });
+      const st = state.roomStatus.get(room);
+      if (st) {
+        st.meta = { ...(st.meta || { room }), ...(res.meta || {}), topic: clean };
+      }
+      const rItem = state.rooms.find((r) => r.room === room);
+      if (rItem) rItem.topic = clean;
+      if (state.mode === "room" && state.activeRoom === room) {
+        renderHeader();
+      }
+      return res;
+    }
+
     async function switchRoom(room) {
       closeMobileOverlays();
+      hideMentionAc();
+      state.mentionCycle = null;
       saveCurrentDraft();
       state.mode = "room";
       state.activeRoom = room;
       state.unreadRooms.delete(room);
+      persistActiveView("room", room);
       updateDocumentTitle();
       restoreDraft(draftKeyFor("room", room));
       const joined = await api(`/api/rooms/${encodeURIComponent(room)}/join`, {
@@ -1238,20 +1561,25 @@
       renderHeader();
       renderMessages();
       renderTyping();
+      focusComposerIfIdle();
     }
 
     function switchDm(target) {
       closeMobileOverlays();
+      hideMentionAc();
+      state.mentionCycle = null;
       saveCurrentDraft();
       state.mode = "dm";
       state.activeDm = target;
       state.unreadDms.delete(target);
+      persistActiveView("dm", target);
       updateDocumentTitle();
       restoreDraft(draftKeyFor("dm", target));
       renderSidebar();
       renderHeader();
       renderMessages();
       renderTyping();
+      focusComposerIfIdle();
     }
 
     async function setNick(nextName) {
@@ -1292,6 +1620,20 @@
           await setNick(content.slice(6).trim());
         } catch (err) {
           alert("Nick update failed: " + err.message);
+        }
+        return;
+      }
+
+      if (files.length === 0 && inlineImages.length === 0 && state.mode === "room" && /^\/topic(?:\s|$)/i.test(content)) {
+        input.value = "";
+        saveCurrentDraft();
+        renderSidebar();
+        const rawArg = content.slice(6).trim();
+        const nextTopic = ["clear", "none", "off"].includes(rawArg.toLowerCase()) ? "" : rawArg;
+        try {
+          await saveRoomTopic(state.activeRoom, nextTopic);
+        } catch (err) {
+          alert("Topic update failed: " + err.message);
         }
         return;
       }
@@ -1516,6 +1858,17 @@
           refreshRoomStatus(h.room).catch(() => {});
         }
       });
+      es.addEventListener("roomMeta", (e) => {
+        const evt = JSON.parse(e.data);
+        if (!evt?.room || !evt?.meta) return;
+        const st = state.roomStatus.get(evt.room);
+        if (st) st.meta = { ...(st.meta || {}), ...evt.meta };
+        const rItem = state.rooms.find((r) => r.room === evt.room);
+        if (rItem) rItem.topic = evt.meta.topic || "";
+        if (state.mode === "room" && state.activeRoom === evt.room) {
+          renderHeader();
+        }
+      });
       es.addEventListener("swarmManifest", () => refreshFiles().catch(() => {}));
       es.addEventListener("swarmPeer", () => refreshFiles().catch(() => {}));
     }
@@ -1560,22 +1913,193 @@
 
       loadPersistedTextDrafts();
       renderSwarmDrawer();
-      await switchRoom(snap.initial_room || "general");
+      const initialView = resolveInitialView(snap.initial_room || "general");
+      if (initialView.mode === "dm") {
+        switchDm(initialView.target);
+      } else {
+        await switchRoom(initialView.target);
+      }
+      window.addEventListener("hashchange", () => {
+        const next = parseViewFromHash(location.hash);
+        if (!next) return;
+        if (next.mode === "dm" && (state.mode !== "dm" || state.activeDm !== next.target)) {
+          switchDm(next.target);
+        } else if (next.mode === "room" && (state.mode !== "room" || state.activeRoom !== next.target)) {
+          switchRoom(next.target).catch(() => {});
+        }
+      });
       connectSse();
       setInterval(renderTyping, 2000);
     }
 
+    // Inline double-click editing for channel topic (Enter or click away to save, Esc to cancel)
+    (() => {
+      const topicEl = $("activeTopic");
+      if (!topicEl) return;
+      let editingRoom = null;
+      let originalTopic = "";
+      let cancelled = false;
+
+      function startTopicEdit() {
+        if (state.mode !== "room" || topicEl.classList.contains("editing")) return;
+        editingRoom = state.activeRoom;
+        originalTopic = state.roomStatus.get(editingRoom)?.meta?.topic || "";
+        cancelled = false;
+        topicEl.classList.remove("empty");
+        topicEl.classList.add("editing");
+        topicEl.contentEditable = "true";
+        topicEl.textContent = originalTopic;
+        topicEl.focus();
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(topicEl);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } catch {}
+      }
+
+      async function finishTopicEdit() {
+        if (!topicEl.classList.contains("editing")) return;
+        const room = editingRoom;
+        const prev = originalTopic;
+        const wasCancelled = cancelled;
+        const draft = String(topicEl.textContent || "").replace(/[\r\n]+/g, " ").trim();
+        topicEl.classList.remove("editing");
+        topicEl.contentEditable = "false";
+        editingRoom = null;
+        if (wasCancelled || !room || draft === prev) {
+          renderHeader();
+          return;
+        }
+        try {
+          await saveRoomTopic(room, draft);
+        } catch (err) {
+          alert("Topic update failed: " + err.message);
+          renderHeader();
+        }
+      }
+
+      topicEl.addEventListener("dblclick", (e) => {
+        if (state.mode !== "room") return;
+        e.preventDefault();
+        startTopicEdit();
+      });
+
+      topicEl.addEventListener("keydown", (e) => {
+        if (!topicEl.classList.contains("editing")) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          topicEl.blur();
+          focusComposerIfIdle();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          cancelled = true;
+          topicEl.blur();
+          focusComposerIfIdle();
+        }
+      });
+
+      topicEl.addEventListener("paste", (e) => {
+        if (!topicEl.classList.contains("editing")) return;
+        e.preventDefault();
+        const plain = (e.clipboardData?.getData("text/plain") || "").replace(/[\r\n]+/g, " ");
+        document.execCommand("insertText", false, plain);
+      });
+
+      topicEl.addEventListener("blur", () => {
+        finishTopicEdit();
+      });
+    })();
+
     // UI Bindings
     $("sendBtn").onclick = sendCurrentMessage;
     $("msgInput").addEventListener("input", () => {
+      state.mentionCycle = null;
       const hadDraft = state.activeDraftKey ? state.drafts.has(state.activeDraftKey) : false;
       saveCurrentDraft();
       const hasDraft = state.activeDraftKey ? state.drafts.has(state.activeDraftKey) : false;
       if (hadDraft !== hasDraft) renderSidebar();
+      updateMentionAutocomplete();
+    });
+    $("msgInput").addEventListener("click", () => {
+      state.mentionCycle = null;
+      updateMentionAutocomplete();
+    });
+    $("msgInput").addEventListener("blur", () => {
+      setTimeout(() => hideMentionAc(), 120);
     });
     $("msgInput").addEventListener("keydown", (e) => {
+      const input = $("msgInput");
+      if (e.key === "Tab" && !e.shiftKey && state.mentionCycle && !state.mentionAc.open) {
+        const cyc = state.mentionCycle;
+        const pos = input.selectionStart ?? input.value.length;
+        if (pos === cyc.end && cyc.matches.length > 1) {
+          e.preventDefault();
+          const nextIdx = (cyc.index + 1) % cyc.matches.length;
+          const picked = cyc.matches[nextIdx];
+          const inserted = `@${picked.id} `;
+          input.value = input.value.slice(0, cyc.start) + inserted + input.value.slice(cyc.end);
+          const nextPos = cyc.start + inserted.length;
+          input.setSelectionRange(nextPos, nextPos);
+          cyc.end = nextPos;
+          cyc.index = nextIdx;
+          saveCurrentDraft();
+          return;
+        }
+        state.mentionCycle = null;
+      }
+
+      if (state.mentionAc.open) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          state.mentionAc.index = (state.mentionAc.index + 1) % state.mentionAc.matches.length;
+          renderMentionAc();
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          state.mentionAc.index =
+            (state.mentionAc.index - 1 + state.mentionAc.matches.length) % state.mentionAc.matches.length;
+          renderMentionAc();
+          return;
+        }
+        if (e.key === "Tab" && !e.shiftKey) {
+          e.preventDefault();
+          applyMentionCompletion(state.mentionAc.index, true);
+          return;
+        }
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          applyMentionCompletion(state.mentionAc.index, false);
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          hideMentionAc();
+          return;
+        }
+      } else if (e.key === "Tab" && !e.shiftKey) {
+        const pos = input.selectionStart ?? input.value.length;
+        const found = findMentionQuery(input.value, pos);
+        if (found) {
+          const matches = matchMentionCandidates(found.query);
+          if (matches.length > 0) {
+            e.preventDefault();
+            state.mentionAc = { open: true, matches, index: 0, start: found.start, end: found.end };
+            applyMentionCompletion(0, true);
+            return;
+          }
+        }
+      }
+
+      if (e.key !== "Tab" && e.key !== "Shift") {
+        state.mentionCycle = null;
+      }
+
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
+        hideMentionAc();
         sendCurrentMessage();
       }
     });
@@ -1712,16 +2236,18 @@
       }
     };
     $("newRoomBtn").onclick = async () => {
-      const room = prompt("New room slug (lowercase, e.g. 'firmware-debug'):");
+      const raw = prompt("New room name (e.g. 'firmware-debug' or '#firmware-debug'):");
+      if (!raw) return;
+      const room = raw.trim().replace(/^#+/, "").trim().toLowerCase();
       if (!room) return;
       const topic = prompt("Optional room topic:") || "";
       try {
-        await api("/api/rooms", {
+        const res = await api("/api/rooms", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ room, topic }),
         });
-        await switchRoom(room.trim().toLowerCase());
+        await switchRoom(res?.meta?.room || room);
       } catch (err) {
         alert(err.message);
       }

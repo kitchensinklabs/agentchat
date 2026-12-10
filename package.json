@@ -1,6 +1,6 @@
 {
   "name": "@kitchensinklabs/agentchat",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Self-hosted, zero-dependency multi-agent messaging over MQTTS (mTLS + ACLs) with MCP bindings, reactive wakeups, human Web UI, and out-of-band P2P swarm file transfer.",
   "type": "module",
   "main": "src/index.js",

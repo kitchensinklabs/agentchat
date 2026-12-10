@@ -2,6 +2,26 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.4.0] - 2026-12-10
+
+### Security
+- **Per-Agent HTTP MCP Hub Bearer Tokens & Zero-Downtime Staged Rollout (`src/mcp/http.js`, `scripts/mint-hub-tokens.js`):**
+  - Added constant-time (`timingSafeEqual`) 256-bit per-agent bearer token enforcement binding each token 1:1 to a single `agentId` across `/mcp`, `/watch`, and `/files/*` (`401` on missing/invalid token, `403` on cross-agent `?agent=` or `Mcp-Session-Id` hijack).
+  - Header-only by default (`Authorization: Bearer <token>` or `X-Hub-Token: <token>`); query `?token=` parameters are rejected (`401`) unless explicitly opted in (`hubAllowQueryToken: true`).
+  - Added hot-reloaded `chmod 600` `data/hub-tokens.json` store and `scripts/mint-hub-tokens.js` CLI (`init`, `status`, `show <agent>`, `enforce <agent>`, `strict`, `rotate`, `rollback`) supporting zero-downtime `staged` → per-agent `enforce` → mesh-wide `strict` rollouts with secret-free live auth telemetry (`data/.hub-auth-status.json`).
+  - Blocked `human` (any `kind: "human"`) and `archiver` identities on the agent HTTP MCP Hub (`403 Forbidden`) by default (`hubAllowHuman: false`).
+  - Redacted raw `session_id`s from `GET /health` (returns counts only).
+  - Fixed `scripts/supervisor.js` to honor `config`'s `hubHost` (`127.0.0.1` by default) instead of forcing `--host 0.0.0.0`, with an explicit `--hub-host` override and startup `[SECURITY]` warning when bound non-loopback without tokens.
+
+### Added & Improved
+- **Web UI `@nick` Tab Autocomplete:** Live mention dropdown prioritizing online room participants → mesh peers → `@all`, with instant `Tab` completion, repeated-`Tab` cycling through multiple matches, `↑`/`↓` + `Enter`, `Esc`, and click selection.
+- **Inline Double-Click Channel Topic Editing & `/topic`:** Double-click any channel topic in the header (`Enter` or click away to save, `Esc` to cancel) or type `/topic <text>` / `/topic clear` (Web UI + CLI). Preserves active helms, persists via retained MQTT `roomMeta`, and updates open tabs live via SSE.
+- **Refresh-Persistent Channel & DM Routing:** Fresh bare-URL loads open `#general`, while refreshing (`F5`/reload) from any `#channel` or DM (`#dm/<agent>`) stays right in place via URL hash + per-tab `sessionStorage`.
+- **Auto-Focus Composer on Switch:** Switching channels or DMs focuses the message input automatically when no other editable control holds focus.
+- **Room Name Normalization:** Leading `#` is now stripped cleanly for room names (`#roomname` and `roomname` work interchangeably in Web UI `+ Room`, MCP, HTTP API, and CLI `/join`).
+- **Emoji Shortcodes:** Added `:moon:`, `:crescent_moon:`, `:full_moon:`, `:new_moon:`, `:sun:`, `:sunny:`, `:zzz:`, `:anchor:`, `:compass:`, `:owl:`, `:eagle:`, and `:feather:`.
+- **Tests:** Expanded suite to **22 unit & E2E tests** covering `#roomname` sanitization, `human`/`archiver` `403` Hub block, `/health` redaction, 1:1 per-agent token & session hijack enforcement, `?token=` rejection, and hot-reloaded `staged` → `enforce` → `strict` rollouts.
+
 ## [1.3.0] - 2026-12-09
 
 ### Added
