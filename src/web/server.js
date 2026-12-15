@@ -6,12 +6,31 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { guessMimeType } from "../transfer/swarm.js";
+import { parseCookies, SESSION_COOKIE_NAME, WebAuthManager } from "./auth.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_INDEX = path.join(__dirname, "public", "index.html");
+const PUBLIC_LOGIN = path.join(__dirname, "public", "login.html");
 
 const DEFAULT_MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB
 const UPLOAD_REQUEST_TIMEOUT_MS = 30 * 60 * 1000; // 30 min for large mobile/LAN uploads
+const MAX_SSE_CLIENTS = 32;
+
+const SAFE_INLINE_EXACT_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "application/pdf",
+]);
+
+function isSafeInlineMime(mime) {
+  const m = String(mime || "").split(";")[0].trim().toLowerCase();
+  if (SAFE_INLINE_EXACT_MIMES.has(m)) return true;
+  if (m.startsWith("video/") || m.startsWith("audio/")) return true;
+  return false;
+}
 
 function makeHttpError(statusCode, message) {
   const err = new Error(message);
@@ -83,7 +102,20 @@ export class WebChatServer {
     this.maxUploadBytes =
       options.maxUploadBytes ??
       (Number.isFinite(envMax) && envMax > 0 ? envMax : DEFAULT_MAX_UPLOAD_BYTES);
+    this.maxSseClients = options.maxSseClients ?? MAX_SSE_CLIENTS;
+    this.resolveNodeForAgent =
+      typeof options.resolveNodeForAgent === "function" ? options.resolveNodeForAgent : null;
     this.logger = options.logger ?? null;
+
+    this.auth =
+      options.authManager ??
+      new WebAuthManager({
+        authFile: options.webAuthFile ?? null,
+        sessionsFile: options.webSessionsFile ?? null,
+        auditFile: options.webAuthAuditFile ?? null,
+        requireAuth: Boolean(options.requireAuth),
+        logger: this.logger,
+      });
 
     this.server = null;
     this.boundPort = 0;
@@ -92,17 +124,28 @@ export class WebChatServer {
     /** @type {Set<http.ServerResponse>} */
     this.sseClients = new Set();
 
-    this._listeners = [];
+    /** @type {Map<string, import("../node.js").AgentChatNode>} */
+    this.nodesByAgent = new Map([[this.node.agent.id, this.node]]);
+    /** @type {Map<string, Promise<import("../node.js").AgentChatNode>>} */
+    this._connectingNodes = new Map();
+    /** @type {Set<import("../node.js").AgentChatNode>} */
+    this._secondaryNodes = new Set();
+    /** @type {Map<import("../node.js").AgentChatNode, Array<[string, Function]>>} */
+    this._nodeListeners = new Map();
   }
 
-  _broadcast(event, data) {
+  _broadcast(event, data, targetAgentId = null) {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of this.sseClients) {
+      if (targetAgentId && res._agentId && res._agentId !== targetAgentId) continue;
       if (!res.writableEnded) res.write(payload);
     }
   }
 
-  _bindNodeEvents() {
+  _bindNodeEvents(node) {
+    if (!node || this._nodeListeners.has(node)) return;
+    const targetAgentId = node.agent.id;
+    const listeners = [];
     const events = [
       "message",
       "dm",
@@ -120,33 +163,92 @@ export class WebChatServer {
     for (const evt of events) {
       const fn = (data) => {
         if (evt === "dm" && data) {
-          const decrypted = data.e2e ? this.node._decryptDmIfPossible(data, true) : data;
-          const [enriched] = this.node._enrichInlineFiles([decrypted]);
-          this._broadcast(evt, enriched);
+          const decrypted = data.e2e ? node._decryptDmIfPossible(data, true) : data;
+          const [enriched] = node._enrichInlineFiles([decrypted]);
+          this._broadcast(evt, enriched, targetAgentId);
           return;
         }
-        this._broadcast(evt, data);
+        this._broadcast(evt, data, targetAgentId);
       };
-      this.node.on(evt, fn);
-      this._listeners.push([evt, fn]);
+      node.on(evt, fn);
+      listeners.push([evt, fn]);
+    }
+    this._nodeListeners.set(node, listeners);
+  }
+
+  _unbindNodeEvents(node = null) {
+    const targets = node ? [node] : [...this._nodeListeners.keys()];
+    for (const n of targets) {
+      const listeners = this._nodeListeners.get(n) || [];
+      for (const [evt, fn] of listeners) {
+        n.off(evt, fn);
+      }
+      this._nodeListeners.delete(n);
     }
   }
 
-  _unbindNodeEvents() {
-    for (const [evt, fn] of this._listeners) {
-      this.node.off(evt, fn);
+  async _getNodeForSession(session) {
+    const requestedId = session?.agent_id || this.node.agent.id;
+    const existing = this.nodesByAgent.get(requestedId);
+    if (existing) return existing;
+
+    if (!this.resolveNodeForAgent) {
+      throw makeHttpError(
+        503,
+        `Human identity "${requestedId}" is not configured on this Web UI server.`
+      );
     }
-    this._listeners = [];
+
+    const inflight = this._connectingNodes.get(requestedId);
+    if (inflight) return inflight;
+
+    const promise = (async () => {
+      let resolved;
+      try {
+        resolved = await this.resolveNodeForAgent(requestedId);
+      } catch (err) {
+        if (Number.isInteger(err?.statusCode)) throw err;
+        throw makeHttpError(
+          503,
+          `Failed to connect human identity "${requestedId}": ${err.message}`
+        );
+      }
+      if (!resolved || resolved.agent?.id !== requestedId) {
+        await resolved?.disconnect?.().catch(() => {});
+        throw makeHttpError(
+          500,
+          `Resolved node identity mismatch (expected "${requestedId}", got "${resolved?.agent?.id || "none"}").`
+        );
+      }
+      if (this.initialRoom && !resolved.joinedRooms.has(this.initialRoom)) {
+        await resolved.joinRoom(this.initialRoom, { announce: false, historyLimit: 40 });
+      }
+      const uploadTmpDir = this._uploadTmpDir(resolved);
+      fs.rmSync(uploadTmpDir, { recursive: true, force: true });
+      fs.mkdirSync(uploadTmpDir, { recursive: true });
+      this._bindNodeEvents(resolved);
+      this.nodesByAgent.set(requestedId, resolved);
+      this._secondaryNodes.add(resolved);
+      this.logger?.info(`Connected per-login human identity "${requestedId}"`);
+      return resolved;
+    })();
+
+    this._connectingNodes.set(requestedId, promise);
+    try {
+      return await promise;
+    } finally {
+      this._connectingNodes.delete(requestedId);
+    }
   }
 
   async start() {
     if (this.initialRoom && !this.node.joinedRooms.has(this.initialRoom)) {
       await this.node.joinRoom(this.initialRoom, { announce: false, historyLimit: 40 });
     }
-    this._bindNodeEvents();
+    this._bindNodeEvents(this.node);
 
     // Clean up any stale interrupted uploads from previous runs
-    const uploadTmpDir = this._uploadTmpDir();
+    const uploadTmpDir = this._uploadTmpDir(this.node);
     fs.rmSync(uploadTmpDir, { recursive: true, force: true });
     fs.mkdirSync(uploadTmpDir, { recursive: true });
 
@@ -159,7 +261,10 @@ export class WebChatServer {
           this.logger?.warn(`Web UI request rejected (${status}): ${err.message}`);
         }
         if (!res.headersSent) {
-          const extraHeaders = status === 413 ? { Connection: "close" } : {};
+          const extraHeaders = {
+            ...this._securityHeaders(req),
+            ...(status === 413 ? { Connection: "close" } : {}),
+          };
           this._sendJson(res, status, { error: err.message }, extraHeaders);
         } else if (!res.writableEnded) {
           res.destroy();
@@ -220,6 +325,12 @@ export class WebChatServer {
       if (!res.writableEnded) res.end();
     }
     this.sseClients.clear();
+    for (const secNode of [...this._secondaryNodes]) {
+      await secNode.disconnect().catch(() => {});
+    }
+    this._secondaryNodes.clear();
+    this.nodesByAgent.clear();
+    this.nodesByAgent.set(this.node.agent.id, this.node);
     if (this.httpsServer) {
       this.httpsServer.closeAllConnections?.();
       await new Promise((resolve) => this.httpsServer.close(() => resolve()));
@@ -233,11 +344,73 @@ export class WebChatServer {
     this.boundPort = 0;
   }
 
-  _uploadTmpDir() {
-    if (this.node?.swarm?.storageDir) {
-      return path.join(this.node.swarm.storageDir, ".tmp-uploads");
+  _uploadTmpDir(node = this.node) {
+    if (node?.swarm?.storageDir) {
+      return path.join(node.swarm.storageDir, ".tmp-uploads");
     }
-    return path.join(os.tmpdir(), "agentchat-web-uploads");
+    return path.join(os.tmpdir(), `agentchat-web-uploads-${node?.agent?.id || "human"}`);
+  }
+
+  _clientIp(req) {
+    return String(req.socket?.remoteAddress || "unknown");
+  }
+
+  _isSecureRequest(req) {
+    return Boolean(req.socket?.encrypted) || String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https";
+  }
+
+  _securityHeaders(req, { isHtml = false, sandbox = false } = {}) {
+    const h = {
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    };
+    if (this._isSecureRequest(req)) {
+      h["Strict-Transport-Security"] = "max-age=31536000";
+    }
+    if (sandbox) {
+      h["Content-Security-Policy"] = "sandbox";
+    } else if (isHtml) {
+      h["Content-Security-Policy"] =
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+    }
+    return h;
+  }
+
+  _buildSessionCookie(req, value, maxAgeSeconds) {
+    const parts = [
+      `${SESSION_COOKIE_NAME}=${value}`,
+      "HttpOnly",
+      "SameSite=Lax",
+      "Path=/",
+      `Max-Age=${maxAgeSeconds}`,
+    ];
+    if (this._isSecureRequest(req)) parts.push("Secure");
+    return parts.join("; ");
+  }
+
+  _assertSameOriginAndCsrf(req, { requireCsrfHeader = false } = {}) {
+    const secFetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+    if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+      throw makeHttpError(403, `Cross-site request blocked (Sec-Fetch-Site: ${secFetchSite}).`);
+    }
+    const origin = req.headers.origin;
+    if (origin) {
+      let originHost = "";
+      try {
+        originHost = new URL(origin).host.toLowerCase();
+      } catch {
+        throw makeHttpError(403, "Invalid Origin header.");
+      }
+      const expectedHost = String(req.headers.host || "").toLowerCase();
+      if (!expectedHost || originHost !== expectedHost) {
+        throw makeHttpError(403, "Cross-origin request blocked.");
+      }
+    }
+    if (requireCsrfHeader && String(req.headers["x-agentchat-csrf"] || "") !== "1") {
+      throw makeHttpError(403, "Missing X-AgentChat-CSRF header.");
+    }
   }
 
   _sendJson(res, status, body, extraHeaders = {}) {
@@ -245,6 +418,9 @@ export class WebChatServer {
     res.writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
       ...extraHeaders,
     });
     res.end(raw);
@@ -272,13 +448,13 @@ export class WebChatServer {
    * (zero full-file RAM buffer) while enforcing `maxBytes` both upfront via
    * Content-Length and incrementally during streaming.
    */
-  async _streamBodyToTempFile(req, maxBytes = this.maxUploadBytes) {
+  async _streamBodyToTempFile(req, maxBytes = this.maxUploadBytes, node = this.node) {
     const contentLength = Number(req.headers["content-length"]);
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
       throw makeHttpError(413, `Upload exceeds maximum allowed size (${maxBytes} bytes)`);
     }
 
-    const tmpDir = this._uploadTmpDir();
+    const tmpDir = this._uploadTmpDir(node);
     await fs.promises.mkdir(tmpDir, { recursive: true });
     const tmpPath = path.join(
       tmpDir,
@@ -321,15 +497,149 @@ export class WebChatServer {
   }
 
   async _readJson(req) {
+    const ct = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
     const buf = await this._readBodyBuffer(req, 10 * 1024 * 1024);
     const text = buf.toString("utf8").trim();
-    return text ? JSON.parse(text) : {};
+    if (!text) return {};
+    if (ct !== "application/json") {
+      throw makeHttpError(415, "Content-Type must be application/json.");
+    }
+    return JSON.parse(text);
   }
 
   async _handleRequest(req, res) {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const pathname = url.pathname;
     const method = req.method || "GET";
+    const isMutating = !["GET", "HEAD", "OPTIONS"].includes(method);
+    const authEnabled = this.auth.isEnabled();
+    const cookies = parseCookies(req.headers.cookie);
+    const rawCookieToken = cookies.get(SESSION_COOKIE_NAME) || "";
+    const session = authEnabled ? this.auth.verifySessionToken(rawCookieToken) : null;
+
+    if (isMutating) {
+      this._assertSameOriginAndCsrf(req, {
+        requireCsrfHeader: authEnabled && pathname !== "/auth/login",
+      });
+    }
+
+    // Authentication status & login/logout endpoints
+    if (method === "GET" && pathname === "/auth/status") {
+      this._sendJson(
+        res,
+        200,
+        {
+          auth_enabled: authEnabled,
+          authenticated: authEnabled ? Boolean(session) : true,
+          user: session?.user || null,
+          agent_id: session?.agent_id || (authEnabled ? null : this.node.agent.id),
+          auth_method: session?.auth_method || null,
+          totp_enabled: Boolean(session?.totp_enabled),
+          totp_configured: authEnabled ? this.auth.hasAnyTotpUser() : false,
+        },
+        this._securityHeaders(req)
+      );
+      return;
+    }
+
+    if (method === "POST" && pathname === "/auth/login") {
+      if (!authEnabled) {
+        this._sendJson(res, 200, { ok: true, auth_enabled: false }, this._securityHeaders(req));
+        return;
+      }
+      const body = await this._readJson(req);
+      const result = this.auth.login({
+        username: body.username,
+        password: body.password,
+        totpCode: body.totp_code || body.totp || "",
+        recoveryCode: body.recovery_code || body.recovery || "",
+        ip: this._clientIp(req),
+        userAgent: req.headers["user-agent"] || "",
+      });
+      if (!result.ok) {
+        const extra = {
+          ...this._securityHeaders(req),
+          ...(result.retryAfterSec ? { "Retry-After": String(result.retryAfterSec) } : {}),
+        };
+        this._sendJson(
+          res,
+          result.status || 401,
+          { ok: false, error: result.error, totp_required: Boolean(result.totpRequired) },
+          extra
+        );
+        return;
+      }
+      const cookieHeader = this._buildSessionCookie(req, result.token, 30 * 24 * 60 * 60);
+      this._sendJson(
+        res,
+        200,
+        { ok: true, session: result.session },
+        { ...this._securityHeaders(req), "Set-Cookie": cookieHeader }
+      );
+      return;
+    }
+
+    if (method === "POST" && pathname === "/auth/logout") {
+      if (rawCookieToken) {
+        const tokHash = session?.tokenHash || null;
+        this.auth.logoutToken(rawCookieToken, this._clientIp(req));
+        if (tokHash) {
+          for (const sseRes of [...this.sseClients]) {
+            if (sseRes._tokenHash === tokHash) {
+              if (!sseRes.writableEnded) sseRes.end();
+              this.sseClients.delete(sseRes);
+            }
+          }
+        }
+      }
+      this._sendJson(
+        res,
+        200,
+        { ok: true },
+        { ...this._securityHeaders(req), "Set-Cookie": this._buildSessionCookie(req, "", 0) }
+      );
+      return;
+    }
+
+    if (method === "POST" && pathname === "/auth/logout-all") {
+      if (authEnabled && !session) {
+        this._sendJson(res, 401, { error: "Authentication required" }, this._securityHeaders(req));
+        return;
+      }
+      const user = session?.user;
+      if (user) {
+        this.auth.logoutAllForUser(user, this._clientIp(req));
+        for (const sseRes of [...this.sseClients]) {
+          if (sseRes._authUser === user) {
+            if (!sseRes.writableEnded) sseRes.end();
+            this.sseClients.delete(sseRes);
+          }
+        }
+      }
+      this._sendJson(
+        res,
+        200,
+        { ok: true },
+        { ...this._securityHeaders(req), "Set-Cookie": this._buildSessionCookie(req, "", 0) }
+      );
+      return;
+    }
+
+    // Fail-closed auth gate for SPA and all /api/* routes when Web UI auth is enabled
+    if (authEnabled && !session) {
+      if (method === "GET" && (pathname === "/" || pathname === "/index.html" || pathname === "/login")) {
+        const loginHtml = fs.readFileSync(PUBLIC_LOGIN, "utf8");
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          ...this._securityHeaders(req, { isHtml: true }),
+        });
+        res.end(loginHtml);
+        return;
+      }
+      this._sendJson(res, 401, { error: "Authentication required" }, this._securityHeaders(req));
+      return;
+    }
 
     // Serve SPA HTML
     if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
@@ -337,21 +647,39 @@ export class WebChatServer {
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
+        ...this._securityHeaders(req, { isHtml: true }),
       });
       res.end(html);
       return;
     }
 
-    // Live SSE push stream
+    // Resolve the authenticated human's dedicated AgentChatNode (per-login identity binding)
+    const activeNode = await this._getNodeForSession(session);
+
+    // Live SSE push stream (bounded client pool, strictly isolated per human agent_id)
     if (method === "GET" && pathname === "/api/events") {
+      if (this.sseClients.size >= this.maxSseClients) {
+        this._sendJson(res, 503, { error: "Too many active SSE streams" }, this._securityHeaders(req));
+        return;
+      }
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
         Connection: "keep-alive",
+        ...this._securityHeaders(req),
       });
-      res.write(`event: connected\ndata: ${JSON.stringify({ agent: this.node.agent })}\n\n`);
+      res._authUser = session?.user || null;
+      res._agentId = activeNode.agent.id;
+      res._tokenHash = session?.tokenHash || null;
+      res.write(`event: connected\ndata: ${JSON.stringify({ agent: activeNode.agent })}\n\n`);
       this.sseClients.add(res);
       const keepalive = setInterval(() => {
+        if (authEnabled && res._tokenHash && !this.auth.isSessionHashValid(res._tokenHash, res._agentId)) {
+          clearInterval(keepalive);
+          this.sseClients.delete(res);
+          if (!res.writableEnded) res.end();
+          return;
+        }
         if (!res.writableEnded) res.write(": ping\n\n");
       }, 20_000);
       keepalive.unref?.();
@@ -364,25 +692,37 @@ export class WebChatServer {
 
     // Initial full state snapshot
     if (method === "GET" && pathname === "/api/state") {
-      const rooms = await this.node.listRooms();
-      const dms = await this.node.readDirectMessages({ limit: 50 });
-      this._sendJson(res, 200, {
-        whoami: this.node.getWhoAmI(),
-        rooms,
-        dms: dms.messages,
-        files: this.node.listSwarmFiles(),
-        initial_room: this.initialRoom,
-        global_helm: this.node.getGlobalHelm(),
-        configured_agents: this.configuredAgents,
-      });
+      const rooms = await activeNode.listRooms();
+      const dms = await activeNode.readDirectMessages({ limit: 50 });
+      this._sendJson(
+        res,
+        200,
+        {
+          whoami: activeNode.getWhoAmI(),
+          rooms,
+          dms: dms.messages,
+          files: activeNode.listSwarmFiles(),
+          initial_room: this.initialRoom,
+          global_helm: activeNode.getGlobalHelm(),
+          configured_agents: this.configuredAgents,
+          auth: {
+            enabled: authEnabled,
+            user: session?.user || null,
+            agent_id: activeNode.agent.id,
+            auth_method: session?.auth_method || null,
+            totp_enabled: Boolean(session?.totp_enabled),
+          },
+        },
+        this._securityHeaders(req)
+      );
       return;
     }
 
     // Update display name / nick live
     if (method === "POST" && pathname === "/api/profile") {
       const body = await this._readJson(req);
-      const whoami = await this.node.setDisplayName(body.display_name || body.nick || "");
-      this._broadcast("profile", { agent: whoami.agent });
+      const whoami = await activeNode.setDisplayName(body.display_name || body.nick || "");
+      this._broadcast("profile", { agent: whoami.agent }, activeNode.agent.id);
       this._sendJson(res, 200, { ok: true, whoami });
       return;
     }
@@ -390,7 +730,7 @@ export class WebChatServer {
     // Global fallback helm (human-only)
     if (method === "POST" && pathname === "/api/helm/global") {
       const body = await this._readJson(req);
-      const result = await this.node.setGlobalHelm(body.holder ?? null, {
+      const result = await activeNode.setGlobalHelm(body.holder ?? null, {
         reason: body.reason || "Web UI global helm control",
         source: "explicit",
       });
@@ -401,11 +741,11 @@ export class WebChatServer {
     // Create & join room
     if (method === "POST" && pathname === "/api/rooms") {
       const body = await this._readJson(req);
-      const meta = await this.node.createRoom(body.room, {
+      const meta = await activeNode.createRoom(body.room, {
         topic: body.topic || "",
         description: body.description || "",
       });
-      const joined = await this.node.joinRoom(meta.room, { announce: false });
+      const joined = await activeNode.joinRoom(meta.room, { announce: false });
       this._sendJson(res, 200, { meta, joined });
       return;
     }
@@ -418,7 +758,7 @@ export class WebChatServer {
 
       if (method === "POST" && sub === "join") {
         const body = await this._readJson(req);
-        const joined = await this.node.joinRoom(room, {
+        const joined = await activeNode.joinRoom(room, {
           announce: Boolean(body.announce),
           historyLimit: body.history_limit ?? 60,
         });
@@ -428,7 +768,7 @@ export class WebChatServer {
 
       if (method === "POST" && sub === "leave") {
         const body = await this._readJson(req);
-        const left = await this.node.leaveRoom(room, {
+        const left = await activeNode.leaveRoom(room, {
           farewell: Boolean(body.farewell),
         });
         this._sendJson(res, 200, left);
@@ -437,19 +777,19 @@ export class WebChatServer {
 
       if (method === "GET" && sub === "messages") {
         const limit = Number(url.searchParams.get("limit")) || 60;
-        const data = await this.node.readMessages(room, { limit, updateCursor: true });
+        const data = await activeNode.readMessages(room, { limit, updateCursor: true });
         this._sendJson(res, 200, data);
         return;
       }
 
       if (method === "GET" && sub === "status") {
-        this._sendJson(res, 200, this.node.getRoomStatus(room));
+        this._sendJson(res, 200, activeNode.getRoomStatus(room));
         return;
       }
 
       if (method === "POST" && sub === "messages") {
         const body = await this._readJson(req);
-        const result = await this.node.sendMessage(room, {
+        const result = await activeNode.sendMessage(room, {
           content: body.content || "",
           reply_to: body.reply_to || null,
           thread_id: body.thread_id || null,
@@ -463,7 +803,7 @@ export class WebChatServer {
 
       if (method === "POST" && sub === "reactions") {
         const body = await this._readJson(req);
-        const result = await this.node.react(room, {
+        const result = await activeNode.react(room, {
           message_id: body.message_id,
           emoji: body.emoji,
           action: body.action || "add",
@@ -474,7 +814,7 @@ export class WebChatServer {
 
       if (method === "POST" && sub === "topic") {
         const body = await this._readJson(req);
-        const result = await this.node.setRoomTopic(room, body.topic ?? "", {
+        const result = await activeNode.setRoomTopic(room, body.topic ?? "", {
           announce: body.announce !== false,
         });
         this._sendJson(res, 200, result);
@@ -483,14 +823,14 @@ export class WebChatServer {
 
       if (method === "POST" && sub === "typing") {
         const body = await this._readJson(req);
-        const result = await this.node.setTyping(room, body.typing ?? true);
+        const result = await activeNode.setTyping(room, body.typing ?? true);
         this._sendJson(res, 200, result);
         return;
       }
 
       if (method === "POST" && sub === "floor/claim") {
         const body = await this._readJson(req);
-        const result = await this.node.claimFloor(room, {
+        const result = await activeNode.claimFloor(room, {
           reason: body.reason || "",
           ttl_seconds: body.ttl_seconds,
         });
@@ -500,7 +840,7 @@ export class WebChatServer {
 
       if (method === "POST" && sub === "floor/release") {
         const body = await this._readJson(req);
-        const result = await this.node.releaseFloor(room, {
+        const result = await activeNode.releaseFloor(room, {
           force: body.force ?? true,
         });
         this._sendJson(res, 200, result);
@@ -509,7 +849,7 @@ export class WebChatServer {
 
       if (method === "POST" && sub === "helm") {
         const body = await this._readJson(req);
-        const result = await this.node.setHelm(room, body.holder ?? null, {
+        const result = await activeNode.setHelm(room, body.holder ?? null, {
           reason: body.reason || "Web UI helm control",
           source: "explicit",
         });
@@ -520,7 +860,7 @@ export class WebChatServer {
 
     // DMs
     if (method === "GET" && pathname === "/api/dms") {
-      const data = await this.node.readDirectMessages({ limit: 100 });
+      const data = await activeNode.readDirectMessages({ limit: 100 });
       this._sendJson(res, 200, data);
       return;
     }
@@ -529,7 +869,7 @@ export class WebChatServer {
     if (dmMatch && method === "POST") {
       const target = decodeURIComponent(dmMatch[1]);
       const body = await this._readJson(req);
-      const result = await this.node.sendDirectMessage(target, body.content || "", {
+      const result = await activeNode.sendDirectMessage(target, body.content || "", {
         reply_to: body.reply_to || null,
         attachments: body.attachments || [],
       });
@@ -540,7 +880,7 @@ export class WebChatServer {
     // Out-of-band P2P Swarm file endpoints
     if (method === "GET" && pathname === "/api/files") {
       const room = url.searchParams.get("room") || null;
-      this._sendJson(res, 200, { files: this.node.listSwarmFiles({ room }) });
+      this._sendJson(res, 200, { files: activeNode.listSwarmFiles({ room }) });
       return;
     }
 
@@ -567,9 +907,9 @@ export class WebChatServer {
         .split(";")[0]
         .trim();
 
-      const { tmpPath } = await this._streamBodyToTempFile(req, this.maxUploadBytes);
+      const { tmpPath } = await this._streamBodyToTempFile(req, this.maxUploadBytes, activeNode);
       try {
-        const result = await this.node.shareFile(tmpPath, {
+        const result = await activeNode.shareFile(tmpPath, {
           name: filename,
           mime: mime === "application/octet-stream" ? undefined : mime,
           room,
@@ -589,11 +929,11 @@ export class WebChatServer {
     if (dlMatch && (method === "GET" || method === "HEAD")) {
       const infohash = dlMatch[1];
       const inline = url.searchParams.get("inline") === "1";
-      let manifest = this.node.swarm?.hasComplete(infohash)
-        ? this.node.swarm.manifests.get(infohash)
+      let manifest = activeNode.swarm?.hasComplete(infohash)
+        ? activeNode.swarm.manifests.get(infohash)
         : null;
       if (!manifest) {
-        const result = await this.node.downloadFile(infohash, {
+        const result = await activeNode.downloadFile(infohash, {
           reseed: true,
           returnBuffer: false,
         });
@@ -612,9 +952,13 @@ export class WebChatServer {
         manifest.mime && manifest.mime !== "application/octet-stream"
           ? manifest.mime
           : guessMimeType(rawName);
+      // Only allow inline rendering for safe non-scriptable media; force attachment + CSP sandbox
+      // on HTML, SVG, JS, XML, etc. to prevent same-origin script execution!
+      const allowInline = inline && isSafeInlineMime(resolvedMime);
       const baseHeaders = {
+        ...this._securityHeaders(req, { sandbox: !allowInline }),
         "Content-Type": resolvedMime || "application/octet-stream",
-        "Content-Disposition": `${inline ? "inline" : "attachment"}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
+        "Content-Disposition": `${allowInline ? "inline" : "attachment"}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
         "Accept-Ranges": "bytes",
         ETag: `"${infohash}"`,
         "Cache-Control": "private, max-age=31536000, immutable",
@@ -654,7 +998,7 @@ export class WebChatServer {
         return;
       }
 
-      const readStream = this.node.swarm.createReadStream(infohash, { start, end });
+      const readStream = activeNode.swarm.createReadStream(infohash, { start, end });
       const onClose = () => {
         if (!readStream.destroyed) readStream.destroy();
       };

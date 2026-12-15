@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { createLogger, loadConfig } from "../src/config.js";
+import { createLogger, DEFAULT_AGENT_PRESETS, loadConfig } from "../src/config.js";
 import { EmbeddedMqttBroker } from "../src/broker/dev-broker.js";
 import { RoomArchiver } from "../src/services/archiver.js";
 import { AgentChatNode } from "../src/node.js";
@@ -200,13 +200,88 @@ async function main() {
     if (httpPort === null && !httpsTls) {
       throw new Error("--no-http requires --https-port, --https-cert, and --https-key");
     }
+    const webHost =
+      flags["web-host"] ||
+      (cfg.webHost && cfg.webHost !== "0.0.0.0" ? cfg.webHost : flags.host) ||
+      cfg.webHost;
+    const resolveNodeForAgent = async (agentId) => {
+      // Hot-reload agent entry from config file if present, and auto-discover
+      // <certsDir>/<agentId>.{crt,key} for newly minted human certs without restarting [web]
+      let agentFileCfg = cfg.agentsConfig?.[agentId] || {};
+      if (cfg.configPath && fs.existsSync(cfg.configPath)) {
+        try {
+          const latest = JSON.parse(fs.readFileSync(cfg.configPath, "utf8"));
+          if (latest.agents?.[agentId]) {
+            agentFileCfg = latest.agents[agentId];
+          }
+        } catch {
+          // fall back to startup config
+        }
+      }
+      const effectiveKind = agentFileCfg.kind || DEFAULT_AGENT_PRESETS[agentId]?.kind;
+      if (effectiveKind && effectiveKind !== "human") {
+        const err = new Error(
+          `Identity "${agentId}" is configured as "${effectiveKind}", not a human identity.`
+        );
+        err.statusCode = 403;
+        throw err;
+      }
+      let discoveredCert;
+      let discoveredKey;
+      if (!agentFileCfg.cert && cfg.tls.caPath) {
+        const certDir = path.dirname(path.resolve(cfg.tls.caPath));
+        const cPath = path.join(certDir, `${agentId}.crt`);
+        const kPath = path.join(certDir, `${agentId}.key`);
+        if (fs.existsSync(cPath) && fs.existsSync(kPath)) {
+          discoveredCert = cPath;
+          discoveredKey = kPath;
+        }
+      }
+      const resolvedCertPath = agentFileCfg.cert ?? discoveredCert ?? "";
+      const resolvedKeyPath = agentFileCfg.key ?? discoveredKey ?? "";
+      if (
+        cfg.brokerUrl.startsWith("mqtts://") &&
+        cfg.tls.certPath &&
+        (!resolvedCertPath || !resolvedKeyPath)
+      ) {
+        const err = new Error(
+          `No mTLS client certificate found for human identity "${agentId}". ` +
+            `Mint one with: ./deploy/mosquitto/add-agent-cert.sh ./deploy/mosquitto/certs ${agentId}`
+        );
+        err.statusCode = 503;
+        throw err;
+      }
+      const agentCfg = loadConfig({
+        ...overrides,
+        agentId,
+        kind: "human",
+        role: agentFileCfg.role || "Operator",
+        model: agentFileCfg.model || "human",
+        displayName: agentFileCfg.displayName || agentId,
+        username: agentFileCfg.username ?? agentId,
+        password: agentFileCfg.password ?? cfg.password,
+        clientId: `agentchat-web-${agentId}-${process.pid}`,
+        certPath: resolvedCertPath,
+        keyPath: resolvedKeyPath,
+        swarmPort: 0,
+      });
+      const humanNode = new AgentChatNode(agentCfg, createLogger(cfg.logLevel, `web:${agentId}`));
+      await humanNode.connect();
+      return humanNode;
+    };
+
     const web = new WebChatServer(node, {
-      host: flags.host || cfg.webHost,
+      host: webHost,
       port: httpPort,
       httpsPort: httpsTls ? httpsPort : null,
       httpsTls,
       initialRoom: typeof flags.room === "string" ? flags.room : "general",
       configuredAgents: Object.keys(cfg.agentsConfig || {}),
+      webAuthFile: cfg.webAuthFile,
+      webSessionsFile: cfg.webSessionsFile,
+      webAuthAuditFile: cfg.webAuthAuditFile,
+      requireAuth: Boolean(flags["require-auth"] || cfg.webRequireAuth),
+      resolveNodeForAgent,
       logger,
     });
     const info = await web.start();

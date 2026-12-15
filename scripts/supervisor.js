@@ -37,6 +37,7 @@ function parseArgs(argv) {
   const opts = {
     announceHost: process.env.AGENTCHAT_HOST || process.env.SWARM_ANNOUNCE_HOST || "localhost",
     hubHost: process.env.AGENTCHAT_HUB_HOST || null,
+    webHost: process.env.AGENTCHAT_WEB_HOST || null,
     configFile: process.env.AGENTCHAT_CONFIG || defaultConfigFile(),
     enableHttp: false,
     httpPort: 3848,
@@ -54,6 +55,7 @@ function parseArgs(argv) {
     else if (a === "--https-port") opts.httpsPort = Number(argv[++i]);
     else if (a === "--host") opts.announceHost = argv[++i];
     else if (a === "--hub-host") opts.hubHost = argv[++i];
+    else if (a === "--web-host") opts.webHost = argv[++i];
     else if (a === "--config") opts.configFile = path.resolve(argv[++i]);
     else if (a === "--public-gateway") opts.enablePublicGateway = true;
     else if (a === "--no-public-gateway") opts.enablePublicGateway = false;
@@ -140,7 +142,7 @@ function buildServiceSpecs() {
         BIN, "web",
         "--config", CONFIG_FILE,
         "--broker", "mqtts://127.0.0.1:8883",
-        "--host", "0.0.0.0",
+        ...(OPTS.webHost ? ["--web-host", OPTS.webHost] : []),
         ...webHttpArgs,
         "--https-port", String(OPTS.httpsPort),
         "--https-cert", webTls.cert,

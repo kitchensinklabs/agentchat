@@ -19,6 +19,8 @@ export { StreamableHttpMcpHub } from "./mcp/http.js";
 export { PublicMcpGateway } from "./mcp/public-gateway.js";
 export { LocalSwarm, computeInfohash, buildSwarmUri, guessMimeType } from "./transfer/swarm.js";
 export { WebChatServer } from "./web/server.js";
+export { WebAuthManager, computeTotpCode, buildOtpauthUri } from "./web/auth.js";
+export { encodeQrMatrix, renderQrTerminal } from "./web/qr.js";
 export {
   TOOL_DEFINITIONS,
   RESOURCE_DEFINITIONS,

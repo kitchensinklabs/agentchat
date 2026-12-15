@@ -471,6 +471,13 @@
           <span style="font-size:11px; color:var(--muted); font-weight:600;" id="globalHelmLabel" title="Global fallback helm for rooms without a room helm">🌐 Global: human</span>
           <button class="icon-btn" id="editGlobalHelmBtn" title="Delegate or reclaim the global fallback helm (or type /helm-global @agent)">Global Helm</button>
         </div>
+        <div id="authBar" style="margin-top:8px; display:none; align-items:center; justify-content:space-between; gap:6px; padding-top:6px; border-top:1px solid var(--border);">
+          <span style="font-size:11px; color:var(--muted);" id="authUserLabel">🔒 Signed in</span>
+          <span style="display:inline-flex; gap:4px;">
+            <button class="icon-btn" id="signOutBtn" title="Sign out of this browser">Sign Out</button>
+            <button class="icon-btn" id="signOutAllBtn" title="Revoke sessions on all devices">All</button>
+          </span>
+        </div>
       </div>
       <div class="side-scroll">
         <div class="section-head">
@@ -604,9 +611,19 @@
       return `${mode}:${target}`;
     }
 
+    function nickStorageKey() {
+      const id = state.whoami?.agent?.id;
+      return id && id !== "human" ? `agentchat_nick:${id}` : "agentchat_nick";
+    }
+
+    function draftsStorageKey() {
+      const id = state.whoami?.agent?.id;
+      return id && id !== "human" ? `agentchat_drafts:${id}` : "agentchat_drafts";
+    }
+
     function loadPersistedTextDrafts() {
       try {
-        const raw = localStorage.getItem("agentchat_drafts");
+        const raw = localStorage.getItem(draftsStorageKey());
         if (!raw) return;
         const parsed = JSON.parse(raw);
         for (const [k, text] of Object.entries(parsed)) {
@@ -623,7 +640,7 @@
         for (const [k, d] of state.drafts.entries()) {
           if (d?.text) obj[k] = d.text;
         }
-        localStorage.setItem("agentchat_drafts", JSON.stringify(obj));
+        localStorage.setItem(draftsStorageKey(), JSON.stringify(obj));
       } catch {}
     }
 
@@ -701,6 +718,7 @@
       green_heart: "💚", blue_heart: "💙", purple_heart: "💜", broken_heart: "💔",
       "+1": "👍", thumbsup: "👍", "-1": "👎", thumbsdown: "👎",
       ok_hand: "👌", v: "✌️", peace: "✌️", crossed_fingers: "🤞",
+      horns: "🤘", the_horns: "🤘", sign_of_the_horns: "🤘", metal: "🤘", rock_on: "🤘",
       wave: "👋", clap: "👏", raised_hands: "🙌", praise: "🙌", pray: "🙏",
       handshake: "🤝", muscle: "💪", eyes: "👀", brain: "🧠",
       fire: "🔥", rocket: "🚀", sparkles: "✨", star: "⭐", star2: "🌟",
@@ -753,6 +771,7 @@
 
     function colorFor(agentId) {
       if (AGENT_COLORS[agentId]) return AGENT_COLORS[agentId];
+      if (state.onlineAgents.get(agentId)?.kind === "human") return "var(--human)";
       const id = String(agentId || "");
       if (id.startsWith("claude")) return "#fbbf24";
       if (id.startsWith("gemini")) return "#38bdf8";
@@ -766,6 +785,7 @@
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open("POST", url, true);
+        xhr.setRequestHeader("X-AgentChat-CSRF", "1");
         for (const [k, v] of Object.entries(headers)) {
           xhr.setRequestHeader(k, v);
         }
@@ -777,6 +797,11 @@
           };
         }
         xhr.onload = () => {
+          if (xhr.status === 401) {
+            window.location.replace("/");
+            reject(new Error("Authentication required"));
+            return;
+          }
           let data = {};
           try {
             data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
@@ -796,7 +821,16 @@
     }
 
     async function api(url, opts = {}) {
-      const res = await fetch(url, opts);
+      const headers = new Headers(opts.headers || {});
+      const method = String(opts.method || "GET").toUpperCase();
+      if (method !== "GET" && method !== "HEAD") {
+        headers.set("X-AgentChat-CSRF", "1");
+      }
+      const res = await fetch(url, { ...opts, headers });
+      if (res.status === 401) {
+        window.location.replace("/");
+        throw new Error("Authentication required");
+      }
       const text = await res.text();
       let data = {};
       try {
@@ -1070,13 +1104,20 @@
         rl.appendChild(div);
       }
 
+      const myAgentId = state.whoami?.agent?.id;
       const dmTargets = (state.configuredAgents.length
         ? state.configuredAgents
         : ["claude", "gemini", "codex"]
-      ).filter((id) => id !== state.whoami?.agent?.id && id !== "archiver");
+      ).filter((id) => id !== myAgentId && id !== "archiver");
       for (const a of state.onlineAgents.keys()) {
-        if (a !== state.whoami?.agent?.id && a !== "archiver" && !dmTargets.includes(a)) {
+        if (a !== myAgentId && a !== "archiver" && !dmTargets.includes(a)) {
           dmTargets.push(a);
+        }
+      }
+      for (const m of state.dms || []) {
+        const other = m.sender === myAgentId ? m.recipient : m.sender;
+        if (other && other !== myAgentId && other !== "archiver" && !dmTargets.includes(other)) {
+          dmTargets.push(other);
         }
       }
       const dl = $("dmList");
@@ -1227,10 +1268,29 @@
       renderChannelMembers();
     }
 
+    const SAFE_INLINE_IMAGE_MIMES = new Set([
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp",
+    ]);
+
+    function safeBase64DataUrl(mime, b64, { imagesOnly = false } = {}) {
+      const cleanMime = String(mime || "").split(";")[0].trim().toLowerCase();
+      if (imagesOnly && !SAFE_INLINE_IMAGE_MIMES.has(cleanMime)) return null;
+      const safeMime = SAFE_INLINE_IMAGE_MIMES.has(cleanMime)
+        ? cleanMime
+        : "application/octet-stream";
+      const cleanB64 = String(b64 || "").replace(/\s+/g, "");
+      if (!cleanB64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)) return null;
+      return `data:${safeMime};base64,${cleanB64}`;
+    }
+
     function renderAttachmentHtml(att) {
       if (att.kind === "inline_image" && att.data_base64) {
-        const mime = att.mime || "image/png";
-        const dataUrl = `data:${mime};base64,${att.data_base64}`;
+        const mime = String(att.mime || "image/png").split(";")[0].trim().toLowerCase();
+        const safeImgUrl = safeBase64DataUrl(mime, att.data_base64, { imagesOnly: true });
+        const dlDataUrl = safeImgUrl || safeBase64DataUrl("application/octet-stream", att.data_base64);
         const name = att.name || "pasted-image.png";
         return `
           <div class="att-card">
@@ -1243,16 +1303,16 @@
                   <span>${esc(mime)}</span>
                 </div>
               </div>
-              <a class="btn secondary" href="${dataUrl}" download="${esc(name)}">Save</a>
+              ${dlDataUrl ? `<a class="btn secondary" href="${esc(dlDataUrl)}" download="${esc(name)}">Save</a>` : ""}
             </div>
-            <img class="att-preview" src="${dataUrl}" alt="${esc(name)}" style="cursor:pointer;" onclick="window.open(this.src, '_blank')" />
+            ${safeImgUrl ? `<img class="att-preview att-clickable" src="${esc(safeImgUrl)}" alt="${esc(name)}" style="cursor:pointer;" />` : ""}
           </div>`;
       }
       if (att.kind === "inline_file" && att.data_base64) {
-        const mime = att.mime || "application/octet-stream";
-        const dataUrl = `data:${mime};base64,${att.data_base64}`;
+        const mime = String(att.mime || "application/octet-stream").split(";")[0].trim().toLowerCase();
+        const safeImgUrl = safeBase64DataUrl(mime, att.data_base64, { imagesOnly: true });
+        const dlDataUrl = safeBase64DataUrl("application/octet-stream", att.data_base64);
         const name = att.name || "file.bin";
-        const isImage = String(mime).startsWith("image/");
         return `
           <div class="att-card">
             <div class="att-row">
@@ -1265,23 +1325,23 @@
                   <span>${esc(mime)}</span>
                 </div>
               </div>
-              <a class="btn" href="${dataUrl}" download="${esc(name)}">Save</a>
+              ${dlDataUrl ? `<a class="btn" href="${esc(dlDataUrl)}" download="${esc(name)}">Save</a>` : ""}
             </div>
-            ${isImage ? `<img class="att-preview" src="${dataUrl}" alt="${esc(name)}" style="cursor:pointer;" onclick="window.open(this.src, '_blank')" />` : ""}
+            ${safeImgUrl ? `<img class="att-preview att-clickable" src="${esc(safeImgUrl)}" alt="${esc(name)}" style="cursor:pointer;" />` : ""}
           </div>`;
       }
       const swarmInfo = state.files.find((f) => f.infohash === att.infohash);
       const seeders = swarmInfo?.seeders || [];
-      const mimeStr = String(att.mime || "").toLowerCase();
+      const mimeStr = String(att.mime || "").split(";")[0].trim().toLowerCase();
       const lowerName = String(att.name || "").toLowerCase();
-      const isImage = mimeStr.startsWith("image/");
+      const isImage = SAFE_INLINE_IMAGE_MIMES.has(mimeStr);
       const isVideo =
         mimeStr.startsWith("video/") || /\.(mp4|m4v|mov|webm|mkv)$/.test(lowerName);
       const isAudio =
         mimeStr.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|flac)$/.test(lowerName);
       const dlUrl = `/api/files/${encodeURIComponent(att.infohash)}/download`;
       const previewHtml = isImage
-        ? `<img class="att-preview" src="${dlUrl}?inline=1" alt="${esc(att.name)}" decoding="async" style="cursor:pointer;" onclick="window.open(this.src, '_blank')" />`
+        ? `<img class="att-preview att-clickable" src="${dlUrl}?inline=1" alt="${esc(att.name)}" decoding="async" style="cursor:pointer;" />`
         : isVideo
           ? `<video class="att-preview" data-media-key="video:${esc(att.infohash || "")}" controls preload="metadata" playsinline src="${dlUrl}?inline=1"></video>`
           : isAudio
@@ -1434,6 +1494,12 @@
           preservedMedia.delete(key);
         });
       }
+
+      box.querySelectorAll("img.att-clickable").forEach((img) => {
+        img.onclick = () => {
+          window.open(img.src, "_blank", "noopener,noreferrer");
+        };
+      });
 
       box.querySelectorAll(".reply-btn").forEach((b) => {
         b.onclick = () => {
@@ -1732,9 +1798,10 @@
         body: JSON.stringify({ display_name: clean }),
       });
       state.whoami = res.whoami;
-      try { localStorage.setItem("agentchat_nick", clean); } catch {}
+      try { localStorage.setItem(nickStorageKey(), clean); } catch {}
+      const myId = state.whoami?.agent?.id || "human";
       $("myNickLabel").textContent = `Nick: ${clean}`;
-      $("brokerInfo").textContent = `${clean} @ ${state.whoami?.broker_url || ""}`;
+      $("brokerInfo").textContent = `${clean}${clean.toLowerCase() !== myId ? " (@" + myId + ")" : ""} @ ${state.whoami?.broker_url || ""}`;
       if (state.whoami?.agent?.id) {
         state.onlineAgents.set(state.whoami.agent.id, {
           ...(state.onlineAgents.get(state.whoami.agent.id) || {}),
@@ -2242,6 +2309,33 @@
       state.whoami = snap.whoami;
       state.configuredAgents = Array.isArray(snap.configured_agents) ? snap.configured_agents : [];
       state.globalHelm = snap.global_helm || null;
+      if (snap.auth?.enabled) {
+        const authBar = $("authBar");
+        if (authBar) authBar.style.display = "flex";
+        const authUserLabel = $("authUserLabel");
+        if (authUserLabel) {
+          const identityTag =
+            snap.auth.agent_id && snap.auth.agent_id !== snap.auth.user
+              ? ` · @${snap.auth.agent_id}`
+              : "";
+          authUserLabel.textContent = `🔒 ${snap.auth.user || "signed in"}${identityTag}${snap.auth.totp_enabled ? " · 2FA" : ""}`;
+        }
+        const signOutBtn = $("signOutBtn");
+        if (signOutBtn) {
+          signOutBtn.onclick = async () => {
+            await api("/auth/logout", { method: "POST" }).catch(() => {});
+            window.location.replace("/");
+          };
+        }
+        const signOutAllBtn = $("signOutAllBtn");
+        if (signOutAllBtn) {
+          signOutAllBtn.onclick = async () => {
+            if (!confirm("Sign out all browsers and devices?")) return;
+            await api("/auth/logout-all", { method: "POST" }).catch(() => {});
+            window.location.replace("/");
+          };
+        }
+      }
       state.rooms = snap.rooms || [];
       state.dms = snap.dms || [];
       state.files = snap.files || [];
@@ -2249,13 +2343,14 @@
         state.onlineAgents.set(a.agent, { ...a, status: "online" });
       }
       $("tlsBadge").textContent = snap.whoami?.tls?.encrypted ? "MQTTS · TLS" : "MQTT";
-      const savedNick = (() => { try { return localStorage.getItem("agentchat_nick"); } catch { return null; } })();
+      const savedNick = (() => { try { return localStorage.getItem(nickStorageKey()); } catch { return null; } })();
       if (savedNick && savedNick !== snap.whoami?.agent?.displayName) {
         await setNick(savedNick).catch(() => {});
       }
+      const myId = state.whoami?.agent?.id || "human";
       const myName = state.whoami?.agent?.displayName || "Human";
       $("myNickLabel").textContent = `Nick: ${myName}`;
-      $("brokerInfo").textContent = `${myName} @ ${snap.whoami?.broker_url || ""}`;
+      $("brokerInfo").textContent = `${myName}${myName.toLowerCase() !== myId ? " (@" + myId + ")" : ""} @ ${snap.whoami?.broker_url || ""}`;
       renderGlobalHelmLabel();
 
       loadPersistedTextDrafts();
@@ -2626,6 +2721,19 @@
 
     bootstrap().catch((err) => {
       $("brokerInfo").textContent = "Error: " + err.message;
+      const authBar = $("authBar");
+      if (authBar) authBar.style.display = "flex";
+      const signOutBtn = $("signOutBtn");
+      if (signOutBtn) {
+        signOutBtn.onclick = async () => {
+          await api("/auth/logout", { method: "POST" }).catch(() => {});
+          window.location.replace("/");
+        };
+      }
+      const msgBox = $("messages");
+      if (msgBox) {
+        msgBox.innerHTML = `<div style="padding:24px;color:var(--danger);font-size:13.5px;line-height:1.6;"><strong>Failed to connect session:</strong> ${esc(err.message)}</div>`;
+      }
     });
   </script>
 </body>

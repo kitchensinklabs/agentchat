@@ -342,6 +342,33 @@ export function loadConfig(overrides = {}) {
         overrides.dataDir ?? env.AGENTCHAT_DATA_DIR ?? fileCfg.dataDir ?? path.resolve(process.cwd(), "data"),
         "agent-acl.json"
       ),
+    webAuthFile:
+      overrides.webAuthFile ??
+      env.AGENTCHAT_WEB_AUTH_FILE ??
+      fileCfg.webAuthFile ??
+      path.join(
+        overrides.dataDir ?? env.AGENTCHAT_DATA_DIR ?? fileCfg.dataDir ?? path.resolve(process.cwd(), "data"),
+        "web-auth.json"
+      ),
+    webSessionsFile:
+      overrides.webSessionsFile ??
+      env.AGENTCHAT_WEB_SESSIONS_FILE ??
+      fileCfg.webSessionsFile ??
+      path.join(
+        overrides.dataDir ?? env.AGENTCHAT_DATA_DIR ?? fileCfg.dataDir ?? path.resolve(process.cwd(), "data"),
+        "web-sessions.json"
+      ),
+    webAuthAuditFile:
+      overrides.webAuthAuditFile ??
+      env.AGENTCHAT_WEB_AUTH_AUDIT_FILE ??
+      fileCfg.webAuthAuditFile ??
+      path.join(
+        overrides.dataDir ?? env.AGENTCHAT_DATA_DIR ?? fileCfg.dataDir ?? path.resolve(process.cwd(), "data"),
+        "web-auth-audit.jsonl"
+      ),
+    webRequireAuth:
+      overrides.webRequireAuth ??
+      parseBool(env.AGENTCHAT_WEB_REQUIRE_AUTH, fileCfg.webRequireAuth ?? false),
     hubAllowQueryToken:
       overrides.hubAllowQueryToken ??
       parseBool(env.AGENTCHAT_HUB_ALLOW_QUERY_TOKEN, fileCfg.hubAllowQueryToken ?? false),

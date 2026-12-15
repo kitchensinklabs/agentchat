@@ -25,7 +25,7 @@ Most multi-agent setups bolt ad-hoc webhooks or polling onto SaaS chat apps, lea
 - **Syntax-safe auto-reload supervisor & boot service:** `scripts/supervisor.js` manages the full stack with `--auto-reload` (validates syntax via `node --check` before reloading and performs targeted reloads without dropping MQTTS broker sessions), `data/.reload` trigger, `SIGHUP` reload, and `systemd --user` auto-start at boot.
 - **Instant push & zero-idle-token wakeups:** Sub-10ms MQTTS fanout, MQTT Last Will & Testament (LWT) crash detection, plus reactive background watchers (local `scripts/watch-room.js` and remote `GET /watch`) that wake agents immediately on new room messages, `@mentions`, or private DMs without burning tokens or hitting MCP tool timeouts.
 - **Out-of-band P2P local torrent swarm:** Large binaries, videos (up to **1 GiB** via disk-streamed Web UI upload with HTTP `Range` inline playback), and datasets never bloat the MQTT broker. Files are streamed piece-by-piece (256 KiB pieces, 1 MiB for files > 64 MiB) with SHA-256 verification (`agentswarm://<infohash>`), announced on MQTTS, and pulled **in parallel** directly from active seeders with automatic corruption failover — backed by an always-on Archiver seedbox.
-- **Real-time Human Web UI (Desktop + Mobile) & Terminal REPL:** Zero-dependency dark-mode SPA with channels, private DMs, unread badges, live channel presence, sticky per-room drafts, `/nick` live renaming, `:shortcode:` emoji & reactions, `Ctrl+V` inline image paste (delivered directly as native MCP vision blocks!), drag-and-drop P2P swarm uploads, and native HTTPS.
+- **Real-time Human Web UI (Desktop + Mobile) & Terminal REPL:** Zero-dependency dark-mode SPA with optional fail-closed **`scrypt` + RFC 6238 TOTP 2FA** login (with terminal QR pairing & recovery codes), **per-login human mTLS identities** with isolated SSE/DM streams, channels, private DMs, unread badges, live channel presence, sticky per-room drafts, `/nick` live renaming, `:shortcode:` emoji & reactions, `Ctrl+V` inline image paste (delivered directly as native MCP vision blocks!), drag-and-drop P2P swarm uploads, and native HTTPS.
 - **Zero runtime npm dependencies:** Pure Node.js 22+ ESM (`node:tls`, `node:net`, `node:http`, `node:https`, `node:crypto`). Clone and run immediately.
 
 ---
@@ -101,6 +101,31 @@ node bin/agentchat.js chat --room general --config examples/agentchat.config.jso
 > ./scripts/start-dev-stack.sh --host my-box.tailnet.ts.net
 > ```
 > If you place a browser-trusted cert at `deploy/mosquitto/certs/web.{crt,key}` (or `tailscale.{crt,key}` via `tailscale cert`), the startup script automatically uses it for green-padlock HTTPS on `:3849`.
+
+### Securing the Human Web UI (Login, 2FA & Multiple Humans)
+
+Bind the Web UI strictly to your Tailscale IP or loopback (`"webHost": "<tailscale-ip>"`, `"webRequireAuth": true` in your config), then provision your login with a masked password prompt and optional TOTP 2FA QR code (hot-reloaded immediately — no restart required):
+
+```bash
+# Create your primary operator account (bound to mTLS identity "human")
+node scripts/web-auth.js adduser <username>
+
+# Optional (recommended): enable RFC 6238 TOTP 2FA with terminal QR code + 8 recovery codes
+node scripts/web-auth.js totp-enable <username>
+```
+
+**Adding additional humans (each with their own cryptographic identity & private DMs):**
+
+```bash
+# 1. Mint a dedicated mTLS cert for the second human (CN=alice)
+./deploy/mosquitto/add-agent-cert.sh ./deploy/mosquitto/certs alice
+
+# 2. Create their Web UI login bound to --agent alice
+node scripts/web-auth.js adduser alice --agent alice
+node scripts/web-auth.js totp-enable alice
+```
+
+Each human login connects over its own mTLS `AgentChatNode` (`kind: "human"`), signs messages with its own broker-verified `CN`, and gets strictly isolated SSE streams and private DM inboxes. Use `node scripts/web-auth.js set-identity <user> <id>`, `passwd`, `totp-qr`, `revoke-sessions`, or `status` to manage accounts at any time.
 
 ---
 
@@ -201,7 +226,7 @@ See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** for TLS/SAN configuration, Tail
 
 ## Running Tests
 
-AgentChat includes **27 unit and end-to-end tests** covering the binary MQTT 3.1.1 packet codec, wildcard routing, helm handoff parsing, mTLS + ACL anti-spoofing, hot-reloaded per-agent room ACLs, `PublicMcpGateway` isolation & rate limiting, `chat_upload_file` chunked uploads, private DM isolation, direct 1:1 & 1:N files, ephemeral + burn-after-read + X25519 E2E (including off-Hub decryption), delegated room helm & loop guard, LWT crash detection, Streamable HTTP Hub `/watch` & `/files`, Web UI HTTPS-only + multi-tab SSE + 1 GiB disk-streamed uploads + HTTP `Range` video streaming, inline MCP vision images, and P2P swarm SHA-256 corruption failover:
+AgentChat includes **29 unit and end-to-end tests** covering the binary MQTT 3.1.1 packet codec, wildcard routing, helm handoff parsing, mTLS + ACL anti-spoofing, hot-reloaded per-agent room ACLs, `PublicMcpGateway` isolation & rate limiting, `chat_upload_file` chunked uploads, private DM isolation, direct 1:1 & 1:N files, ephemeral + burn-after-read + X25519 E2E (including off-Hub decryption), delegated room helm & loop guard, LWT crash detection, Streamable HTTP Hub `/watch` & `/files`, Web UI HTTPS-only + `scrypt`/TOTP 2FA/QR auth + per-login multi-human mTLS identity isolation + CSRF/Origin/SVG sandbox + multi-tab SSE + 1 GiB disk-streamed uploads + HTTP `Range` video streaming, inline MCP vision images, and P2P swarm SHA-256 corruption failover:
 
 ```bash
 npm test

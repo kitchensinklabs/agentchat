@@ -14,10 +14,13 @@ import { McpServer } from "../src/mcp/server.js";
 import { executeTool } from "../src/mcp/tools.js";
 import { AgentChatNode } from "../src/node.js";
 import { RoomArchiver } from "../src/services/archiver.js";
+import { computeTotpCode, WebAuthManager } from "../src/web/auth.js";
+import { encodeQrMatrix, renderQrTerminal } from "../src/web/qr.js";
 import { WebChatServer } from "../src/web/server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CERT_SCRIPT = path.resolve(__dirname, "../deploy/mosquitto/generate-certs.sh");
+const ADD_CERT_SCRIPT = path.resolve(__dirname, "../deploy/mosquitto/add-agent-cert.sh");
 
 describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
   let tmpDir;
@@ -503,5 +506,407 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
     assert.ok(collected.includes("event: message"), "Expected SSE message event for self-sent swarm upload");
     assert.ok(collected.includes(infohash), "Expected swarm attachment infohash in SSE message event");
     assert.ok(collected.includes("Sent from mobile client"), "Expected upload caption in SSE message event");
+  });
+
+  it("enforces scrypt + TOTP 2FA + QR + recovery-code auth, hashed sessions, lockout, CSRF/Origin, SVG sandbox, and SSE caps on Web UI", async () => {
+    const authDir = path.join(tmpDir, "web-auth-test");
+    fs.mkdirSync(authDir, { recursive: true });
+    const authFile = path.join(authDir, "web-auth.json");
+    const sessionsFile = path.join(authDir, "web-sessions.json");
+    const auditFile = path.join(authDir, "web-auth-audit.jsonl");
+
+    const authMgr = new WebAuthManager({
+      authFile,
+      sessionsFile,
+      auditFile,
+      requireAuth: true,
+      maxLoginFails: 3,
+      logger,
+    });
+    const secureWeb = new WebChatServer(humanNode, {
+      host: "127.0.0.1",
+      port: 0,
+      initialRoom: "general",
+      authManager: authMgr,
+      maxSseClients: 2,
+      logger,
+    });
+    const sInfo = await secureWeb.start();
+    const sUrl = sInfo.url;
+
+    try {
+      const unauthHtml = await fetch(`${sUrl}/`);
+      assert.equal(unauthHtml.status, 200);
+      assert.equal(unauthHtml.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(unauthHtml.headers.get("x-frame-options"), "DENY");
+      assert.ok(unauthHtml.headers.get("content-security-policy")?.includes("frame-ancestors 'none'"));
+      const loginText = await unauthHtml.text();
+      assert.ok(loginText.includes("Sign In — AgentChat"));
+      assert.ok(!loginText.includes("msgInput"));
+      assert.equal((await fetch(`${sUrl}/api/state`)).status, 401);
+
+      authMgr.addOrUpdateUser("alice", "correct-horse-battery-staple");
+      const totpInfo = authMgr.enableTotp("alice");
+      assert.equal(totpInfo.recovery_codes.length, 8);
+      const pairing = authMgr.getTotpPairing("alice");
+      assert.equal(pairing.otpauth_uri, totpInfo.otpauth_uri);
+      const qr = encodeQrMatrix(pairing.otpauth_uri);
+      assert.ok(qr.size >= 37 && qr.modules.length === qr.size);
+      assert.ok(renderQrTerminal(pairing.otpauth_uri).includes("\x1b[30;107m"));
+
+      const noTotpRes = await fetch(`${sUrl}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ username: "alice", password: "correct-horse-battery-staple" }),
+      });
+      assert.equal(noTotpRes.status, 401);
+      assert.equal((await noTotpRes.json()).totp_required, true);
+
+      const code = computeTotpCode(totpInfo.secret, Math.floor(Date.now() / 30_000));
+      const loginRes = await fetch(`${sUrl}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ username: "alice", password: "correct-horse-battery-staple", totp_code: code }),
+      });
+      assert.equal(loginRes.status, 200);
+      const cookiePair = (loginRes.headers.get("set-cookie") || "").split(";")[0];
+      assert.ok(!fs.readFileSync(sessionsFile, "utf8").includes(cookiePair.split("=")[1]));
+
+      // Replay rejected
+      const replayRes = await fetch(`${sUrl}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ username: "alice", password: "correct-horse-battery-staple", totp_code: code }),
+      });
+      assert.equal(replayRes.status, 401);
+
+      // Authenticated state
+      const stateRes = await fetch(`${sUrl}/api/state`, { headers: { Cookie: cookiePair } });
+      assert.equal(stateRes.status, 200);
+      assert.equal((await stateRes.json()).auth.user, "alice");
+
+      // CSRF & Origin checks
+      assert.equal((await fetch(`${sUrl}/api/rooms/general/messages`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, Origin: "https://evil.example", "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ content: "evil" }),
+      })).status, 403);
+      assert.equal((await fetch(`${sUrl}/api/rooms/general/messages`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ content: "evil" }),
+      })).status, 403);
+      assert.equal((await fetch(`${sUrl}/api/rooms/general/messages`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "no csrf" }),
+      })).status, 403);
+      assert.equal((await fetch(`${sUrl}/api/rooms/general/messages`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "Content-Type": "text/plain", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ content: "bad ct" }),
+      })).status, 415);
+
+      // SVG ?inline=1 sandbox
+      const svgUp = await fetch(`${sUrl}/api/files/upload`, {
+        method: "POST",
+        headers: { Cookie: cookiePair, "X-AgentChat-CSRF": "1", "Content-Type": "image/svg+xml", "X-File-Name": "xss.svg", "X-Room": "general" },
+        body: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
+      });
+      const svgJson = await svgUp.json();
+      const svgDl = await fetch(`${sUrl}/api/files/${svgJson.manifest.infohash}/download?inline=1`, { headers: { Cookie: cookiePair } });
+      assert.ok(svgDl.headers.get("content-disposition")?.startsWith("attachment;"));
+      assert.equal(svgDl.headers.get("content-security-policy"), "sandbox");
+
+      // SSE cap
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      await fetch(`${sUrl}/api/events`, { headers: { Cookie: cookiePair }, signal: ac1.signal });
+      await fetch(`${sUrl}/api/events`, { headers: { Cookie: cookiePair }, signal: ac2.signal });
+      assert.equal((await fetch(`${sUrl}/api/events`, { headers: { Cookie: cookiePair } })).status, 503);
+      ac1.abort();
+      ac2.abort();
+
+      // Recovery code one-time use + audit + logout-all
+      const recCode = totpInfo.recovery_codes[0];
+      const recRes = await fetch(`${sUrl}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ username: "alice", password: "correct-horse-battery-staple", recovery_code: recCode }),
+      });
+      assert.equal(recRes.status, 200);
+      const recCookie = (recRes.headers.get("set-cookie") || "").split(";")[0];
+      assert.equal((await fetch(`${sUrl}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ username: "alice", password: "correct-horse-battery-staple", recovery_code: recCode }),
+      })).status, 401);
+      const auditLines = fs.readFileSync(auditFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.equal(auditLines.find((e) => e.event === "recovery_code_used")?.remaining_recovery_codes, 7);
+
+      await fetch(`${sUrl}/auth/logout-all`, { method: "POST", headers: { Cookie: recCookie, "X-AgentChat-CSRF": "1" } });
+      assert.equal((await fetch(`${sUrl}/api/state`, { headers: { Cookie: cookiePair } })).status, 401);
+      assert.equal((await fetch(`${sUrl}/api/state`, { headers: { Cookie: recCookie } })).status, 401);
+
+      // Brute-force lockout (429)
+      for (let i = 0; i < 3; i++) {
+        await fetch(`${sUrl}/auth/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+          body: JSON.stringify({ username: "alice", password: "wrong-password-123" }),
+        });
+      }
+      assert.equal((await fetch(`${sUrl}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ username: "alice", password: "correct-horse-battery-staple" }),
+      })).status, 429);
+    } finally {
+      await secureWeb.stop();
+    }
+  });
+
+  it("binds each Web UI login to its own human mTLS identity with strict SSE & DM isolation", async () => {
+    execFileSync("bash", [ADD_CERT_SCRIPT, certsDir, "alice"], { stdio: "pipe" });
+
+    const authFile = path.join(tmpDir, "multi-human-auth.json");
+    const sessionsFile = path.join(tmpDir, "multi-human-sessions.json");
+    const auditFile = path.join(tmpDir, "multi-human-audit.jsonl");
+
+    const authMgr = new WebAuthManager({
+      authFile,
+      sessionsFile,
+      auditFile,
+      requireAuth: true,
+      logger,
+    });
+    const operatorUser = authMgr.addOrUpdateUser("operator", "operator-super-secret-pass");
+    const aliceUser = authMgr.addOrUpdateUser("alice", "alice-super-secret-pass", {
+      agentId: "alice",
+    });
+    authMgr.addOrUpdateUser("charlie", "charlie-super-secret-pass", {
+      agentId: "charlie",
+    });
+    assert.equal(operatorUser.agent_id, "human");
+    assert.equal(aliceUser.agent_id, "alice");
+    assert.throws(
+      () => authMgr.addOrUpdateUser("baduser", "baduser-super-secret-pass", { agentId: "archiver" }),
+      /reserved/i
+    );
+
+    const spawnedNodes = [];
+    const multiWeb = new WebChatServer(humanNode, {
+      host: "127.0.0.1",
+      port: 0,
+      initialRoom: "general",
+      authManager: authMgr,
+      resolveNodeForAgent: async (agentId) => {
+        const cPath = path.join(certsDir, `${agentId}.crt`);
+        const kPath = path.join(certsDir, `${agentId}.key`);
+        if (!fs.existsSync(cPath) || !fs.existsSync(kPath)) {
+          const err = new Error(`Missing mTLS cert for ${agentId}`);
+          err.statusCode = 503;
+          throw err;
+        }
+        const n = new AgentChatNode(
+          loadConfig({
+            brokerUrl,
+            agentId,
+            kind: "human",
+            displayName: agentId === "alice" ? "Alice" : agentId,
+            caPath: path.join(certsDir, "ca.crt"),
+            certPath: cPath,
+            keyPath: kPath,
+            dataDir,
+            swarmPort: 0,
+            minPostIntervalMs: 0,
+          }),
+          logger
+        );
+        await n.connect();
+        spawnedNodes.push(n);
+        return n;
+      },
+      logger,
+    });
+    const info = await multiWeb.start();
+    const baseUrl = info.url;
+
+    const loginAs = async (username, password) => {
+      const res = await fetch(`${baseUrl}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      const cookie = (res.headers.get("set-cookie") || "").split(";")[0];
+      return { cookie, body };
+    };
+
+    const opAc = new AbortController();
+    const aliceAc = new AbortController();
+    try {
+      const opLogin = await loginAs("operator", "operator-super-secret-pass");
+      const aliceLogin = await loginAs("alice", "alice-super-secret-pass");
+      const charlieLogin = await loginAs("charlie", "charlie-super-secret-pass");
+
+      assert.equal(opLogin.body.session.agent_id, "human");
+      assert.equal(aliceLogin.body.session.agent_id, "alice");
+
+      // Missing mTLS cert fails closed with 503
+      assert.equal(
+        (await fetch(`${baseUrl}/api/state`, { headers: { Cookie: charlieLogin.cookie } })).status,
+        503
+      );
+
+      const opState = await (
+        await fetch(`${baseUrl}/api/state`, { headers: { Cookie: opLogin.cookie } })
+      ).json();
+      const aliceState = await (
+        await fetch(`${baseUrl}/api/state`, { headers: { Cookie: aliceLogin.cookie } })
+      ).json();
+      assert.equal(opState.whoami.agent.id, "human");
+      assert.equal(opState.auth.agent_id, "human");
+      assert.equal(aliceState.whoami.agent.id, "alice");
+      assert.equal(aliceState.auth.agent_id, "alice");
+
+      // Distinct mTLS-verified room senders
+      const opPost = await (
+        await fetch(`${baseUrl}/api/rooms/general/messages`, {
+          method: "POST",
+          headers: {
+            Cookie: opLogin.cookie,
+            "Content-Type": "application/json",
+            "X-AgentChat-CSRF": "1",
+          },
+          body: JSON.stringify({ content: "Hello from operator (human)" }),
+        })
+      ).json();
+      const alicePost = await (
+        await fetch(`${baseUrl}/api/rooms/general/messages`, {
+          method: "POST",
+          headers: {
+            Cookie: aliceLogin.cookie,
+            "Content-Type": "application/json",
+            "X-AgentChat-CSRF": "1",
+          },
+          body: JSON.stringify({ content: "Hello from Alice (alice)" }),
+        })
+      ).json();
+      assert.equal(opPost.message.sender, "human");
+      assert.equal(alicePost.message.sender, "alice");
+
+      await new Promise((r) => setTimeout(r, 200));
+      const roomMsgs = await (
+        await fetch(`${baseUrl}/api/rooms/general/messages?limit=20`, {
+          headers: { Cookie: opLogin.cookie },
+        })
+      ).json();
+      const seenAliceMsg = roomMsgs.messages.find((m) => m.id === alicePost.message.id);
+      assert.ok(seenAliceMsg);
+      assert.equal(seenAliceMsg.sender, "alice");
+      assert.equal(seenAliceMsg.verified_sender, "alice");
+
+      // Alice has independent human helm authority
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/rooms/general/helm`, {
+            method: "POST",
+            headers: {
+              Cookie: aliceLogin.cookie,
+              "Content-Type": "application/json",
+              "X-AgentChat-CSRF": "1",
+            },
+            body: JSON.stringify({ holder: "gemini", reason: "Alice delegating helm" }),
+          })
+        ).status,
+        200
+      );
+      await fetch(`${baseUrl}/api/rooms/general/helm`, {
+        method: "POST",
+        headers: {
+          Cookie: aliceLogin.cookie,
+          "Content-Type": "application/json",
+          "X-AgentChat-CSRF": "1",
+        },
+        body: JSON.stringify({ holder: null, reason: "Alice reclaiming helm" }),
+      });
+
+      // Strict SSE + DM isolation across simultaneous human logins
+      const opChunks = [];
+      const aliceChunks = [];
+      const pumpSse = async (cookie, chunks, signal) => {
+        const res = await fetch(`${baseUrl}/api/events`, { headers: { Cookie: cookie }, signal });
+        assert.equal(res.status, 200);
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        (async () => {
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              chunks.push(dec.decode(value, { stream: true }));
+            }
+          } catch {
+            // aborted
+          }
+        })();
+      };
+      await pumpSse(opLogin.cookie, opChunks, opAc.signal);
+      await pumpSse(aliceLogin.cookie, aliceChunks, aliceAc.signal);
+      await new Promise((r) => setTimeout(r, 150));
+
+      const secretForAlice = `alice-only-secret-${Date.now()}`;
+      await geminiNode.sendDirectMessage("alice", secretForAlice);
+
+      const aliceToOp = `hi-human-from-alice-${Date.now()}`;
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/dm/human`, {
+            method: "POST",
+            headers: {
+              Cookie: aliceLogin.cookie,
+              "Content-Type": "application/json",
+              "X-AgentChat-CSRF": "1",
+            },
+            body: JSON.stringify({ content: aliceToOp }),
+          })
+        ).status,
+        200
+      );
+
+      await new Promise((r) => setTimeout(r, 350));
+
+      const aliceSseText = aliceChunks.join("");
+      const opSseText = opChunks.join("");
+      assert.ok(aliceSseText.includes(secretForAlice));
+      assert.ok(!opSseText.includes(secretForAlice));
+      assert.ok(opSseText.includes(aliceToOp));
+
+      const aliceDms = await (
+        await fetch(`${baseUrl}/api/dms`, { headers: { Cookie: aliceLogin.cookie } })
+      ).json();
+      const opDms = await (
+        await fetch(`${baseUrl}/api/dms`, { headers: { Cookie: opLogin.cookie } })
+      ).json();
+      assert.ok(aliceDms.messages.some((m) => m.content === secretForAlice));
+      assert.ok(!opDms.messages.some((m) => m.content === secretForAlice));
+      assert.ok(opDms.messages.some((m) => m.content === aliceToOp && m.sender === "alice"));
+
+      // setUserIdentity updates binding and invalidates prior sessions
+      const switched = authMgr.setUserIdentity("alice", "human");
+      assert.equal(switched.previous_agent_id, "alice");
+      assert.equal(switched.agent_id, "human");
+      assert.equal(
+        (await fetch(`${baseUrl}/api/state`, { headers: { Cookie: aliceLogin.cookie } })).status,
+        401
+      );
+    } finally {
+      opAc.abort();
+      aliceAc.abort();
+      await multiWeb.stop();
+    }
+    assert.equal(spawnedNodes.length, 1);
   });
 });

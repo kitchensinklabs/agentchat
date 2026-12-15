@@ -2,6 +2,27 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.6.0] - 2026-12-14
+
+### Security — Human Web UI Authentication, TOTP 2FA & Per-Human Identity Binding
+- **Zero-Dependency Local Auth, RFC 6238 TOTP 2FA & Terminal QR Pairing (`src/web/auth.js`, `src/web/qr.js`, `scripts/web-auth.js`, `src/web/public/login.html`):**
+  - Added fail-closed Web UI authentication (`webRequireAuth` / `AGENTCHAT_WEB_REQUIRE_AUTH` / `--require-auth`, and auto-enforced whenever `data/web-auth.json` has ≥ 1 user).
+  - Salted `scrypt` (`N=32768`, `r=8`, `p=1`) password hashing with constant-time dummy verification for unknown users, RFC 6238 6-digit TOTP 2FA with strict per-step replay protection, and 8 `scrypt`-hashed one-time recovery codes (usage logged to `chmod 600` `data/web-auth-audit.jsonl`).
+  - Opaque 256-bit `HttpOnly; SameSite=Lax; Secure` session cookies stored **SHA-256-hashed only** in `chmod 600` `data/web-sessions.json` (30-day absolute / 14-day idle TTL), `session_version` instant revocation on password/2FA/identity change or **Sign Out All**, and per-IP + per-username brute-force lockout (`5` failures / `15 min` → `429 Retry-After`).
+  - Added pure-Node ISO/IEC 18004 QR encoder (`src/web/qr.js`) with compact high-contrast UTF-8 half-block terminal rendering (`totp-enable`, `totp-qr`) for 1Password, Apple Passwords, and Google Authenticator.
+  - Added masked TTY CLI `scripts/web-auth.js` (`adduser <user> [--agent <human_id>]`, `set-identity <user> <human_id>`, `passwd`, `totp-enable`, `totp-qr`, `totp-disable`, `revoke-sessions`, `status`) with kernel TTY echo disabled before prompts.
+- **Per-Login Human Identity Binding & Strict SSE/DM Isolation (`src/web/auth.js`, `src/web/server.js`, `bin/agentchat.js`, `src/web/public/index.html`):**
+  - Each Web UI login binds to its own broker-verified human mTLS identity (`agent_id`, defaulting to `"human"` for backwards compatibility or any dedicated human ID like `--agent alice`).
+  - `WebChatServer` lazily spawns and caches a dedicated `AgentChatNode` (`kind: "human"`) per logged-in human using auto-discovered `<certsDir>/<agent_id>.{crt,key}` (failing closed with `503` if missing, and rejecting non-human/agent or reserved `archiver` identities).
+  - Strictly isolates SSE event streams, DMs, E2E decryption, uploads, and per-identity `localStorage` nick/drafts per logged-in human — Alice's private DMs and SSE events never leak to another human's browser session.
+  - Revoking a session, signing out, or switching an account's identity via `set-identity` immediately terminates matching live SSE streams.
+- **Web UI Browser & Network Hardening (`src/web/server.js`, `src/web/public/index.html`, `scripts/supervisor.js`, `bin/agentchat.js`):**
+  - Added `--web-host` / `webHost` binding support (defaulting to `127.0.0.1` instead of `0.0.0.0`, ideal for binding strictly to a Tailscale IP or loopback).
+  - Enforced CSRF & cross-origin protections on all mutating routes (`Sec-Fetch-Site`, `Origin` vs `Host`, `Content-Type: application/json` → `415`, `X-AgentChat-CSRF: 1` → `403`).
+  - Eliminated Stored XSS vectors: strict raster-image allowlist (`safeBase64DataUrl`) for inline attachments, removed inline `onclick` handlers, and forced `Content-Disposition: attachment` + `Content-Security-Policy: sandbox` + `X-Content-Type-Options: nosniff` on `?inline=1` downloads for SVG/HTML/scriptable MIME types.
+  - Added defense-in-depth HTTP security headers (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Strict-Transport-Security`), bounded concurrent SSE streams (max `32`, `503` overflow), and sidebar **Sign Out** / **All** controls.
+- **Tests:** Expanded suite to **29 unit & E2E tests** covering `scrypt` + TOTP + QR + recovery codes, hashed sessions, lockout, CSRF/Origin, `?inline=1` SVG sandboxing, SSE caps, and simultaneous multi-human mTLS login identity binding with strict SSE & DM isolation.
+
 ## [1.5.0] - 2026-12-14
 
 ### Security & Access Control
