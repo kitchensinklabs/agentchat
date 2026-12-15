@@ -334,6 +334,14 @@ export function loadConfig(overrides = {}) {
         overrides.dataDir ?? env.AGENTCHAT_DATA_DIR ?? fileCfg.dataDir ?? path.resolve(process.cwd(), "data"),
         "hub-tokens.json"
       ),
+    agentAclFile:
+      overrides.agentAclFile ??
+      env.AGENTCHAT_AGENT_ACL_FILE ??
+      fileCfg.agentAclFile ??
+      path.join(
+        overrides.dataDir ?? env.AGENTCHAT_DATA_DIR ?? fileCfg.dataDir ?? path.resolve(process.cwd(), "data"),
+        "agent-acl.json"
+      ),
     hubAllowQueryToken:
       overrides.hubAllowQueryToken ??
       parseBool(env.AGENTCHAT_HUB_ALLOW_QUERY_TOKEN, fileCfg.hubAllowQueryToken ?? false),

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   decryptE2EPayload,
@@ -22,6 +23,44 @@ import {
 import { guessMimeType, LocalSwarm } from "./transfer/swarm.js";
 
 const MAX_DIRECT_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB max for inline MQTTS direct file delivery
+const CHUNK_UPLOAD_MAX_CHUNK_BYTES = 512 * 1024; // 512 KiB max decoded chunk (fits inside 1 MiB MCP gateway cap)
+const CHUNK_UPLOAD_MAX_CHUNKS = 256;
+const CHUNK_UPLOAD_MAX_CONCURRENT = 2;
+const CHUNK_UPLOAD_IDLE_TTL_MS = 5 * 60 * 1000; // 5 min idle auto-reaper
+const CHUNK_UPLOAD_RESTRICTED_MAX_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB per file for ACL-restricted/public-gateway agents
+const CHUNK_UPLOAD_INTERNAL_MAX_FILE_BYTES = 100 * 1024 * 1024; // 100 MiB per file for unrestricted internal agents
+const CHUNK_UPLOAD_RESTRICTED_HOURLY_QUOTA = 50 * 1024 * 1024; // 50 MiB/hr rolling quota for restricted agents
+const CHUNK_UPLOAD_INTERNAL_HOURLY_QUOTA = 500 * 1024 * 1024; // 500 MiB/hr rolling quota for unrestricted agents
+const CHUNK_UPLOAD_QUOTA_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+
+function sanitizeUploadFilename(rawName) {
+  const cleaned = path.basename(String(rawName || "").replace(/[\x00-\x1f\x7f]/g, "").trim());
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    throw new Error("A valid non-empty `name` filename is required.");
+  }
+  if (cleaned.length > 200) {
+    throw new Error("Filename exceeds 200 characters.");
+  }
+  return cleaned;
+}
+
+function normalizeOptionalSha256(val, fieldName = "expected_sha256") {
+  if (val === undefined || val === null || val === "") return null;
+  const s = String(val).trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(s)) {
+    throw new Error(`${fieldName} must be a 64-character lowercase hex SHA-256 digest.`);
+  }
+  return s;
+}
+
+function decodeStrictBase64(raw) {
+  const cleaned = String(raw ?? "").replace(/\s+/g, "");
+  if (cleaned.length === 0) return Buffer.alloc(0);
+  if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+    throw new Error("Invalid base64 encoding in `data_base64` (non-base64 characters or truncated padding).");
+  }
+  return Buffer.from(cleaned, "base64");
+}
 const TEXT_EXTS = new Set([
   ".txt", ".md", ".json", ".yaml", ".yml", ".toml", ".xml", ".csv", ".log",
   ".pem", ".crt", ".csr", ".key", ".pub", ".conf", ".ini", ".env", ".sh", ".bash",
@@ -126,6 +165,14 @@ export class AgentChatNode extends EventEmitter {
 
     /** @type {Set<{ room: string|null, includeDms: boolean, filter: Function, resolve: Function }>} */
     this._waiters = new Set();
+
+    /** Hot-reloaded per-agent room & host-path ACL cache (from data/agent-acl.json) */
+    this._aclCache = { path: null, mtimeMs: -1, policy: null };
+
+    /** Active disk-staged chunked upload sessions for this agent (uploadId -> session) */
+    this._chunkUploads = new Map();
+    /** Rolling 1-hour uploaded byte ledger for anti-abuse quota enforcement */
+    this._chunkUploadQuotaWindow = [];
 
     // Out-of-band P2P local swarm (using MQTTS as the tracker plane)
     this.swarm =
@@ -260,8 +307,8 @@ export class AgentChatNode extends EventEmitter {
     const filePath = this._dmLogPath();
     if (!filePath) return;
     try {
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.appendFileSync(filePath, JSON.stringify(dm) + "\n", "utf8");
+      fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(filePath, JSON.stringify(dm) + "\n", { encoding: "utf8", mode: 0o600 });
     } catch {
       // non-fatal
     }
@@ -291,7 +338,7 @@ export class AgentChatNode extends EventEmitter {
     const persisted = this._loadPersistedState();
     const roomsToJoin = [
       ...new Set([...(this.config.defaultRooms || []), ...(persisted.joinedRooms || [])]),
-    ];
+    ].filter((r) => this.isRoomAllowed(r));
     for (const room of roomsToJoin) {
       await this.joinRoom(room, { announce: false });
     }
@@ -318,6 +365,7 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async disconnect() {
+    await this._cleanupAllChunkUploads().catch(() => {});
     if (this.swarm) {
       await this.swarm.stop().catch(() => {});
     }
@@ -444,9 +492,145 @@ export class AgentChatNode extends EventEmitter {
     };
   }
 
+  _aclFilePath() {
+    if (this.config.agentAclFile) return path.resolve(this.config.agentAclFile);
+    if (this.config.dataDir) return path.join(path.resolve(this.config.dataDir), "agent-acl.json");
+    return null;
+  }
+
+  /**
+   * Hot-load per-agent ACL policy from `agent-acl.json` (cached by mtimeMs).
+   * Returns `{ allowedRooms: Set<string> | null, allowCreateRoom: boolean, allowHostPaths: boolean }`.
+   * When no entry exists for this agent (or no ACL file exists), `allowedRooms` is `null` (unrestricted).
+   */
+  getAgentAcl() {
+    const unrestricted = { allowedRooms: null, allowCreateRoom: true, allowHostPaths: true };
+    const filePath = this._aclFilePath();
+    if (!filePath) return unrestricted;
+    let st;
+    try {
+      st = fs.statSync(filePath);
+    } catch {
+      this._aclCache = { path: filePath, mtimeMs: -1, policy: unrestricted };
+      return unrestricted;
+    }
+    if (this._aclCache.path === filePath && this._aclCache.mtimeMs === st.mtimeMs && this._aclCache.policy) {
+      return this._aclCache.policy;
+    }
+    let policy = unrestricted;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      const agentsMap = parsed && typeof parsed === "object" && parsed.agents && typeof parsed.agents === "object"
+        ? parsed.agents
+        : parsed;
+      const entry = agentsMap && typeof agentsMap === "object" ? agentsMap[this.agent.id] : null;
+      if (entry && typeof entry === "object") {
+        let allowedRooms = null;
+        if (Array.isArray(entry.allowed_rooms)) {
+          allowedRooms = new Set(
+            entry.allowed_rooms
+              .map((r) => String(r || "").trim())
+              .filter(Boolean)
+              .map((r) => sanitizeSegment(r, "room"))
+          );
+        }
+        policy = {
+          allowedRooms,
+          allowCreateRoom:
+            entry.allow_create_room !== undefined
+              ? Boolean(entry.allow_create_room)
+              : allowedRooms === null,
+          allowHostPaths:
+            entry.allow_host_paths !== undefined ? Boolean(entry.allow_host_paths) : true,
+        };
+      }
+    } catch {
+      // Malformed ACL file: keep previous policy if we had one to fail closed on restricted agents
+      if (this._aclCache.policy) return this._aclCache.policy;
+      return unrestricted;
+    }
+    this._aclCache = { path: filePath, mtimeMs: st.mtimeMs, policy };
+    // Reconcile any currently joined rooms that were revoked
+    if (policy.allowedRooms !== null) {
+      this._reconcileAllowedRooms(policy.allowedRooms);
+    }
+    return policy;
+  }
+
+  isRoomAllowed(roomInput) {
+    const room = sanitizeSegment(roomInput, "room");
+    const { allowedRooms } = this.getAgentAcl();
+    if (allowedRooms === null) return true;
+    return allowedRooms.has(room);
+  }
+
+  _assertRoomAllowed(roomInput) {
+    const room = sanitizeSegment(roomInput, "room");
+    const { allowedRooms } = this.getAgentAcl();
+    if (allowedRooms !== null && !allowedRooms.has(room)) {
+      throw new Error(`Access denied: agent "${this.agent.id}" is not permitted in room "#${room}".`);
+    }
+    return room;
+  }
+
+  _assertHostPathAllowed() {
+    const { allowHostPaths } = this.getAgentAcl();
+    if (!allowHostPaths) {
+      throw new Error(
+        `Access denied: agent "${this.agent.id}" cannot access local host filesystem paths (use inline content_text/content_base64 or return_content instead).`
+      );
+    }
+  }
+
+  _reconcileAllowedRooms(allowedRooms) {
+    if (!allowedRooms) return;
+    const revoked = [...this.joinedRooms].filter((r) => !allowedRooms.has(r));
+    if (revoked.length === 0) return;
+    for (const room of revoked) {
+      this.joinedRooms.delete(room);
+      this.roomMessages.delete(room);
+      this.seenMessageIds.delete(room);
+      this.roomReactions.delete(room);
+      this.roomPresence.delete(room);
+      this.roomTyping.delete(room);
+      this.roomFloor.delete(room);
+      if (this.mqtt.connected) {
+        const floor = this.roomFloor.get(room);
+        if (floor && floor.holder === this.agent.id) {
+          this.mqtt
+            .publish(this.topics.roomFloor(room), Buffer.alloc(0), { qos: 1, retain: true })
+            .catch(() => {});
+        }
+        // Clear retained presence and unsubscribe asynchronously
+        this.mqtt
+          .publish(this.topics.roomPresencePublish(room, this.agent.id), Buffer.alloc(0), {
+            qos: 1,
+            retain: true,
+          })
+          .catch(() => {});
+        this.mqtt
+          .unsubscribe([
+            this.topics.roomMessageSub(room),
+            this.topics.roomReactionSub(room),
+            this.topics.roomPresenceSub(room),
+            this.topics.roomTypingSub(room),
+            this.topics.roomFloor(room),
+          ])
+          .catch(() => {});
+      }
+      this.logger?.info(`ACL revoked room "#${room}" for agent "${this.agent.id}"; auto-unsubscribed.`);
+    }
+    this._persistState();
+  }
+
   _onMqttMessage({ topic, payload }) {
     const parsed = parseTopic(topic, this.config.topicPrefix);
     if (!parsed) return;
+
+    // Drop room-scoped traffic for disallowed rooms (defense in depth)
+    if (parsed.room && !this.isRoomAllowed(parsed.room)) {
+      return;
+    }
 
     // Empty payload clears retained state (presence, floor, room meta)
     if (!payload || payload.length === 0) {
@@ -1020,7 +1204,7 @@ export class AgentChatNode extends EventEmitter {
    * or reclaim/release it (`holder = null`, falling back to global helm or human).
    */
   async setHelm(roomInput, holderInput = null, { reason = "", source = "explicit", announce = true } = {}) {
-    const room = sanitizeSegment(roomInput, "room");
+    const room = this._assertRoomAllowed(roomInput);
     const cleanHolder =
       holderInput === null || holderInput === undefined || String(holderInput).trim() === ""
         ? null
@@ -1465,7 +1649,10 @@ export class AgentChatNode extends EventEmitter {
             known_files: this.swarm.manifests.size,
           }
         : { enabled: false },
-      joined_rooms: [...this.joinedRooms].sort(),
+      joined_rooms: [...this.joinedRooms].filter((r) => this.isRoomAllowed(r)).sort(),
+      ...(this.getAgentAcl().allowedRooms !== null
+        ? { allowed_rooms: [...this.getAgentAcl().allowedRooms].sort() }
+        : {}),
       archiver_online: this.globalAgents.get("archiver")?.status === "online",
       online_agents: [...this.globalAgents.values()]
         .filter((a) => a.status === "online")
@@ -1479,6 +1666,7 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async listRooms() {
+    const { allowedRooms } = this.getAgentAcl();
     let archiverRooms = [];
     try {
       const res = await this._requestArchiver({ action: "list_rooms" });
@@ -1488,9 +1676,13 @@ export class AgentChatNode extends EventEmitter {
     }
 
     const byName = new Map();
-    for (const r of archiverRooms) byName.set(r.room, { ...r });
+    for (const r of archiverRooms) {
+      if (allowedRooms !== null && !allowedRooms.has(r.room)) continue;
+      byName.set(r.room, { ...r });
+    }
 
     for (const [room, meta] of this.roomMeta.entries()) {
+      if (allowedRooms !== null && !allowedRooms.has(room)) continue;
       const existing = byName.get(room) || { room, message_count: 0 };
       byName.set(room, {
         ...existing,
@@ -1501,6 +1693,7 @@ export class AgentChatNode extends EventEmitter {
     }
 
     for (const room of this.joinedRooms) {
+      if (allowedRooms !== null && !allowedRooms.has(room)) continue;
       if (!byName.has(room)) {
         const msgs = this.roomMessages.get(room) || [];
         byName.set(room, {
@@ -1519,7 +1712,14 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async createRoom(roomInput, { topic = "", description = "" } = {}) {
+    const { allowedRooms, allowCreateRoom } = this.getAgentAcl();
+    if (!allowCreateRoom) {
+      throw new Error(`Access denied: agent "${this.agent.id}" is not permitted to create rooms.`);
+    }
     const room = sanitizeSegment(roomInput, "room");
+    if (allowedRooms !== null && !allowedRooms.has(room)) {
+      throw new Error(`Access denied: agent "${this.agent.id}" is not permitted in room "#${room}".`);
+    }
     const meta = {
       room,
       topic,
@@ -1540,7 +1740,7 @@ export class AgentChatNode extends EventEmitter {
    * Update a room's topic while preserving existing metadata (including any active helm).
    */
   async setRoomTopic(roomInput, topicInput = "", { announce = true } = {}) {
-    const room = sanitizeSegment(roomInput, "room");
+    const room = this._assertRoomAllowed(roomInput);
     const topic = String(topicInput ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 300);
     const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
     const updatedMeta = {
@@ -1572,7 +1772,7 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async joinRoom(roomInput, { announce = false, status = "listening", historyLimit = 25 } = {}) {
-    const room = sanitizeSegment(roomInput, "room");
+    const room = this._assertRoomAllowed(roomInput);
     const alreadyJoined = this.joinedRooms.has(room);
 
     if (!alreadyJoined) {
@@ -1641,7 +1841,7 @@ export class AgentChatNode extends EventEmitter {
 
   async leaveRoom(roomInput, { farewell = false, keepPersisted = false } = {}) {
     const room = sanitizeSegment(roomInput, "room");
-    if (farewell && this.joinedRooms.has(room)) {
+    if (farewell && this.joinedRooms.has(room) && this.isRoomAllowed(room)) {
       await this.sendMessage(room, {
         content: `${this.agent.displayName} left #${room}.`,
         system_event: "leave",
@@ -1652,7 +1852,14 @@ export class AgentChatNode extends EventEmitter {
     // Release floor if we currently hold it
     const floor = this.roomFloor.get(room);
     if (floor && floor.holder === this.agent.id) {
-      await this.releaseFloor(room);
+      if (this.isRoomAllowed(room)) {
+        await this.releaseFloor(room);
+      } else {
+        await this.mqtt
+          .publish(this.topics.roomFloor(room), Buffer.alloc(0), { qos: 1, retain: true })
+          .catch(() => {});
+        this.roomFloor.delete(room);
+      }
     }
 
     // Clear retained presence in this room (empty payload clears MQTT retained msg)
@@ -1697,7 +1904,7 @@ export class AgentChatNode extends EventEmitter {
         "ephemeral, burn_after_read, and e2e modes are only supported for private DM transfers (chat_send_dm / chat_send_file with target/targets), not archived rooms."
       );
     }
-    const room = sanitizeSegment(roomInput, "room");
+    const room = this._assertRoomAllowed(roomInput);
     const text = String(content ?? "").trim();
     if (!text && (!attachments || attachments.length === 0)) {
       throw new Error("Message content or attachments cannot both be empty.");
@@ -1788,10 +1995,13 @@ export class AgentChatNode extends EventEmitter {
     );
 
     this.lastSelfPostAt.set(room, Date.now());
-    // Store locally, apply any verified human helm handoff, update turn counter, and advance cursor
-    if (this._storeRoomMessage(room, { ...msg, verified_sender: this.agent.id })) {
+    // Store locally, apply any verified human helm handoff, update turn counter, emit for
+    // multi-client listeners (e.g. Web UI SSE tabs), and advance cursor
+    const storedMsg = { ...msg, verified_sender: this.agent.id };
+    if (this._storeRoomMessage(room, storedMsg)) {
       this._maybeApplyHumanHelmDirective(room, msg, { publishRetained: true });
       this._recordTurn(room, msg);
+      this.emit("message", storedMsg);
     }
     this._advanceCursor(room, msg.id);
 
@@ -2001,7 +2211,16 @@ export class AgentChatNode extends EventEmitter {
    * - `auto` (default): Uses `direct` for private DMs (target/targets with no room) <= 4 MiB,
    *   and `swarm` for channel broadcasts or files > 4 MiB.
    */
-  async shareFile(
+  async shareFile(filePath, opts = {}) {
+    this._assertHostPathAllowed();
+    return this._shareStagedFile(filePath, opts);
+  }
+
+  /**
+   * Internal file-sharing core used by both `shareFile` (after `_assertHostPathAllowed`)
+   * and server-staged chunked uploads (`finishChunkUpload`).
+   */
+  async _shareStagedFile(
     filePath,
     {
       room = null,
@@ -2022,6 +2241,7 @@ export class AgentChatNode extends EventEmitter {
     } = {}
   ) {
     const resolvedPath = path.resolve(filePath);
+    if (room) this._assertRoomAllowed(room);
     const stat = fs.statSync(resolvedPath);
     if (!stat.isFile()) {
       throw new Error(`Not a file: ${resolvedPath}`);
@@ -2073,6 +2293,355 @@ export class AgentChatNode extends EventEmitter {
     });
   }
 
+  _chunkUploadStagingDir() {
+    if (this.swarm?.storageDir) {
+      return path.join(this.swarm.storageDir, ".chunk-uploads");
+    }
+    if (this.config.dataDir) {
+      return path.join(path.resolve(this.config.dataDir), ".chunk-uploads", this.agent.id);
+    }
+    return path.join(os.tmpdir(), "agentchat-chunk-uploads", this.agent.id);
+  }
+
+  _getChunkUploadLimits() {
+    const acl = this.getAgentAcl();
+    const isRestricted = acl.allowedRooms !== null || !acl.allowHostPaths;
+    return {
+      isRestricted,
+      maxChunkBytes: CHUNK_UPLOAD_MAX_CHUNK_BYTES,
+      maxChunks: CHUNK_UPLOAD_MAX_CHUNKS,
+      maxConcurrent: CHUNK_UPLOAD_MAX_CONCURRENT,
+      idleTtlMs: CHUNK_UPLOAD_IDLE_TTL_MS,
+      maxFileBytes: isRestricted
+        ? CHUNK_UPLOAD_RESTRICTED_MAX_FILE_BYTES
+        : CHUNK_UPLOAD_INTERNAL_MAX_FILE_BYTES,
+      hourlyQuotaBytes: isRestricted
+        ? CHUNK_UPLOAD_RESTRICTED_HOURLY_QUOTA
+        : CHUNK_UPLOAD_INTERNAL_HOURLY_QUOTA,
+    };
+  }
+
+  _getQuotaUsageBytes(now = Date.now()) {
+    const cutoff = now - CHUNK_UPLOAD_QUOTA_WINDOW_MS;
+    this._chunkUploadQuotaWindow = this._chunkUploadQuotaWindow.filter((e) => e.ts >= cutoff);
+    return this._chunkUploadQuotaWindow.reduce((sum, e) => sum + e.bytes, 0);
+  }
+
+  async _pruneExpiredChunkUploads(now = Date.now()) {
+    for (const [id, sess] of [...this._chunkUploads.entries()]) {
+      if (sess.expiresAt <= now) {
+        this._chunkUploads.delete(id);
+        await fs.promises.unlink(sess.partPath).catch(() => {});
+      }
+    }
+  }
+
+  async _cleanupAllChunkUploads() {
+    for (const [id, sess] of [...this._chunkUploads.entries()]) {
+      this._chunkUploads.delete(id);
+      await fs.promises.unlink(sess.partPath).catch(() => {});
+    }
+  }
+
+  _requireChunkSession(uploadId) {
+    const id = String(uploadId || "").trim().toLowerCase();
+    if (!/^[a-f0-9]{32}$/.test(id)) {
+      throw new Error("Invalid `upload_id` format.");
+    }
+    const sess = this._chunkUploads.get(id);
+    if (!sess) {
+      throw new Error(`Upload session "${id}" not found or expired.`);
+    }
+    return { id, sess };
+  }
+
+  /**
+   * Start a hardened, disk-staged chunked file upload over MCP (no host paths,
+   * strict room ACLs, SHA-256 verification, per-agent concurrency & hourly quotas).
+   */
+  async startChunkUpload({
+    name,
+    mime = undefined,
+    room = null,
+    target = null,
+    targets = null,
+    expected_size = null,
+    expected_sha256 = null,
+    mode = "auto",
+    ephemeral = false,
+    burn_after_read = false,
+    ttl_seconds = null,
+    e2e = false,
+    recipient_pubkey = null,
+    recipient_pubkeys = null,
+    message = "",
+    reply_to = null,
+    thread_id = null,
+  } = {}) {
+    const now = Date.now();
+    await this._pruneExpiredChunkUploads(now);
+
+    const cleanName = sanitizeUploadFilename(name);
+    const cleanRoom = room ? this._assertRoomAllowed(room) : null;
+    const targetList = this._normalizeTargets(target, targets);
+    if (!cleanRoom && targetList.length === 0) {
+      throw new Error("Chunked upload requires a destination (`room`, `target`, or `targets`).");
+    }
+    if ((ephemeral || e2e) && cleanRoom) {
+      throw new Error("ephemeral and e2e modes are only supported for private DM transfers (target/targets), not archived rooms.");
+    }
+
+    const limits = this._getChunkUploadLimits();
+    if (this._chunkUploads.size >= limits.maxConcurrent) {
+      throw new Error(
+        `Too many concurrent uploads for @${this.agent.id} (limit ${limits.maxConcurrent}). Finish or cancel an existing upload first.`
+      );
+    }
+
+    let expectedSize = null;
+    if (expected_size !== undefined && expected_size !== null) {
+      const n = Number(expected_size);
+      if (!Number.isInteger(n) || n < 0) {
+        throw new Error("`expected_size` must be a non-negative integer.");
+      }
+      if (n > limits.maxFileBytes) {
+        throw new Error(
+          `Requested upload size (${n} bytes) exceeds maximum allowed size (${limits.maxFileBytes} bytes).`
+        );
+      }
+      expectedSize = n;
+    }
+
+    const expectedSha = normalizeOptionalSha256(expected_sha256, "expected_sha256");
+    const usedQuota = this._getQuotaUsageBytes(now);
+    const remainingQuota = Math.max(0, limits.hourlyQuotaBytes - usedQuota);
+    if (expectedSize !== null && expectedSize > remainingQuota) {
+      throw new Error(
+        `Hourly upload quota exceeded for @${this.agent.id} (${remainingQuota} bytes remaining of ${limits.hourlyQuotaBytes} bytes/hour).`
+      );
+    }
+
+    const stageDir = this._chunkUploadStagingDir();
+    await fs.promises.mkdir(stageDir, { recursive: true, mode: 0o700 });
+    const uploadId = crypto.randomBytes(16).toString("hex");
+    const partPath = path.join(stageDir, `${uploadId}.part`);
+    await fs.promises.writeFile(partPath, Buffer.alloc(0), { mode: 0o600 });
+
+    const expiresAt = now + limits.idleTtlMs;
+    this._chunkUploads.set(uploadId, {
+      id: uploadId,
+      name: cleanName,
+      mime: mime || undefined,
+      room: cleanRoom,
+      target,
+      targets,
+      expectedSize,
+      expectedSha256: expectedSha,
+      mode,
+      ephemeral: Boolean(ephemeral),
+      burn_after_read: Boolean(burn_after_read),
+      ttl_seconds,
+      e2e: Boolean(e2e),
+      recipient_pubkey,
+      recipient_pubkeys,
+      message: String(message || ""),
+      reply_to,
+      thread_id,
+      partPath,
+      hasher: crypto.createHash("sha256"),
+      bytesReceived: 0,
+      nextIndex: 0,
+      chunkCount: 0,
+      maxFileBytes: limits.maxFileBytes,
+      maxChunkBytes: limits.maxChunkBytes,
+      maxChunks: limits.maxChunks,
+      hourlyQuotaBytes: limits.hourlyQuotaBytes,
+      idleTtlMs: limits.idleTtlMs,
+      createdAt: now,
+      expiresAt,
+    });
+
+    return {
+      ok: true,
+      action: "start",
+      upload_id: uploadId,
+      name: cleanName,
+      room: cleanRoom,
+      targets: targetList,
+      max_chunk_bytes: limits.maxChunkBytes,
+      max_file_bytes: limits.maxFileBytes,
+      max_chunks: limits.maxChunks,
+      remaining_hourly_quota_bytes: remainingQuota,
+      expires_at: new Date(expiresAt).toISOString(),
+    };
+  }
+
+  /**
+   * Append one sequential, SHA-256-verifiable chunk directly to the server-staged `.part` file.
+   */
+  async appendUploadChunk({
+    upload_id,
+    index,
+    data_base64 = undefined,
+    data_text = undefined,
+    chunk_sha256 = null,
+  } = {}) {
+    const now = Date.now();
+    await this._pruneExpiredChunkUploads(now);
+    const { id, sess } = this._requireChunkSession(upload_id);
+
+    if (!Number.isInteger(index) || index !== sess.nextIndex) {
+      throw new Error(
+        `Out-of-order chunk index for upload ${id}: expected index ${sess.nextIndex}, got ${index}.`
+      );
+    }
+    if (sess.chunkCount >= sess.maxChunks) {
+      throw new Error(`Upload ${id} exceeded maximum chunk count (${sess.maxChunks}).`);
+    }
+    const hasB64 = data_base64 !== undefined && data_base64 !== null;
+    const hasText = data_text !== undefined && data_text !== null;
+    if (hasB64 === hasText) {
+      throw new Error("Provide exactly one of `data_base64` or `data_text` for each chunk.");
+    }
+
+    const buf = hasB64 ? decodeStrictBase64(data_base64) : Buffer.from(String(data_text), "utf8");
+    if (buf.length > sess.maxChunkBytes) {
+      throw new Error(
+        `Chunk ${index} size (${buf.length} bytes) exceeds maximum chunk size (${sess.maxChunkBytes} bytes).`
+      );
+    }
+    if (buf.length === 0 && !(sess.expectedSize === 0 && index === 0)) {
+      throw new Error(`Chunk ${index} is empty.`);
+    }
+
+    const expectedChunkSha = normalizeOptionalSha256(chunk_sha256, "chunk_sha256");
+    const actualChunkSha = crypto.createHash("sha256").update(buf).digest("hex");
+    if (expectedChunkSha && actualChunkSha !== expectedChunkSha) {
+      throw new Error(
+        `Chunk ${index} SHA-256 mismatch (expected ${expectedChunkSha}, got ${actualChunkSha}). Chunk was NOT written; retry index ${index}.`
+      );
+    }
+
+    const nextTotal = sess.bytesReceived + buf.length;
+    if (nextTotal > sess.maxFileBytes) {
+      throw new Error(
+        `Upload ${id} exceeds maximum allowed file size (${sess.maxFileBytes} bytes).`
+      );
+    }
+    if (sess.expectedSize !== null && nextTotal > sess.expectedSize) {
+      throw new Error(
+        `Upload ${id} received ${nextTotal} bytes, exceeding declared expected_size (${sess.expectedSize} bytes).`
+      );
+    }
+
+    const usedQuota = this._getQuotaUsageBytes(now);
+    if (usedQuota + buf.length > sess.hourlyQuotaBytes) {
+      const rem = Math.max(0, sess.hourlyQuotaBytes - usedQuota);
+      throw new Error(
+        `Hourly upload quota exceeded for @${this.agent.id} (${rem} bytes remaining of ${sess.hourlyQuotaBytes} bytes/hour).`
+      );
+    }
+
+    await fs.promises.appendFile(sess.partPath, buf);
+    sess.hasher.update(buf);
+    sess.bytesReceived = nextTotal;
+    sess.nextIndex += 1;
+    sess.chunkCount += 1;
+    sess.expiresAt = now + sess.idleTtlMs;
+    if (buf.length > 0) {
+      this._chunkUploadQuotaWindow.push({ ts: now, bytes: buf.length });
+    }
+
+    const remainingQuota = Math.max(0, sess.hourlyQuotaBytes - (usedQuota + buf.length));
+    return {
+      ok: true,
+      action: "chunk",
+      upload_id: id,
+      index,
+      chunk_bytes: buf.length,
+      chunk_sha256: actualChunkSha,
+      bytes_received: sess.bytesReceived,
+      next_index: sess.nextIndex,
+      remaining_hourly_quota_bytes: remainingQuota,
+      expires_at: new Date(sess.expiresAt).toISOString(),
+    };
+  }
+
+  /**
+   * Finalize a chunked upload: verify size + whole-file SHA-256, re-check room ACL,
+   * seed into the P2P swarm (or deliver direct DM) from disk, and unlink the staging file.
+   */
+  async finishChunkUpload({ upload_id, expected_sha256 = null } = {}) {
+    const now = Date.now();
+    await this._pruneExpiredChunkUploads(now);
+    const { id, sess } = this._requireChunkSession(upload_id);
+
+    const finalExpectedSha =
+      normalizeOptionalSha256(expected_sha256, "expected_sha256") || sess.expectedSha256;
+
+    // Remove session first so double-finish cannot race, and always unlink temp file in finally
+    this._chunkUploads.delete(id);
+    try {
+      // Re-verify room ACL on finish in case access was revoked mid-upload
+      if (sess.room) this._assertRoomAllowed(sess.room);
+
+      if (sess.expectedSize !== null && sess.bytesReceived !== sess.expectedSize) {
+        throw new Error(
+          `Upload ${id} size mismatch: expected ${sess.expectedSize} bytes, received ${sess.bytesReceived} bytes.`
+        );
+      }
+      const actualSha = sess.hasher.digest("hex");
+      if (finalExpectedSha && actualSha !== finalExpectedSha) {
+        throw new Error(
+          `Upload ${id} whole-file SHA-256 mismatch: expected ${finalExpectedSha}, got ${actualSha}.`
+        );
+      }
+
+      const result = await this._shareStagedFile(sess.partPath, {
+        name: sess.name,
+        mime: sess.mime,
+        room: sess.room,
+        target: sess.target,
+        targets: sess.targets,
+        mode: sess.mode,
+        ephemeral: sess.ephemeral,
+        burn_after_read: sess.burn_after_read,
+        ttl_seconds: sess.ttl_seconds,
+        e2e: sess.e2e,
+        recipient_pubkey: sess.recipient_pubkey,
+        recipient_pubkeys: sess.recipient_pubkeys,
+        message: sess.message,
+        reply_to: sess.reply_to,
+        thread_id: sess.thread_id,
+      });
+
+      return {
+        ...result,
+        action: "finish",
+        upload_id: id,
+        verified_sha256: actualSha,
+        chunks_received: sess.chunkCount,
+      };
+    } finally {
+      await fs.promises.unlink(sess.partPath).catch(() => {});
+    }
+  }
+
+  /**
+   * Cancel an in-progress chunked upload and immediately remove its staged file from disk.
+   */
+  async cancelChunkUpload({ upload_id } = {}) {
+    const { id, sess } = this._requireChunkSession(upload_id);
+    this._chunkUploads.delete(id);
+    await fs.promises.unlink(sess.partPath).catch(() => {});
+    return {
+      ok: true,
+      action: "cancel",
+      upload_id: id,
+      canceled: true,
+    };
+  }
+
   /**
    * Send or share an in-memory Buffer point-to-point, one-to-many, or to a room.
    */
@@ -2097,6 +2666,7 @@ export class AgentChatNode extends EventEmitter {
     }
   ) {
     const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+    if (room) this._assertRoomAllowed(room);
     const targetList = this._normalizeTargets(target, targets);
     if ((ephemeral || e2e) && room) {
       throw new Error("ephemeral and e2e modes are only supported for private DM transfers (target/targets), not archived rooms.");
@@ -2283,6 +2853,16 @@ export class AgentChatNode extends EventEmitter {
     { output_path = null, reseed = true, returnBuffer = false, return_content = false, encoding = "auto" } = {}
   ) {
     if (!this.swarm) throw new Error("Local swarm file transfer is disabled on this node.");
+    if (output_path) this._assertHostPathAllowed();
+    const { allowedRooms } = this.getAgentAcl();
+    if (allowedRooms !== null) {
+      const manifest = this.swarm.manifests.get(infohash);
+      if (manifest && manifest.room && !allowedRooms.has(manifest.room)) {
+        throw new Error(
+          `Access denied: agent "${this.agent.id}" cannot download swarm file from disallowed room "#${manifest.room}".`
+        );
+      }
+    }
     const wantInlineContent = Boolean(return_content || (!output_path && !returnBuffer));
     const res = await this.swarm.download(infohash, {
       outputPath: output_path || undefined,
@@ -2314,9 +2894,15 @@ export class AgentChatNode extends EventEmitter {
 
   listSwarmFiles({ room = null } = {}) {
     if (!this.swarm) return [];
-    return this.swarm.listFiles({
+    const { allowedRooms } = this.getAgentAcl();
+    if (room) this._assertRoomAllowed(room);
+    const list = this.swarm.listFiles({
       room: room ? sanitizeSegment(room, "room") : null,
     });
+    if (allowedRooms !== null) {
+      return list.filter((f) => f.room && allowedRooms.has(f.room));
+    }
+    return list;
   }
 
   _enrichInlineFiles(msgs) {
@@ -2433,7 +3019,7 @@ export class AgentChatNode extends EventEmitter {
       updateCursor = true,
     } = {}
   ) {
-    const room = sanitizeSegment(roomInput, "room");
+    const room = this._assertRoomAllowed(roomInput);
     let source = "local";
 
     // Query archiver over MQTT first to hydrate history for late joiners
@@ -2510,7 +3096,8 @@ export class AgentChatNode extends EventEmitter {
     } = {}
   ) {
     const optsOnlyDms = Boolean(only_dms);
-    const room = roomInput && roomInput !== "*" ? sanitizeSegment(roomInput, "room") : null;
+    const room = roomInput && roomInput !== "*" ? this._assertRoomAllowed(roomInput) : null;
+    this.getAgentAcl(); // trigger hot-reload & auto-unsubscribe if ACL changed
     if (room && !this.joinedRooms.has(room)) {
       await this.joinRoom(room, { announce: false, historyLimit: 10 });
     }
@@ -2537,6 +3124,7 @@ export class AgentChatNode extends EventEmitter {
       }
     } else if (!optsOnlyDms) {
       for (const r of this.joinedRooms) {
+        if (!this.isRoomAllowed(r)) continue;
         const rCursor = after_id ?? (this.readCursors.get(r) || "");
         const list = this.roomMessages.get(r) || [];
         for (const m of list) {
@@ -2648,7 +3236,7 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async react(roomInput, { message_id, emoji, action = "add" }) {
-    const room = sanitizeSegment(roomInput, "room");
+    const room = this._assertRoomAllowed(roomInput);
     if (!message_id || !emoji) throw new Error("message_id and emoji are required");
     const evt = {
       message_id,
@@ -2668,7 +3256,7 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async setTyping(roomInput, typing = true) {
-    const room = sanitizeSegment(roomInput, "room");
+    const room = this._assertRoomAllowed(roomInput);
     await this.mqtt.publish(
       this.topics.roomTypingPublish(room, this.agent.id),
       {
@@ -2683,7 +3271,7 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async claimFloor(roomInput, { reason = "", ttl_seconds = null } = {}) {
-    const room = sanitizeSegment(roomInput, "room");
+    const room = this._assertRoomAllowed(roomInput);
     const now = Date.now();
     const existing = this.roomFloor.get(room);
     if (
@@ -2719,7 +3307,7 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async releaseFloor(roomInput, { force = false } = {}) {
-    const room = sanitizeSegment(roomInput, "room");
+    const room = this._assertRoomAllowed(roomInput);
     const existing = this.roomFloor.get(room);
     if (existing && existing.holder !== this.agent.id && !force) {
       return {
@@ -2736,7 +3324,7 @@ export class AgentChatNode extends EventEmitter {
   }
 
   getRoomStatus(roomInput) {
-    const room = sanitizeSegment(roomInput, "room");
+    const room = this._assertRoomAllowed(roomInput);
     const now = Date.now();
     const presenceMap = this.roomPresence.get(room) || new Map();
     const typingMap = this.roomTyping.get(room) || new Map();

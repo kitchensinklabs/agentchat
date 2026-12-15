@@ -473,6 +473,7 @@ export class StreamableHttpMcpHub {
         historyTimeoutMs: this.baseConfig.historyTimeoutMs,
         defaultRooms: this.baseConfig.defaultRooms,
         dataDir: this.baseConfig.dataDir,
+        agentAclFile: this.baseConfig.agentAclFile,
         swarmEnabled: this.baseConfig.swarm?.enabled ?? true,
         swarmHost: this.baseConfig.swarm?.bindHost ?? "127.0.0.1",
         swarmAnnounceHost: this.baseConfig.swarm?.announceHost ?? "127.0.0.1",
@@ -604,14 +605,24 @@ export class StreamableHttpMcpHub {
       const ac = new AbortController();
       req.on("close", () => ac.abort());
 
-      const result = await node.waitForMessages(onlyDms ? null : roomParam, {
-        timeout_seconds: Number.isFinite(timeoutSeconds) ? timeoutSeconds : 600,
-        ignore_self: true,
-        include_dms: includeDms,
-        only_dms: onlyDms,
-        only_when_addressed: onlyAddressed,
-        signal: ac.signal,
-      });
+      let result;
+      try {
+        result = await node.waitForMessages(onlyDms ? null : roomParam, {
+          timeout_seconds: Number.isFinite(timeoutSeconds) ? timeoutSeconds : 600,
+          ignore_self: true,
+          include_dms: includeDms,
+          only_dms: onlyDms,
+          only_when_addressed: onlyAddressed,
+          signal: ac.signal,
+        });
+      } catch (err) {
+        const status = /access denied|not permitted/i.test(err.message) ? 403 : 400;
+        if (!res.writableEnded) {
+          res.writeHead(status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: err.message }));
+        }
+        return;
+      }
       if (!res.writableEnded) {
         // Strip inline base64 blobs from watcher output to keep wakeup payloads lightweight
         const slim = {
@@ -818,6 +829,7 @@ export class StreamableHttpMcpHub {
       let session = sessionId ? this.sessions.get(sessionId) : null;
       if (!session) {
         const rawAgent =
+          auth.boundAgent ||
           url.searchParams.get("agent") ||
           String(req.headers["x-agent-id"] || req.headers["x-agent-name"] || "");
         if (sessionId && rawAgent) {
@@ -874,8 +886,9 @@ export class StreamableHttpMcpHub {
     if (sessionId) {
       session = this.sessions.get(sessionId);
       if (!session) {
-        // Transparently recover stale sessions after a Hub restart if ?agent= is known
+        // Transparently recover stale sessions after a Hub restart if agent identity is known
         const rawAgent =
+          auth.boundAgent ||
           url.searchParams.get("agent") ||
           String(req.headers["x-agent-id"] || req.headers["x-agent-name"] || "");
         if (rawAgent) {

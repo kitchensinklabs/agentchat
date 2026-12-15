@@ -16,6 +16,7 @@ export { AgentChatNode } from "./node.js";
 export { McpServer } from "./mcp/server.js";
 export { startStdioMcpServer } from "./mcp/stdio.js";
 export { StreamableHttpMcpHub } from "./mcp/http.js";
+export { PublicMcpGateway } from "./mcp/public-gateway.js";
 export { LocalSwarm, computeInfohash, buildSwarmUri, guessMimeType } from "./transfer/swarm.js";
 export { WebChatServer } from "./web/server.js";
 export {

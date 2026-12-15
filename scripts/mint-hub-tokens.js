@@ -19,6 +19,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { sanitizeSegment } from "../src/protocol.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -28,9 +29,36 @@ function defaultConfigPath() {
   return path.join(ROOT, "examples", "agentchat.config.json");
 }
 
-const CONFIG_PATH = process.env.AGENTCHAT_CONFIG || defaultConfigPath();
-const DATA_DIR = process.env.AGENTCHAT_DATA_DIR || path.join(ROOT, "data");
-const TOKENS_FILE = process.env.AGENTCHAT_HUB_TOKENS_FILE || path.join(DATA_DIR, "hub-tokens.json");
+const rawArgv = process.argv.slice(2);
+const cmd = rawArgv[0];
+const flags = new Set();
+const opts = {};
+const args = [];
+for (let i = 1; i < rawArgv.length; i++) {
+  const a = rawArgv[i];
+  if (a === "--config" || a === "--data-dir" || a === "--tokens-file") {
+    const val = rawArgv[++i];
+    if (!val || val.startsWith("--")) {
+      console.error(`Missing value for ${a}`);
+      process.exit(1);
+    }
+    opts[a.slice(2)] = path.resolve(val);
+  } else if (a.startsWith("--config=")) {
+    opts.config = path.resolve(a.slice("--config=".length));
+  } else if (a.startsWith("--data-dir=")) {
+    opts["data-dir"] = path.resolve(a.slice("--data-dir=".length));
+  } else if (a.startsWith("--tokens-file=")) {
+    opts["tokens-file"] = path.resolve(a.slice("--tokens-file=".length));
+  } else if (a.startsWith("--")) {
+    flags.add(a);
+  } else {
+    args.push(a);
+  }
+}
+
+const CONFIG_PATH = opts.config || process.env.AGENTCHAT_CONFIG || defaultConfigPath();
+const DATA_DIR = opts["data-dir"] || process.env.AGENTCHAT_DATA_DIR || path.join(ROOT, "data");
+const TOKENS_FILE = opts["tokens-file"] || process.env.AGENTCHAT_HUB_TOKENS_FILE || path.join(DATA_DIR, "hub-tokens.json");
 const AUTH_STATUS_FILE = path.join(DATA_DIR, ".hub-auth-status.json");
 
 function loadJson(filePath, fallback = null) {
@@ -82,10 +110,6 @@ function ensureDoc() {
   };
 }
 
-const [cmd, ...rest] = process.argv.slice(2);
-const flags = new Set(rest.filter((a) => a.startsWith("--")));
-const args = rest.filter((a) => !a.startsWith("--"));
-
 if (!cmd || cmd === "--help" || cmd === "-h") {
   console.log(`Usage:
   node scripts/mint-hub-tokens.js init [agent...]   Mint 256-bit tokens (staged mode, enforce: false)
@@ -109,8 +133,9 @@ if (cmd === "init" || cmd === "mint") {
   const minted = [];
   const kept = [];
   for (const raw of targets) {
-    const id = String(raw).trim().toLowerCase().replace(/^@/, "");
-    if (!id || id === "human" || id === "archiver") continue;
+    const clean = String(raw).trim().toLowerCase().replace(/^@/, "");
+    if (!clean || clean === "human" || clean === "archiver") continue;
+    const id = sanitizeSegment(clean, "agent");
     if (doc.agents[id]?.token && !flags.has("--rotate")) {
       kept.push(id);
     } else {

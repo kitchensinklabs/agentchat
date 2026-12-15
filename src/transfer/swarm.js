@@ -3,7 +3,11 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { DEFAULT_TOPIC_PREFIX, makeTopics, parseTopic } from "../protocol.js";
+
+const LARGE_FILE_THRESHOLD_BYTES = 64 * 1024 * 1024; // 64 MiB
+const LARGE_FILE_MIN_PIECE_BYTES = 1024 * 1024; // 1 MiB pieces for large files
 
 const MIME_BY_EXT = {
   ".png": "image/png",
@@ -12,6 +16,20 @@ const MIME_BY_EXT = {
   ".gif": "image/gif",
   ".webp": "image/webp",
   ".svg": "image/svg+xml",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+  ".avif": "image/avif",
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
   ".pdf": "application/pdf",
   ".json": "application/json",
   ".md": "text/markdown",
@@ -362,8 +380,20 @@ export class LocalSwarm extends EventEmitter {
       });
   }
 
+  _resolvePieceSize(size, explicitPieceSize) {
+    if (explicitPieceSize !== undefined && explicitPieceSize !== null) {
+      return Math.max(1024, explicitPieceSize);
+    }
+    if (size > LARGE_FILE_THRESHOLD_BYTES) {
+      return Math.max(this.pieceSize, LARGE_FILE_MIN_PIECE_BYTES);
+    }
+    return Math.max(1024, this.pieceSize);
+  }
+
   /**
    * Seed a local file into the P2P swarm and announce manifest + peer over MQTTS.
+   * Streams directly from disk in piece-sized chunks so large files (up to 1+ GiB)
+   * never require loading the entire file into RAM.
    * @param {string} filePath
    * @param {{ name?: string, mime?: string, room?: string, pieceSize?: number }} [opts]
    */
@@ -376,9 +406,115 @@ export class LocalSwarm extends EventEmitter {
     if (!stat.isFile()) {
       throw new Error(`Not a regular file: ${resolved}`);
     }
-    const buf = fs.readFileSync(resolved);
-    const name = opts.name || path.basename(resolved);
-    return this.seedBuffer(buf, { ...opts, name });
+    const name = path.basename(String(opts.name || path.basename(resolved) || "attachment.bin"));
+    const mime = opts.mime || guessMimeType(name);
+    const size = stat.size;
+    const pSize = this._resolvePieceSize(size, opts.pieceSize);
+    const pieceCount = Math.max(1, Math.ceil(size / pSize));
+
+    const stagingDir = path.join(
+      this.storageDir,
+      `.staging-${crypto.randomBytes(8).toString("hex")}`
+    );
+    const stagingPiecesDir = path.join(stagingDir, "pieces");
+    await fs.promises.mkdir(stagingPiecesDir, { recursive: true });
+
+    const pieceHashes = [];
+    const wholeHasher = crypto.createHash("sha256");
+
+    let fh = null;
+    try {
+      if (size === 0) {
+        const empty = Buffer.alloc(0);
+        pieceHashes.push(sha256Hex(empty));
+        await fs.promises.writeFile(path.join(stagingPiecesDir, "0.bin"), empty);
+      } else {
+        fh = await fs.promises.open(resolved, "r");
+        const buf = Buffer.allocUnsafe(pSize);
+        let offset = 0;
+        let pieceIndex = 0;
+        while (offset < size) {
+          const toRead = Math.min(pSize, size - offset);
+          let filled = 0;
+          while (filled < toRead) {
+            const { bytesRead } = await fh.read(buf, filled, toRead - filled, offset + filled);
+            if (bytesRead === 0) break;
+            filled += bytesRead;
+          }
+          const slice = buf.subarray(0, filled);
+          wholeHasher.update(slice);
+          pieceHashes.push(sha256Hex(slice));
+          await fs.promises.writeFile(path.join(stagingPiecesDir, `${pieceIndex}.bin`), slice);
+          offset += filled;
+          pieceIndex++;
+          if (filled === 0) break;
+        }
+        await fh.close();
+        fh = null;
+      }
+
+      const fileSha256 = wholeHasher.digest("hex");
+      const infohash = computeInfohash({
+        name,
+        size,
+        piece_size: pSize,
+        piece_hashes: pieceHashes,
+      });
+
+      const manifest = {
+        infohash,
+        uri: "",
+        name,
+        mime,
+        size,
+        file_sha256: fileSha256,
+        piece_size: pSize,
+        piece_count: pieceHashes.length,
+        piece_hashes: pieceHashes,
+        room: opts.room || null,
+        created_by: this.agentId,
+        ts: new Date().toISOString(),
+      };
+      manifest.uri = buildSwarmUri(manifest);
+
+      const itemDir = this._itemDir(infohash);
+      const piecesDir = path.join(itemDir, "pieces");
+      if (!fs.existsSync(itemDir)) {
+        await fs.promises.rename(stagingDir, itemDir);
+      } else {
+        await fs.promises.mkdir(piecesDir, { recursive: true });
+        for (let i = 0; i < pieceHashes.length; i++) {
+          const destPiece = this._piecePath(infohash, i);
+          if (!fs.existsSync(destPiece)) {
+            await fs.promises.rename(path.join(stagingPiecesDir, `${i}.bin`), destPiece);
+          }
+        }
+        await fs.promises.rm(stagingDir, { recursive: true, force: true });
+      }
+      await fs.promises.writeFile(
+        path.join(itemDir, "manifest.json"),
+        JSON.stringify(manifest, null, 2)
+      );
+
+      this.manifests.set(infohash, manifest);
+      const haveSet = new Set(Array.from({ length: manifest.piece_count }, (_, i) => i));
+      this.localPieces.set(infohash, haveSet);
+
+      await this.mqtt.publish(this.topics.swarmMeta(infohash), manifest, {
+        qos: 1,
+        retain: true,
+      });
+      await this.announcePeer(infohash, manifest.piece_count, manifest.piece_count);
+
+      return {
+        manifest,
+        attachment: this.toAttachmentDescriptor(manifest),
+      };
+    } catch (err) {
+      if (fh) await fh.close().catch(() => {});
+      await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
   }
 
   /**
@@ -390,8 +526,8 @@ export class LocalSwarm extends EventEmitter {
     const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
     const name = path.basename(String(opts.name || "attachment.bin"));
     const mime = opts.mime || guessMimeType(name);
-    const pSize = Math.max(1024, opts.pieceSize ?? this.pieceSize);
     const size = buf.length;
+    const pSize = this._resolvePieceSize(size, opts.pieceSize);
     const pieceCount = Math.max(1, Math.ceil(size / pSize));
 
     const pieces = [];
@@ -520,6 +656,103 @@ export class LocalSwarm extends EventEmitter {
   }
 
   /**
+   * Stream a byte range `[start, end]` (inclusive) directly from locally verified
+   * pieces without buffering the entire file in RAM.
+   * @param {string} infohash
+   * @param {{ start?: number, end?: number }} [range]
+   */
+  createReadStream(infohash, range = {}) {
+    const hash = String(infohash || "").trim().toLowerCase();
+    const manifest = this.manifests.get(hash);
+    if (!manifest || !this.hasComplete(hash)) {
+      throw new Error(`Swarm item ${hash} is not complete locally`);
+    }
+    const totalSize = Number(manifest.size || 0);
+    if (totalSize === 0) {
+      return Readable.from([]);
+    }
+    const start = Math.max(0, Number(range.start ?? 0));
+    const end = Math.min(totalSize - 1, Number(range.end ?? totalSize - 1));
+    if (start > end || start >= totalSize) {
+      return Readable.from([]);
+    }
+    const pieceSize = manifest.piece_size;
+    const startPiece = Math.floor(start / pieceSize);
+    const endPiece = Math.floor(end / pieceSize);
+    const swarm = this;
+
+    async function* generatePieces() {
+      for (let i = startPiece; i <= endPiece; i++) {
+        const pieceBuf = await fs.promises.readFile(swarm._piecePath(hash, i));
+        const pieceStartOffset = i * pieceSize;
+        const sliceStart = i === startPiece ? start - pieceStartOffset : 0;
+        const sliceEnd =
+          i === endPiece
+            ? Math.min(pieceBuf.length, end - pieceStartOffset + 1)
+            : pieceBuf.length;
+        if (sliceEnd > sliceStart) {
+          yield sliceStart === 0 && sliceEnd === pieceBuf.length
+            ? pieceBuf
+            : pieceBuf.subarray(sliceStart, sliceEnd);
+        }
+      }
+    }
+
+    return Readable.from(generatePieces());
+  }
+
+  /**
+   * Stream-verify whole-file SHA-256 across locally stored pieces without
+   * buffering the whole file in RAM.
+   */
+  async _verifyLocalSha256(hash, manifest) {
+    if (!manifest.file_sha256) return;
+    const hasher = crypto.createHash("sha256");
+    for (let i = 0; i < manifest.piece_count; i++) {
+      const pieceBuf = await fs.promises.readFile(this._piecePath(hash, i));
+      hasher.update(pieceBuf);
+    }
+    if (hasher.digest("hex") !== manifest.file_sha256) {
+      throw new Error(`Whole-file SHA-256 verification failed for ${manifest.name}`);
+    }
+  }
+
+  /**
+   * Stream locally stored pieces sequentially to an output file on disk.
+   */
+  async _writeLocalPiecesToFile(hash, manifest, targetPath) {
+    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+    const ws = fs.createWriteStream(targetPath);
+    try {
+      for (let i = 0; i < manifest.piece_count; i++) {
+        const pieceBuf = await fs.promises.readFile(this._piecePath(hash, i));
+        if (pieceBuf.length > 0 && !ws.write(pieceBuf)) {
+          await new Promise((resolve, reject) => {
+            const onDrain = () => {
+              ws.off("error", onErr);
+              resolve();
+            };
+            const onErr = (err) => {
+              ws.off("drain", onDrain);
+              reject(err);
+            };
+            ws.once("drain", onDrain);
+            ws.once("error", onErr);
+          });
+        }
+      }
+      await new Promise((resolve, reject) => {
+        ws.once("error", reject);
+        ws.end(resolve);
+      });
+    } catch (err) {
+      ws.destroy();
+      await fs.promises.unlink(targetPath).catch(() => {});
+      throw err;
+    }
+  }
+
+  /**
    * Read the reassembled Buffer from locally verified pieces.
    */
   readLocalBuffer(infohash) {
@@ -635,19 +868,17 @@ export class LocalSwarm extends EventEmitter {
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
     }
 
-    // Reassemble & verify whole-file SHA-256
-    const fullBuffer = this.readLocalBuffer(hash);
-    if (manifest.file_sha256 && sha256Hex(fullBuffer) !== manifest.file_sha256) {
-      throw new Error(`Whole-file SHA-256 verification failed for ${manifest.name}`);
-    }
+    // Verify whole-file SHA-256 piece-by-piece (zero full-file RAM buffer)
+    await this._verifyLocalSha256(hash, manifest);
 
     let savedPath = null;
     if (opts.outputPath) {
       const targetPath = path.resolve(opts.outputPath);
-      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      fs.writeFileSync(targetPath, fullBuffer);
+      await this._writeLocalPiecesToFile(hash, manifest, targetPath);
       savedPath = targetPath;
     }
+
+    const fullBuffer = opts.returnBuffer ? this.readLocalBuffer(hash) : undefined;
 
     if (reseed) {
       await this.announcePeer(hash, manifest.piece_count, manifest.piece_count).catch(() => {});
@@ -665,7 +896,7 @@ export class LocalSwarm extends EventEmitter {
       pieces_from_peers: peerStats,
       corrupted_piece_retries: corruptedRetries,
       reseeding: reseed,
-      buffer: opts.returnBuffer ? fullBuffer : undefined,
+      buffer: fullBuffer,
     };
   }
 

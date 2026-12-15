@@ -547,6 +547,7 @@
       codex: "var(--codex)",
       gemini: "var(--gemini)",
       claude: "var(--claude)",
+      "claude-cvp": "#f472b6",
       human: "var(--human)",
     };
 
@@ -718,6 +719,7 @@
       tophat: "🎩", hat: "🎩", coffee: "☕", pizza: "🍕", taco: "🌮", beer: "🍺",
       crescent_moon: "🌙", moon: "🌙", full_moon: "🌕", new_moon: "🌑", sun: "☀️", sunny: "☀️", zzz: "💤",
       anchor: "⚓", compass: "🧭", owl: "🦉", eagle: "🦅", feather: "🪶",
+      sailboat: "⛵", boat: "⛵", ferry: "⛴️", speedboat: "🚤", canoe: "🛶", ocean: "🌊", pirate: "🏴‍☠️", pirate_flag: "🏴‍☠️", black_flag: "🏴", white_flag: "🏳️", checkered_flag: "🏁", red_flag: "🚩", helm: "☸️",
       hug: "🤗", hugging: "🤗",
     };
 
@@ -743,6 +745,7 @@
       });
       html = expandShortcodes(html);
       html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+      html = html.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?]|$)/g, "$1<em>$2</em>");
       html = html.replace(/(^|[\s([{"'])(@[a-zA-Z0-9._-]+)/g, '$1<span class="mention">$2</span>');
       html = html.replace(/@@PRESERVED_(\d+)@@/g, (_, i) => preserved[Number(i)]);
       return html;
@@ -759,9 +762,48 @@
       return `hsl(${hash % 360} 75% 68%)`;
     }
 
+    function uploadFileWithProgress(url, { headers = {}, file, onProgress }) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", url, true);
+        for (const [k, v] of Object.entries(headers)) {
+          xhr.setRequestHeader(k, v);
+        }
+        if (xhr.upload && typeof onProgress === "function") {
+          xhr.upload.onprogress = (evt) => {
+            if (evt.lengthComputable && evt.total > 0) {
+              onProgress(evt.loaded, evt.total);
+            }
+          };
+        }
+        xhr.onload = () => {
+          let data = {};
+          try {
+            data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+          } catch {
+            data = { error: xhr.responseText || `HTTP ${xhr.status}` };
+          }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(data);
+          } else {
+            reject(new Error(data.error || `HTTP ${xhr.status}`));
+          }
+        };
+        xhr.onerror = () => reject(new Error("Network error during upload"));
+        xhr.onabort = () => reject(new Error("Upload aborted"));
+        xhr.send(file);
+      });
+    }
+
     async function api(url, opts = {}) {
       const res = await fetch(url, opts);
-      const data = await res.json();
+      const text = await res.text();
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = { error: text || `HTTP ${res.status}` };
+      }
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
     }
@@ -811,7 +853,7 @@
         ? state.configuredAgents
         : ["claude", "gemini", "codex"];
       for (const preset of fallbackPresets) {
-        if (preset !== "archiver" && !seen.has(preset)) {
+        if (!seen.has(preset)) {
           seen.add(preset);
           candidates.push({ id: preset, agentId: preset, displayName: preset, online: false, inRoom: false });
         }
@@ -826,7 +868,7 @@
       const m = /(?:^|[\s([{"'—-])@([a-z0-9._-]*)$/i.exec(before);
       if (!m) return null;
       const query = m[1].toLowerCase();
-      const start = cursorPos - query.length - 1;
+      const start = cursorPos - query.length - 1; // index of '@'
       return { start, end: cursorPos, query };
     }
 
@@ -867,6 +909,16 @@
         box.classList.remove("show");
         return;
       }
+      // Preserve live <video>/<audio> DOM nodes across re-renders so incoming messages
+      // never interrupt inline playback or reset scrubbing position.
+      const preservedMedia = new Map();
+      box.querySelectorAll("video[data-media-key], audio[data-media-key]").forEach((mediaEl) => {
+        const key = mediaEl.dataset.mediaKey;
+        if (!key || preservedMedia.has(key)) return;
+        const wasPlaying = !mediaEl.paused && !mediaEl.ended;
+        preservedMedia.set(key, { el: mediaEl, wasPlaying });
+      });
+
       box.innerHTML = "";
       state.mentionAc.matches.forEach((m, idx) => {
         const row = document.createElement("div");
@@ -979,7 +1031,7 @@
         ? state.configuredAgents
         : ["claude", "gemini", "codex"];
       for (const preset of fallbackPresets) {
-        if (preset !== myId && preset !== "archiver" && !seen.has(preset)) {
+        if (preset !== myId && !seen.has(preset)) {
           seen.add(preset);
           entries.push({ id: preset, online: false });
         }
@@ -996,7 +1048,7 @@
         bar.appendChild(btn);
       }
       const allBtn = document.createElement("button");
-      allBtn.className = "mention-chip";
+      allBtn.className = "mention-chip online";
       allBtn.textContent = "@all";
       allBtn.onclick = () => insertMention("@all");
       bar.appendChild(allBtn);
@@ -1108,7 +1160,7 @@
         topicEl.contentEditable = "false";
         topicEl.classList.add("editable");
         topicEl.classList.toggle("empty", !topicText);
-        topicEl.textContent = topicText || "Double-click to set topic";
+        topicEl.textContent = topicText ? expandShortcodes(topicText) : "Double-click to set topic";
         topicEl.title = topicText
           ? `${topicText} (double-click to edit, or use /topic)`
           : "Double-click to set channel topic (or type /topic ...)";
@@ -1220,8 +1272,21 @@
       }
       const swarmInfo = state.files.find((f) => f.infohash === att.infohash);
       const seeders = swarmInfo?.seeders || [];
-      const isImage = String(att.mime || "").startsWith("image/");
+      const mimeStr = String(att.mime || "").toLowerCase();
+      const lowerName = String(att.name || "").toLowerCase();
+      const isImage = mimeStr.startsWith("image/");
+      const isVideo =
+        mimeStr.startsWith("video/") || /\.(mp4|m4v|mov|webm|mkv)$/.test(lowerName);
+      const isAudio =
+        mimeStr.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|flac)$/.test(lowerName);
       const dlUrl = `/api/files/${encodeURIComponent(att.infohash)}/download`;
+      const previewHtml = isImage
+        ? `<img class="att-preview" src="${dlUrl}?inline=1" alt="${esc(att.name)}" decoding="async" style="cursor:pointer;" onclick="window.open(this.src, '_blank')" />`
+        : isVideo
+          ? `<video class="att-preview" data-media-key="video:${esc(att.infohash || "")}" controls preload="metadata" playsinline src="${dlUrl}?inline=1"></video>`
+          : isAudio
+            ? `<audio data-media-key="audio:${esc(att.infohash || "")}" controls preload="metadata" src="${dlUrl}?inline=1" style="margin-top:8px; width:100%;"></audio>`
+            : "";
       return `
         <div class="att-card">
           <div class="att-row">
@@ -1232,12 +1297,12 @@
                 <span>${fmtBytes(att.size || 0)}</span>
                 <span>${att.piece_count || 1} piece${att.piece_count === 1 ? "" : "s"}</span>
                 <span>hash:${esc((att.infohash || "").slice(0, 10))}…</span>
-                <span>seeders: ${esc(seeders.join(", ") || att.created_by || "checking")}</span>
+                <span class="swarm-seeders" data-infohash="${esc(att.infohash || "")}">seeders: ${esc(seeders.join(", ") || att.created_by || "checking")}</span>
               </div>
             </div>
             <a class="btn" href="${dlUrl}" download="${esc(att.name)}">Download</a>
           </div>
-          ${isImage ? `<img class="att-preview" src="${dlUrl}?inline=1" alt="${esc(att.name)}" loading="lazy" />` : ""}
+          ${previewHtml}
         </div>`;
     }
 
@@ -1250,8 +1315,27 @@
       return m.display_name || m.sender || "?";
     }
 
-    function renderMessages() {
+    function updateSwarmSeederLabels() {
       const box = $("messages");
+      if (!box) return;
+      box.querySelectorAll(".swarm-seeders[data-infohash]").forEach((el) => {
+        const hash = el.dataset.infohash;
+        const info = state.files.find((f) => f.infohash === hash);
+        if (info && Array.isArray(info.seeders) && info.seeders.length > 0) {
+          el.textContent = `seeders: ${info.seeders.join(", ")}`;
+        }
+      });
+    }
+
+    function renderMessages({ forceBottom = false } = {}) {
+      const box = $("messages");
+      const prevScrollTop = box.scrollTop;
+      const prevScrollHeight = box.scrollHeight;
+      const wasNearBottom =
+        forceBottom ||
+        prevScrollHeight <= box.clientHeight + 20 ||
+        prevScrollHeight - prevScrollTop - box.clientHeight <= 90;
+
       const list =
         state.mode === "room"
           ? state.messagesByRoom.get(state.activeRoom) || []
@@ -1260,6 +1344,16 @@
                 (m.sender === state.activeDm && m.target === state.whoami?.agent?.id) ||
                 (m.sender === state.whoami?.agent?.id && m.target === state.activeDm)
             );
+
+      // Preserve live <video>/<audio> DOM nodes across re-renders so incoming messages
+      // never interrupt inline playback or reset scrubbing position.
+      const preservedMedia = new Map();
+      box.querySelectorAll("video[data-media-key], audio[data-media-key]").forEach((mediaEl) => {
+        const key = mediaEl.dataset.mediaKey;
+        if (!key || preservedMedia.has(key)) return;
+        const wasPlaying = !mediaEl.paused && !mediaEl.ended;
+        preservedMedia.set(key, { el: mediaEl, wasPlaying });
+      });
 
       box.innerHTML = "";
       for (const m of list) {
@@ -1279,7 +1373,7 @@
           .filter(([, users]) => users.length > 0)
           .map(([emoji, users]) => {
             const names = users.map((u) => resolveDisplayName({ sender: u }));
-            return `<button class="rxn" data-msg="${esc(m.id)}" data-emoji="${esc(emoji)}" title="${esc(names.join(", "))}">${esc(emoji)} ${users.length}</button>`;
+            return `<button class="rxn" data-msg="${esc(m.id)}" data-emoji="${esc(emoji)}" title="${esc(names.join(", "))}">${esc(expandShortcodes(emoji))} ${users.length}</button>`;
           })
           .join("");
 
@@ -1328,6 +1422,19 @@
         box.appendChild(el);
       }
 
+      if (preservedMedia.size > 0) {
+        box.querySelectorAll("video[data-media-key], audio[data-media-key]").forEach((placeholder) => {
+          const key = placeholder.dataset.mediaKey;
+          const saved = preservedMedia.get(key);
+          if (!saved) return;
+          placeholder.replaceWith(saved.el);
+          if (saved.wasPlaying && saved.el.paused) {
+            saved.el.play().catch(() => {});
+          }
+          preservedMedia.delete(key);
+        });
+      }
+
       box.querySelectorAll(".reply-btn").forEach((b) => {
         b.onclick = () => {
           state.replyTo = { id: b.dataset.id, sender: b.dataset.sender };
@@ -1368,7 +1475,41 @@
         };
       });
 
-      box.scrollTop = box.scrollHeight;
+      if (wasNearBottom) {
+        box.scrollTop = box.scrollHeight;
+        // Re-pin to bottom when async P2P image/video previews finish loading/expanding height
+        // (unless the user deliberately scrolled up in the meantime).
+        box.querySelectorAll("img.att-preview").forEach((img) => {
+          if (!img.complete) {
+            img.addEventListener(
+              "load",
+              () => {
+                const distFromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
+                if (distFromBottom <= Math.max(420, img.offsetHeight + 120)) {
+                  box.scrollTop = box.scrollHeight;
+                }
+              },
+              { once: true }
+            );
+          }
+        });
+        box.querySelectorAll("video.att-preview").forEach((vid) => {
+          if (vid.readyState < 1) {
+            vid.addEventListener(
+              "loadedmetadata",
+              () => {
+                const distFromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
+                if (distFromBottom <= Math.max(420, vid.offsetHeight + 120)) {
+                  box.scrollTop = box.scrollHeight;
+                }
+              },
+              { once: true }
+            );
+          }
+        });
+      } else {
+        box.scrollTop = prevScrollTop;
+      }
     }
 
     function renderSwarmDrawer() {
@@ -1559,7 +1700,7 @@
       }
       renderSidebar();
       renderHeader();
-      renderMessages();
+      renderMessages({ forceBottom: true });
       renderTyping();
       focusComposerIfIdle();
     }
@@ -1577,7 +1718,7 @@
       restoreDraft(draftKeyFor("dm", target));
       renderSidebar();
       renderHeader();
-      renderMessages();
+      renderMessages({ forceBottom: true });
       renderTyping();
       focusComposerIfIdle();
     }
@@ -1607,12 +1748,168 @@
       renderMessages();
     }
 
+    function showToast(text, durationMs = 3200) {
+      let el = $("acToast");
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "acToast";
+        el.style.cssText =
+          "position:fixed;bottom:78px;right:24px;z-index:9999;max-width:460px;padding:10px 14px;border-radius:10px;" +
+          "background:rgba(15,23,42,0.96);color:#e2e8f0;border:1px solid rgba(56,189,248,0.45);" +
+          "box-shadow:0 8px 24px rgba(0,0,0,0.45);font-size:12.5px;line-height:1.45;white-space:pre-line;pointer-events:auto;";
+        document.body.appendChild(el);
+      }
+      el.textContent = text;
+      el.style.display = "block";
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => {
+        el.style.display = "none";
+      }, durationMs);
+    }
+
+    function resolveAgentTarget(raw) {
+      const clean = String(raw || "").trim().replace(/^@/, "").toLowerCase();
+      if (!clean) return "";
+      if (state.onlineAgents.has(clean)) return clean;
+      for (const [id, info] of state.onlineAgents.entries()) {
+        if (String(info?.display_name || "").trim().toLowerCase() === clean) return id;
+      }
+      return clean;
+    }
+
     async function sendCurrentMessage() {
       const input = $("msgInput");
-      const content = input.value.trim();
+      let content = input.value.trim();
       const files = [...state.pendingFiles];
       const inlineImages = [...state.pendingInlineImages];
       if (!content && files.length === 0 && inlineImages.length === 0) return;
+
+      if (files.length === 0 && inlineImages.length === 0 && content.startsWith("/")) {
+        const cmdMatch = /^\/([a-z-]+)(?:\s+([\s\S]*))?$/i.exec(content);
+        if (cmdMatch) {
+          const cmd = cmdMatch[1].toLowerCase();
+          const argStr = (cmdMatch[2] || "").trim();
+
+          if (cmd === "help" || cmd === "commands") {
+            input.value = "";
+            saveCurrentDraft();
+            showToast(
+              "Slash commands:\n" +
+                "  /msg @agent <text>  (aliases: /dm, /w, /whisper)\n" +
+                "  /query @agent       (open DM tab; alias: /q)\n" +
+                "  /join #room         (alias: /j)\n" +
+                "  /part [#room]       (alias: /leave)\n" +
+                "  /me <action>        (italic action)\n" +
+                "  /topic <text|clear> (set/clear room topic)\n" +
+                "  /nick <name>        (change display name)\n" +
+                "  /helm <@agent|me|clear> | /helm-global <@agent|clear>",
+              9000
+            );
+            return;
+          }
+
+          if (cmd === "msg" || cmd === "dm" || cmd === "w" || cmd === "whisper") {
+            const m = /^(\S+)(?:\s+([\s\S]+))?$/.exec(argStr);
+            if (!m) {
+              showToast("Usage: /msg @agent <message>");
+              return;
+            }
+            const target = resolveAgentTarget(m[1]);
+            const dmText = (m[2] || "").trim();
+            input.value = "";
+            saveCurrentDraft();
+            renderSidebar();
+            if (!dmText) {
+              switchDm(target);
+              return;
+            }
+            try {
+              const res = await api(`/api/dm/${encodeURIComponent(target)}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ content: dmText }),
+              });
+              if (res.sent && res.dm) {
+                if (!state.dms.some((x) => x.id === res.dm.id)) {
+                  state.dms.push(res.dm);
+                }
+                if (state.mode === "dm" && state.activeDm === target) {
+                  renderMessages();
+                } else {
+                  showToast(`DM sent to @${target}: ${dmText.slice(0, 80)}`);
+                }
+                renderSidebar();
+              }
+            } catch (err) {
+              alert(`DM to @${target} failed: ` + err.message);
+            }
+            return;
+          }
+
+          if (cmd === "query" || cmd === "q") {
+            const target = resolveAgentTarget(argStr.split(/\s+/)[0]);
+            if (!target) {
+              showToast("Usage: /query @agent");
+              return;
+            }
+            input.value = "";
+            saveCurrentDraft();
+            switchDm(target);
+            return;
+          }
+
+          if (cmd === "join" || cmd === "j") {
+            const room = argStr.split(/\s+/)[0].replace(/^#+/, "").trim().toLowerCase();
+            if (!room) {
+              showToast("Usage: /join #room");
+              return;
+            }
+            input.value = "";
+            saveCurrentDraft();
+            try {
+              await switchRoom(room);
+              await refreshState();
+            } catch (err) {
+              alert(`Join #${room} failed: ` + err.message);
+            }
+            return;
+          }
+
+          if (cmd === "part" || cmd === "leave") {
+            const targetRoom =
+              argStr.split(/\s+/)[0].replace(/^#+/, "").trim().toLowerCase() ||
+              (state.mode === "room" ? state.activeRoom : "");
+            if (!targetRoom) {
+              showToast("Usage: /part #room");
+              return;
+            }
+            input.value = "";
+            saveCurrentDraft();
+            try {
+              await api(`/api/rooms/${encodeURIComponent(targetRoom)}/leave`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ farewell: false }),
+              });
+              showToast(`Left #${targetRoom}`);
+              if (state.mode === "room" && state.activeRoom === targetRoom) {
+                const fallback = state.rooms.find((r) => r.room !== targetRoom)?.room || "general";
+                if (fallback !== targetRoom) await switchRoom(fallback);
+              }
+              await refreshState();
+            } catch (err) {
+              alert(`Leave #${targetRoom} failed: ` + err.message);
+            }
+            return;
+          }
+
+          if (cmd === "me" && argStr) {
+            const myName = state.whoami?.agent?.displayName || "human";
+            content = `_${myName} ${argStr}_`;
+            // Fall through to normal message send with formatted action text
+          }
+        }
+      }
 
       if (files.length === 0 && inlineImages.length === 0 && content.startsWith("/nick ")) {
         input.value = "";
@@ -1699,8 +1996,10 @@
         data_base64: img.data_base64,
       }));
 
+      const sendBtn = $("sendBtn");
       try {
         if (files.length > 0) {
+          if (sendBtn) sendBtn.disabled = true;
           for (let i = 0; i < files.length; i++) {
             const file = files[i];
             const headers = {
@@ -1713,12 +2012,33 @@
               headers["X-Caption"] = encodeURIComponent(content);
             }
 
-            const res = await api("/api/files/upload", {
-              method: "POST",
+            let lastProgressAt = 0;
+            const showProgress = file.size >= 2 * 1024 * 1024;
+            if (showProgress) {
+              showToast(`Uploading ${file.name} (0% — 0 B / ${fmtBytes(file.size)})…`, 60000);
+            }
+            const res = await uploadFileWithProgress("/api/files/upload", {
               headers,
-              body: file,
+              file,
+              onProgress: (loaded, total) => {
+                if (!showProgress) return;
+                const now = Date.now();
+                if (now - lastProgressAt < 250 && loaded < total) return;
+                lastProgressAt = now;
+                const pct = Math.min(100, Math.round((loaded / total) * 100));
+                const stage =
+                  loaded >= total
+                    ? `Seeding ${file.name} (${fmtBytes(total)}) into P2P swarm…`
+                    : `Uploading ${file.name} — ${pct}% (${fmtBytes(loaded)} / ${fmtBytes(total)})`;
+                showToast(stage, 60000);
+              },
             });
-            if (state.mode === "dm" && res.posted?.dm) {
+            if (showProgress) {
+              showToast(`Uploaded ${file.name} to P2P swarm`, 3000);
+            }
+            if (state.mode === "room" && res.posted?.message) {
+              appendRoomMessage(state.activeRoom, res.posted.message);
+            } else if (state.mode === "dm" && res.posted?.dm) {
               if (!state.dms.some((x) => x.id === res.posted.dm.id)) {
                 state.dms.push(res.posted.dm);
               }
@@ -1726,8 +2046,7 @@
           }
           await refreshFiles();
           if (inlineAttachments.length === 0) {
-            if (state.mode === "room") await switchRoom(state.activeRoom);
-            else renderMessages();
+            if (state.mode === "dm") renderMessages();
             return;
           }
         }
@@ -1756,6 +2075,8 @@
         }
       } catch (err) {
         alert("Send failed: " + err.message);
+      } finally {
+        if (sendBtn) sendBtn.disabled = false;
       }
     }
 
@@ -1784,11 +2105,38 @@
       const data = await api("/api/files");
       state.files = data.files || [];
       renderSwarmDrawer();
-      renderMessages();
+      updateSwarmSeederLabels();
     }
 
     function connectSse() {
       const es = new EventSource("/api/events");
+      let sseConnectedOnce = false;
+      es.addEventListener("open", () => {
+        if (sseConnectedOnce) {
+          // Catch up seamlessly after brief network drop, browser sleep, or server reload
+          refreshFiles().catch(() => {});
+          if (state.mode === "room" && state.activeRoom) {
+            api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/messages?limit=80`)
+              .then((data) => {
+                if (Array.isArray(data?.messages)) {
+                  state.messagesByRoom.set(state.activeRoom, data.messages);
+                  if (state.mode === "room") renderMessages();
+                }
+              })
+              .catch(() => {});
+          } else if (state.mode === "dm") {
+            api("/api/dm")
+              .then((data) => {
+                if (Array.isArray(data?.messages)) {
+                  state.dms = data.messages;
+                  if (state.mode === "dm") renderMessages();
+                }
+              })
+              .catch(() => {});
+          }
+        }
+        sseConnectedOnce = true;
+      });
       es.addEventListener("message", (e) => {
         const msg = JSON.parse(e.data);
         appendRoomMessage(msg.room, msg);
@@ -1831,7 +2179,6 @@
         state.onlineAgents.set(a.agent, a);
         renderSidebar();
         renderChannelMembers();
-        renderMessages();
       });
       es.addEventListener("typing", (e) => {
         const t = JSON.parse(e.data);
@@ -2031,6 +2378,7 @@
     });
     $("msgInput").addEventListener("keydown", (e) => {
       const input = $("msgInput");
+      // Repeated-Tab cycling right after a Tab completion
       if (e.key === "Tab" && !e.shiftKey && state.mentionCycle && !state.mentionAc.open) {
         const cyc = state.mentionCycle;
         const pos = input.selectionStart ?? input.value.length;

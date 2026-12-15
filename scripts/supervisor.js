@@ -41,6 +41,9 @@ function parseArgs(argv) {
     enableHttp: false,
     httpPort: 3848,
     httpsPort: 3849,
+    enablePublicGateway: ["1", "true", "yes"].includes(
+      String(process.env.AGENTCHAT_PUBLIC_GATEWAY || "").toLowerCase()
+    ),
     autoReload: ["1", "true", "yes"].includes(String(process.env.AGENTCHAT_AUTO_RELOAD || "").toLowerCase()),
     debounceMs: Number(process.env.AGENTCHAT_RELOAD_DEBOUNCE_MS || 1500),
   };
@@ -52,6 +55,8 @@ function parseArgs(argv) {
     else if (a === "--host") opts.announceHost = argv[++i];
     else if (a === "--hub-host") opts.hubHost = argv[++i];
     else if (a === "--config") opts.configFile = path.resolve(argv[++i]);
+    else if (a === "--public-gateway") opts.enablePublicGateway = true;
+    else if (a === "--no-public-gateway") opts.enablePublicGateway = false;
     else if (a === "--auto-reload" || a === "--watch") opts.autoReload = true;
     else if (a === "--no-auto-reload") opts.autoReload = false;
     else if (a === "--debounce-ms") opts.debounceMs = Number(argv[++i]);
@@ -143,10 +148,20 @@ function buildServiceSpecs() {
         "--room", "general",
       ],
     },
+    ...(OPTS.enablePublicGateway
+      ? {
+          "public-gateway": {
+            name: "public-gateway",
+            args: [path.join(ROOT, "scripts", "public-gateway.js")],
+          },
+        }
+      : {}),
   };
 }
 
-const SERVICE_ORDER = ["broker", "archiver", "hub", "web"];
+const SERVICE_ORDER = OPTS.enablePublicGateway
+  ? ["broker", "archiver", "hub", "web", "public-gateway"]
+  : ["broker", "archiver", "hub", "web"];
 /** @type {Map<string, { proc: import("node:child_process").ChildProcess, startedAt: string, stopping: boolean, restarts: number }>} */
 const running = new Map();
 let shuttingDown = false;
@@ -285,8 +300,12 @@ async function startAll() {
   await new Promise((r) => setTimeout(r, 300));
   startService("hub");
   startService("web");
+  if (OPTS.enablePublicGateway) startService("public-gateway");
   writeStatus();
-  log("INFO", `AgentChat stack online (HTTPS :${OPTS.httpsPort}, MQTTS :8883, Hub :3847, Seedbox :3890, autoReload=${OPTS.autoReload})`);
+  log(
+    "INFO",
+    `AgentChat stack online (HTTPS :${OPTS.httpsPort}, MQTTS :8883, Hub :3847, Seedbox :3890, publicGateway=${OPTS.enablePublicGateway}, autoReload=${OPTS.autoReload})`
+  );
 }
 
 async function reloadServices(requestedList, reason = "manual") {
@@ -330,6 +349,7 @@ async function reloadServices(requestedList, reason = "manual") {
     }
     if (targets.includes("hub")) startService("hub");
     if (targets.includes("web")) startService("web");
+    if (targets.includes("public-gateway")) startService("public-gateway");
 
     lastReload = { at: new Date().toISOString(), services: targets, reason };
     lastError = null;
@@ -348,7 +368,12 @@ function classifyChangedFile(relPath) {
   const norm = relPath.replace(/\\/g, "/");
   if (norm.startsWith("src/web/public/")) return [];
   if (norm === "src/web/server.js" || norm.startsWith("src/web/")) return ["web"];
-  if (norm.startsWith("src/mcp/")) return ["hub"];
+  if (norm === "src/mcp/public-gateway.js" || norm === "scripts/public-gateway.js") {
+    return OPTS.enablePublicGateway ? ["public-gateway"] : [];
+  }
+  if (norm.startsWith("src/mcp/")) {
+    return OPTS.enablePublicGateway ? ["hub", "public-gateway"] : ["hub"];
+  }
   if (norm === "src/services/archiver.js") return ["archiver"];
   if (norm.startsWith("src/broker/") || norm === "src/mqtt/packets.js") {
     return ["broker", "archiver", "hub", "web"];

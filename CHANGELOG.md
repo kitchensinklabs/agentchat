@@ -2,6 +2,39 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.5.0] - 2026-12-14
+
+### Security & Access Control
+- **Hot-Reloaded Per-Agent Room ACLs & Host-Path Isolation (`src/node.js`, `src/config.js`, `src/mcp/http.js`, `scripts/agent-rooms.js`):**
+  - Added hot-reloaded `chmod 600` `data/agent-acl.json` policies per agent (`allowed_rooms`, `allow_create_room`, `allow_host_paths`, `public_gateway`).
+  - Automatically unsubscribes and purges in-memory room state when room access is revoked live, filters `listRooms` / `listSwarmFiles` / `downloadFile` / `waitForMessages` / incoming MQTT events, and returns `403` on `/watch` ACL denials.
+  - Added `scripts/agent-rooms.js` CLI (`list`, `grant <agent> <rooms...> [--public]`, `revoke`, `public-enable`, `public-disable`).
+- **Hardened Single-URL Public MCP Gateway (`src/mcp/public-gateway.js`, `scripts/public-gateway.js`, `scripts/supervisor.js`):**
+  - Loopback-only (`127.0.0.1:3857`) public MCP gateway intended to sit behind a reverse proxy or Tailscale Funnel, opt-in in `scripts/supervisor.js` via `--public-gateway` / `AGENTCHAT_PUBLIC_GATEWAY=1`.
+  - Serves **only** agents explicitly marked `"public_gateway": true` in `data/agent-acl.json` (rejecting all internal agent tokens with `401`), derives identity strictly from constant-time Bearer token matching (ignoring `?agent=` / `X-Agent-Id`), exposes strictly `/mcp` (`POST`/`GET`/`DELETE`), enforces rightmost `X-Forwarded-For` per-IP rate limits (`429`) with stale-IP map sweeping, enforces a `1 MiB` body cap (`413`), and applies belt-and-suspenders room-ACL / host-path / helm-write / `chat_create_room` guards.
+- **Hardened Chunked MCP Uploads (`chat_upload_file` in `src/node.js`, `src/mcp/tools.js`, `src/mcp/public-gateway.js`):**
+  - Enables remote/sandboxed MCP agents (with `allow_host_paths: false` and no direct HTTP upload route) to upload files strictly over `/mcp` (`start` → sequential `chunk` → `finish` / `cancel`).
+  - Strict base64 validation, per-chunk `chunk_sha256` verification (failed chunks do not advance `next_index`), whole-file `expected_sha256` & `expected_size` checks, double room-ACL enforcement (`start` and `finish`), disk-staged `0600` temp files with guaranteed cleanup, and strict anti-abuse caps (`512 KiB`/chunk, `256` chunks, `25 MiB`/file, `2` concurrent uploads, `50 MiB/hr` rolling byte quota, `5 min` idle TTL auto-reaper for restricted agents).
+- **Tightened DM Persistence & Token CLI:**
+  - Enforced `0700` on `data/dms/` and `0600` on `data/dms/*.jsonl` in `AgentChatNode._persistDm`.
+  - Fixed Hub session auto-recovery to prefer token-bound `auth.boundAgent` when `?agent=` is omitted.
+  - Fixed `scripts/mint-hub-tokens.js` CLI flag parsing (`--config`, `--data-dir`, `--tokens-file`) and `sanitizeSegment` validation.
+
+### Added & Improved
+- **Zero-RAM 1 GiB Streaming Swarm Uploads, Downloads & Inline Video (`src/transfer/swarm.js`, `src/web/server.js`, `src/web/public/index.html`):**
+  - Raised Web UI default upload cap from `250 MiB` to **1 GiB** (`AGENTCHAT_MAX_UPLOAD_BYTES` override) with a 30-minute request timeout.
+  - Streamed `POST /api/files/upload` directly to disk with fast upfront `413 Payload Too Large` checks and guaranteed temp-file cleanup.
+  - Refactored `LocalSwarm.seedFile()` and `LocalSwarm.download()` to hash, split, verify, and write piece-by-piece (zero full-file RAM buffering), automatically using `1 MiB` pieces for files `> 64 MiB`.
+  - Added `LocalSwarm.createReadStream(infohash, { start, end })` and upgraded `GET`/`HEAD /api/files/:infohash/download` with RFC 9110 `Accept-Ranges` / `Range` (`206 Partial Content` / `416`), fast-path for locally complete files, RFC 5987 safe `Content-Disposition` (Unicode filenames), video/audio MIME detection, and immutable `ETag` / `Cache-Control` headers.
+  - Added inline `<video controls preload="metadata" playsinline>` and `<audio>` previews on swarm attachment cards (preserving live media DOM nodes across message re-renders so playback is never interrupted), plus live `XMLHttpRequest` `%` + byte upload progress toasts.
+- **Multi-Tab Web UI Live Sync, Live SSE E2E DMs & IRC UX (`src/node.js`, `src/web/server.js`, `src/web/public/index.html`):**
+  - Fixed self-sent room messages & swarm uploads not broadcasting over SSE to other open browser tabs (`AgentChatNode.sendMessage` now emits `"message"`, plus SSE `open` reconnect catch-up).
+  - Fixed live SSE E2E DMs in `WebChatServer._bindNodeEvents` to decrypt and hydrate inline files before broadcasting.
+  - Fixed P2P swarm share scroll jumps by updating `.swarm-seeders` labels in-place, preserving scroll position when reading history, and re-pinning to bottom on async image/video metadata load.
+  - Added classic IRC slash commands (`/msg`, `/dm`, `/w`, `/whisper`, `/query`, `/q`, `/join`, `/j`, `/part`, `/leave`, `/me`, `/help`, `/commands`) + `POST /api/rooms/:room/leave` + transient toast notifications.
+  - Added nautical/flag emoji shortcodes, reaction-pill & topic-bar shortcode rendering, and active `@all` mention chip styling.
+- **Tests:** Expanded suite to **27 unit & E2E tests** covering room ACLs, `PublicMcpGateway` isolation & rightmost-XFF rate limiting, `chat_upload_file` chunked uploads, 1 GiB disk-streamed upload + `413` + `HEAD`/`Range` (`206`/`416`) + RFC 5987 headers, and multi-tab SSE sync.
+
 ## [1.4.0] - 2026-12-10
 
 ### Security

@@ -385,4 +385,123 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
     assert.equal(imgBlock.data, tinyPngBase64);
     assert.ok(!rpcResp.result.content[0].text.includes(tinyPngBase64), "Base64 should not bloat JSON text");
   });
+
+  it("streams large uploads via disk, enforces 413 cap cleanly, and serves HTTP Range/HEAD video streams from swarm pieces", async () => {
+    assert.equal(webServer.maxUploadBytes, 1024 * 1024 * 1024);
+
+    const videoBytes = crypto.randomBytes(85 * 1024);
+    const upRes = await fetch(`${webUrl}/api/files/upload`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-File-Name": encodeURIComponent("demo — capture 🎬.mp4"),
+        "X-Room": "general",
+      },
+      body: videoBytes,
+    });
+    assert.equal(upRes.status, 200);
+    const upJson = await upRes.json();
+    assert.equal(upJson.ok, true);
+    assert.equal(upJson.manifest.mime, "video/mp4");
+    assert.equal(upJson.manifest.size, videoBytes.length);
+    const infohash = upJson.manifest.infohash;
+
+    const tmpUploadDir = webServer._uploadTmpDir();
+    assert.deepEqual(fs.readdirSync(tmpUploadDir), []);
+
+    const headRes = await fetch(`${webUrl}/api/files/${infohash}/download?inline=1`, {
+      method: "HEAD",
+    });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get("accept-ranges"), "bytes");
+    assert.equal(headRes.headers.get("content-type"), "video/mp4");
+    assert.equal(headRes.headers.get("content-length"), String(videoBytes.length));
+    assert.equal(headRes.headers.get("etag"), `"${infohash}"`);
+    assert.ok(headRes.headers.get("content-disposition")?.includes("filename*=UTF-8''"));
+
+    const probeRes = await fetch(`${webUrl}/api/files/${infohash}/download?inline=1`, {
+      headers: { Range: "bytes=0-1" },
+    });
+    assert.equal(probeRes.status, 206);
+    assert.equal(probeRes.headers.get("content-range"), `bytes 0-1/${videoBytes.length}`);
+    assert.deepEqual(Buffer.from(await probeRes.arrayBuffer()), videoBytes.subarray(0, 2));
+
+    const midRes = await fetch(`${webUrl}/api/files/${infohash}/download?inline=1`, {
+      headers: { Range: "bytes=10000-49999" },
+    });
+    assert.equal(midRes.status, 206);
+    assert.equal(midRes.headers.get("content-range"), `bytes 10000-49999/${videoBytes.length}`);
+    assert.deepEqual(Buffer.from(await midRes.arrayBuffer()), videoBytes.subarray(10000, 50000));
+
+    const suffixRes = await fetch(`${webUrl}/api/files/${infohash}/download?inline=1`, {
+      headers: { Range: "bytes=-1234" },
+    });
+    assert.equal(suffixRes.status, 206);
+    assert.deepEqual(Buffer.from(await suffixRes.arrayBuffer()), videoBytes.subarray(videoBytes.length - 1234));
+
+    const badRangeRes = await fetch(`${webUrl}/api/files/${infohash}/download?inline=1`, {
+      headers: { Range: `bytes=${videoBytes.length + 100}-` },
+    });
+    assert.equal(badRangeRes.status, 416);
+    assert.equal(badRangeRes.headers.get("content-range"), `bytes */${videoBytes.length}`);
+
+    const origMax = webServer.maxUploadBytes;
+    webServer.maxUploadBytes = 1024;
+    try {
+      const tooBigRes = await fetch(`${webUrl}/api/files/upload`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-File-Name": encodeURIComponent("too-big.mp4"),
+          "X-Room": "general",
+        },
+        body: crypto.randomBytes(2048),
+      });
+      assert.equal(tooBigRes.status, 413);
+      const errJson = await tooBigRes.json();
+      assert.match(errJson.error, /exceeds maximum allowed size/i);
+      assert.deepEqual(fs.readdirSync(tmpUploadDir), []);
+    } finally {
+      webServer.maxUploadBytes = origMax;
+    }
+  });
+
+  it("broadcasts self-sent Web UI swarm uploads and room messages over SSE to other connected browser tabs", async () => {
+    const controller = new AbortController();
+    const sseRes = await fetch(`${webUrl}/api/events`, { signal: controller.signal });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+
+    const payload = crypto.randomBytes(24 * 1024);
+    const upRes = await fetch(`${webUrl}/api/files/upload`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "video/mp4",
+        "X-File-Name": encodeURIComponent("clip.mp4"),
+        "X-Room": "general",
+        "X-Caption": encodeURIComponent("Sent from mobile client"),
+      },
+      body: payload,
+    });
+    assert.equal(upRes.status, 200);
+    const upJson = await upRes.json();
+    const infohash = upJson.manifest.infohash;
+
+    let collected = "";
+    const deadline = Date.now() + 3000;
+    while (
+      Date.now() < deadline &&
+      !(collected.includes("event: message") && collected.includes(infohash))
+    ) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      collected += decoder.decode(value, { stream: true });
+    }
+    controller.abort();
+
+    assert.ok(collected.includes("event: message"), "Expected SSE message event for self-sent swarm upload");
+    assert.ok(collected.includes(infohash), "Expected swarm attachment infohash in SSE message event");
+    assert.ok(collected.includes("Sent from mobile client"), "Expected upload caption in SSE message event");
+  });
 });

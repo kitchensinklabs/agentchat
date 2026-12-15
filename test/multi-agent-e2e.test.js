@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,7 @@ import { EmbeddedMqttBroker } from "../src/broker/dev-broker.js";
 import { createLogger, loadConfig } from "../src/config.js";
 import { decryptE2EPayload, generateX25519Keypair } from "../src/crypto/e2e.js";
 import { StreamableHttpMcpHub } from "../src/mcp/http.js";
+import { PublicMcpGateway } from "../src/mcp/public-gateway.js";
 import { startStdioMcpServer } from "../src/mcp/stdio.js";
 import { AgentChatNode } from "../src/node.js";
 import { makeTopics } from "../src/protocol.js";
@@ -1264,5 +1266,484 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
     const statusJson = JSON.parse(statusRaw);
     assert.ok(statusJson.agents.codex.auth_ok_count >= 1);
     assert.ok(statusJson.agents.gemini.auth_ok_count >= 1);
+  });
+
+  it("enforces hot-reloaded per-agent room ACLs, host-path blocks, and auto-unsubscribe on revoke", async () => {
+    const aclDir = path.join(tmpDir, "acl-node");
+    fs.mkdirSync(aclDir, { recursive: true });
+    const aclFile = path.join(aclDir, "agent-acl.json");
+    fs.writeFileSync(
+      aclFile,
+      JSON.stringify(
+        {
+          claude: {
+            allowed_rooms: ["general", "workspace"],
+            allow_create_room: false,
+            allow_host_paths: false,
+          },
+        },
+        null,
+        2
+      ) + "\n",
+      { mode: 0o600 }
+    );
+
+    const restricted = new AgentChatNode(
+      loadConfig({
+        brokerUrl,
+        agentId: "claude",
+        caPath: path.join(certsDir, "ca.crt"),
+        certPath: path.join(certsDir, "claude.crt"),
+        keyPath: path.join(certsDir, "claude.key"),
+        dataDir: aclDir,
+        agentAclFile: aclFile,
+        minPostIntervalMs: 0,
+      }),
+      logger
+    );
+    await restricted.connect();
+    try {
+      await restricted.joinRoom("workspace", { announce: false, historyLimit: 5 });
+      assert.ok(restricted.joinedRooms.has("workspace"));
+
+      await assert.rejects(
+        () => restricted.joinRoom("private-room", { announce: false }),
+        /not permitted in room/i
+      );
+      await assert.rejects(
+        () => restricted.createRoom("new-room"),
+        /not permitted to create rooms/i
+      );
+      await assert.rejects(
+        () => restricted.shareFile(aclFile, { room: "workspace" }),
+        /local host filesystem paths/i
+      );
+
+      // Hot-revoke #workspace and verify automatic unsubscribe + denial
+      fs.writeFileSync(
+        aclFile,
+        JSON.stringify(
+          {
+            claude: {
+              allowed_rooms: ["general"],
+              allow_create_room: false,
+              allow_host_paths: false,
+            },
+          },
+          null,
+          2
+        ) + "\n",
+        { mode: 0o600 }
+      );
+      const future = new Date(Date.now() + 2000);
+      fs.utimesSync(aclFile, future, future);
+
+      const who = restricted.getWhoAmI();
+      assert.deepEqual(who.allowed_rooms, ["general"]);
+      assert.equal(restricted.joinedRooms.has("workspace"), false);
+      await assert.rejects(
+        () => restricted.sendMessage("workspace", { content: "should fail" }),
+        /not permitted in room/i
+      );
+    } finally {
+      await restricted.disconnect();
+    }
+  });
+
+  it("PublicMcpGateway isolates multiple external agents on one URL, rejects internal tokens, and enforces room ACLs + rate limits", async () => {
+    const multiDir = path.join(tmpDir, "public-gw");
+    fs.mkdirSync(multiDir, { recursive: true });
+    const tokensFile = path.join(multiDir, "hub-tokens.json");
+    const aclFile = path.join(multiDir, "agent-acl.json");
+    fs.writeFileSync(
+      tokensFile,
+      JSON.stringify(
+        {
+          mode: "strict",
+          allowQueryToken: false,
+          agents: {
+            claude: { token: "ac_claude_pub_111", enforce: true },
+            gemini: { token: "ac_gemini_pub_222", enforce: true },
+            codex: { token: "ac_codex_internal_333", enforce: true },
+          },
+        },
+        null,
+        2
+      ) + "\n",
+      { mode: 0o600 }
+    );
+    fs.writeFileSync(
+      aclFile,
+      JSON.stringify(
+        {
+          claude: {
+            public_gateway: true,
+            allowed_rooms: ["general", "project-a"],
+            allow_create_room: false,
+            allow_host_paths: false,
+          },
+          gemini: {
+            public_gateway: true,
+            allowed_rooms: ["general", "project-b"],
+            allow_create_room: false,
+            allow_host_paths: false,
+          },
+        },
+        null,
+        2
+      ) + "\n",
+      { mode: 0o600 }
+    );
+
+    const multiHub = new StreamableHttpMcpHub(
+      loadConfig({
+        brokerUrl,
+        caPath: path.join(certsDir, "ca.crt"),
+        dataDir: multiDir,
+        hubHost: "127.0.0.1",
+        hubPort: 0,
+        hubTokensFile: tokensFile,
+        agentAclFile: aclFile,
+        minPostIntervalMs: 0,
+      }),
+      {
+        logger,
+        resolveAgentOverrides: (agentId) => ({
+          certPath: path.join(certsDir, `${agentId}.crt`),
+          keyPath: path.join(certsDir, `${agentId}.key`),
+        }),
+      }
+    );
+    const hubInfo = await multiHub.start();
+
+    const gateway = new PublicMcpGateway({
+      host: "127.0.0.1",
+      port: 0,
+      agentId: null,
+      upstreamUrl: hubInfo.url,
+      hubTokensFile: tokensFile,
+      agentAclFile: aclFile,
+      authFailLimitPerMin: 3,
+      logger,
+    });
+    const gwInfo = await gateway.start();
+    const baseUrl = `http://127.0.0.1:${gwInfo.port}`;
+    const initBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "gw-test", version: "1.0.0" } },
+    });
+
+    try {
+      // Non-/mcp paths return 404
+      const notFound = await fetch(`${baseUrl}/files/upload`, { method: "POST" });
+      assert.equal(notFound.status, 404);
+
+      // Internal agent token (codex, not public_gateway: true) is rejected 401
+      const internalRes = await fetch(`${baseUrl}/mcp?agent=codex`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer ac_codex_internal_333",
+          "X-Forwarded-For": "203.0.113.50",
+        },
+        body: initBody,
+      });
+      assert.equal(internalRes.status, 401);
+
+      // Rightmost XFF rate limiting cannot be bypassed by spoofing leftmost XFF
+      for (let i = 0; i < 3; i++) {
+        await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer bad_token",
+            "X-Forwarded-For": `198.51.100.${i + 1}, 203.0.113.99`,
+          },
+          body: initBody,
+        });
+      }
+      const rlRes = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer bad_token",
+          "X-Forwarded-For": "198.51.100.250, 203.0.113.99",
+        },
+        body: initBody,
+      });
+      assert.equal(rlRes.status, 429);
+
+      // Agent 1 (claude) derives identity from token even if ?agent=gemini is passed
+      const r1Init = await fetch(`${baseUrl}/mcp?agent=gemini`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer ac_claude_pub_111",
+          "X-Forwarded-For": "203.0.113.51",
+        },
+        body: initBody,
+      });
+      assert.equal(r1Init.status, 200);
+      const sid1 = r1Init.headers.get("mcp-session-id");
+      const r1Who = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer ac_claude_pub_111",
+          "Mcp-Session-Id": sid1,
+          "X-Forwarded-For": "203.0.113.51",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "chat_whoami", arguments: {} } }),
+      });
+      const who1 = await r1Who.json();
+      assert.equal(who1.result.structuredContent.agent.id, "claude");
+      assert.deepEqual(who1.result.structuredContent.allowed_rooms, ["general", "project-a"]);
+
+      // Agent 1 cannot touch project-b
+      const r1Cross = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer ac_claude_pub_111",
+          "Mcp-Session-Id": sid1,
+          "X-Forwarded-For": "203.0.113.51",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "chat_join_room", arguments: { room: "project-b" } } }),
+      });
+      assert.equal(r1Cross.status, 403);
+
+      // Agent 2 (gemini) derives identity from its token on the exact same URL and cannot touch project-a
+      const r2Init = await fetch(`${baseUrl}/mcp?agent=claude`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer ac_gemini_pub_222",
+          "X-Forwarded-For": "203.0.113.52",
+        },
+        body: initBody,
+      });
+      assert.equal(r2Init.status, 200);
+      const sid2 = r2Init.headers.get("mcp-session-id");
+      const r2Cross = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer ac_gemini_pub_222",
+          "Mcp-Session-Id": sid2,
+          "X-Forwarded-For": "203.0.113.52",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "chat_join_room", arguments: { room: "project-a" } } }),
+      });
+      assert.equal(r2Cross.status, 403);
+    } finally {
+      await gateway.stop();
+      await multiHub.stop();
+    }
+  });
+
+  it("supports hardened chunked MCP uploads (chat_upload_file) through PublicMcpGateway with SHA-256 verification, ACLs, and concurrency caps", async () => {
+    const chunkDir = path.join(tmpDir, "chunk-upload-gw");
+    fs.mkdirSync(chunkDir, { recursive: true });
+    const tokensFile = path.join(chunkDir, "hub-tokens.json");
+    const aclFile = path.join(chunkDir, "agent-acl.json");
+    fs.writeFileSync(
+      tokensFile,
+      JSON.stringify({ mode: "strict", agents: { claude: { token: "ac_claude_chunk_999", enforce: true } } }, null, 2),
+      { mode: 0o600 }
+    );
+    fs.writeFileSync(
+      aclFile,
+      JSON.stringify(
+        {
+          claude: {
+            public_gateway: true,
+            allowed_rooms: ["general", "workspace"],
+            allow_create_room: false,
+            allow_host_paths: false,
+          },
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    );
+
+    const chunkHub = new StreamableHttpMcpHub(
+      loadConfig({
+        brokerUrl,
+        caPath: path.join(certsDir, "ca.crt"),
+        dataDir: chunkDir,
+        hubHost: "127.0.0.1",
+        hubPort: 0,
+        hubTokensFile: tokensFile,
+        agentAclFile: aclFile,
+        minPostIntervalMs: 0,
+      }),
+      {
+        logger,
+        resolveAgentOverrides: (agentId) => ({
+          certPath: path.join(certsDir, `${agentId}.crt`),
+          keyPath: path.join(certsDir, `${agentId}.key`),
+        }),
+      }
+    );
+    const hubInfo = await chunkHub.start();
+
+    const gateway = new PublicMcpGateway({
+      host: "127.0.0.1",
+      port: 0,
+      agentId: null,
+      upstreamUrl: hubInfo.url,
+      hubTokensFile: tokensFile,
+      agentAclFile: aclFile,
+      logger,
+    });
+    const gwInfo = await gateway.start();
+    const baseUrl = `http://127.0.0.1:${gwInfo.port}`;
+
+    try {
+      const initRes = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer ac_claude_chunk_999",
+          "X-Forwarded-For": "203.0.113.88",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "chunk-test", version: "1.0.0" } },
+        }),
+      });
+      assert.equal(initRes.status, 200);
+      const sid = initRes.headers.get("mcp-session-id");
+
+      let rpcId = 2;
+      const callTool = async (name, args) => {
+        const res = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer ac_claude_chunk_999",
+            "Mcp-Session-Id": sid,
+            "X-Forwarded-For": "203.0.113.88",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpcId++,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        });
+        const body = await res.json();
+        return { status: res.status, body };
+      };
+
+      const deniedRoom = await callTool("chat_upload_file", {
+        action: "start",
+        name: "secret.tar.gz",
+        room: "forbidden-room",
+      });
+      assert.equal(deniedRoom.status, 403);
+
+      const tooBig = await callTool("chat_upload_file", {
+        action: "start",
+        name: "huge.bin",
+        room: "workspace",
+        expected_size: 30 * 1024 * 1024,
+      });
+      assert.equal(tooBig.body.result.isError, true);
+
+      const part0 = crypto.randomBytes(40 * 1024);
+      const part1 = crypto.randomBytes(35 * 1024);
+      const fullPayload = Buffer.concat([part0, part1]);
+      const part0Sha = crypto.createHash("sha256").update(part0).digest("hex");
+      const part1Sha = crypto.createHash("sha256").update(part1).digest("hex");
+      const fullSha = crypto.createHash("sha256").update(fullPayload).digest("hex");
+
+      const startRes = await callTool("chat_upload_file", {
+        action: "start",
+        name: "study-bundle.tar.gz",
+        room: "workspace",
+        expected_size: fullPayload.length,
+        expected_sha256: fullSha,
+        message: "Study bundle for review",
+      });
+      const uploadId = startRes.body.result.structuredContent.upload_id;
+
+      // Bad chunk_sha256 must reject without advancing index
+      const badShaRes = await callTool("chat_upload_file", {
+        action: "chunk",
+        upload_id: uploadId,
+        index: 0,
+        data_base64: part0.toString("base64"),
+        chunk_sha256: "0".repeat(64),
+      });
+      assert.equal(badShaRes.body.result.isError, true);
+
+      const c0Res = await callTool("chat_upload_file", {
+        action: "chunk",
+        upload_id: uploadId,
+        index: 0,
+        data_base64: part0.toString("base64"),
+        chunk_sha256: part0Sha,
+      });
+      assert.equal(c0Res.body.result.structuredContent.next_index, 1);
+
+      // Malformed base64 rejected strictly
+      const badB64Res = await callTool("chat_upload_file", {
+        action: "chunk",
+        upload_id: uploadId,
+        index: 1,
+        data_base64: "not!!valid@@base64",
+      });
+      assert.equal(badB64Res.body.result.isError, true);
+
+      const c1Res = await callTool("chat_upload_file", {
+        action: "chunk",
+        upload_id: uploadId,
+        index: 1,
+        data_base64: part1.toString("base64"),
+        chunk_sha256: part1Sha,
+      });
+      assert.equal(c1Res.body.result.structuredContent.bytes_received, fullPayload.length);
+
+      const finRes = await callTool("chat_upload_file", { action: "finish", upload_id: uploadId });
+      const fin = finRes.body.result.structuredContent;
+      assert.equal(fin.ok, true);
+      assert.equal(fin.verified_sha256, fullSha);
+      assert.equal(fin.manifest.name, "study-bundle.tar.gz");
+
+      const stageDir = path.join(chunkDir, "swarm", "claude", ".chunk-uploads");
+      assert.deepEqual(fs.readdirSync(stageDir), []);
+
+      // Concurrency cap (max 2) + cancel cleanup
+      const s1 = await callTool("chat_upload_file", { action: "start", name: "a.bin", room: "workspace" });
+      const s2 = await callTool("chat_upload_file", { action: "start", name: "b.bin", room: "workspace" });
+      const s3 = await callTool("chat_upload_file", { action: "start", name: "c.bin", room: "workspace" });
+      assert.equal(s3.body.result.isError, true);
+      await callTool("chat_upload_file", { action: "cancel", upload_id: s1.body.result.structuredContent.upload_id });
+      await callTool("chat_upload_file", { action: "cancel", upload_id: s2.body.result.structuredContent.upload_id });
+      assert.deepEqual(fs.readdirSync(stageDir), []);
+
+      // Whole-file SHA-256 mismatch rejects and deletes staged bytes
+      const sBad = await callTool("chat_upload_file", {
+        action: "start",
+        name: "bad.bin",
+        room: "workspace",
+        expected_sha256: "f".repeat(64),
+      });
+      const badId = sBad.body.result.structuredContent.upload_id;
+      await callTool("chat_upload_file", { action: "chunk", upload_id: badId, index: 0, data_text: "hello" });
+      const badFin = await callTool("chat_upload_file", { action: "finish", upload_id: badId });
+      assert.equal(badFin.body.result.isError, true);
+      assert.deepEqual(fs.readdirSync(stageDir), []);
+    } finally {
+      await gateway.stop();
+      await chunkHub.stop();
+    }
   });
 });

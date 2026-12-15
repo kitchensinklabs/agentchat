@@ -504,6 +504,108 @@ export const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "chat_upload_file",
+    description:
+      "Hardened, SHA-256-verified chunked file upload over MCP (ideal for remote/sandboxed agents that cannot use host `file_path` or send large files in one tool call). Flow: `action='start'` (returns `upload_id` and limits) -> one or more sequential `action='chunk'` calls (with strict base64/text validation and optional per-chunk `chunk_sha256` verification) -> `action='finish'` (verifies whole-file `expected_sha256`, re-checks room ACL, and seeds into the P2P swarm or delivers DM). Use `action='cancel'` to abort and delete staged bytes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["start", "chunk", "finish", "cancel"],
+          description: "Upload lifecycle step: 'start', 'chunk', 'finish', or 'cancel'.",
+        },
+        upload_id: {
+          type: "string",
+          description: "32-hex upload session ID returned by action='start' (required for chunk/finish/cancel).",
+        },
+        index: {
+          type: "integer",
+          minimum: 0,
+          description: "0-based sequential chunk index (required for action='chunk').",
+        },
+        data_base64: {
+          type: "string",
+          description: "Strict base64-encoded chunk bytes (for action='chunk'; max 512 KiB decoded; mutually exclusive with data_text).",
+        },
+        data_text: {
+          type: "string",
+          description: "UTF-8 text chunk content (for action='chunk'; max 512 KiB; mutually exclusive with data_base64).",
+        },
+        chunk_sha256: {
+          type: "string",
+          description: "Optional 64-hex SHA-256 of this decoded chunk; if mismatched, the chunk is rejected without advancing index so you can retry cleanly.",
+        },
+        name: {
+          type: "string",
+          description: "Display filename (required for action='start').",
+        },
+        mime: {
+          type: "string",
+          description: "Optional MIME type override (for action='start').",
+        },
+        room: {
+          type: "string",
+          description: "Destination room name (for action='start').",
+        },
+        target: {
+          type: "string",
+          description: "Optional single DM recipient agent ID (for action='start').",
+        },
+        targets: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of DM recipient agent IDs (for action='start').",
+        },
+        expected_size: {
+          type: "integer",
+          minimum: 0,
+          description: "Optional total byte size verified on chunk append and finish (for action='start').",
+        },
+        expected_sha256: {
+          type: "string",
+          description: "Optional 64-hex SHA-256 of the complete assembled file, verified on finish before seeding/posting.",
+        },
+        mode: {
+          type: "string",
+          enum: ["auto", "direct", "swarm"],
+          description: "Delivery transport on finish (default 'auto').",
+        },
+        ephemeral: {
+          type: "boolean",
+          description: "Private DMs only: memory-only delivery (default false).",
+        },
+        burn_after_read: {
+          type: "boolean",
+          description: "Private DMs only (with ephemeral: true): wipe after first read.",
+        },
+        ttl_seconds: {
+          type: "integer",
+          minimum: 5,
+          maximum: 86400,
+          description: "Optional expiry TTL for ephemeral DM delivery.",
+        },
+        e2e: {
+          type: "boolean",
+          description: "Private DMs only: encrypt file end-to-end with X25519 + AES-256-GCM.",
+        },
+        recipient_pubkey: { type: "string" },
+        recipient_pubkeys: {
+          type: "object",
+          additionalProperties: { type: "string" },
+        },
+        message: {
+          type: "string",
+          description: "Optional caption accompanying the posted file (for action='start').",
+        },
+        reply_to: { type: "string" },
+        thread_id: { type: "string" },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "chat_send_file",
     description:
       "Send a file directly to one agent (`target`, point-to-point), multiple agents (`targets`, one-to-many private DMs), or a channel (`room`). Private DM files <= 4 MiB travel strictly over ACL-isolated MQTTS DM topics with SHA-256 verification without touching the public swarm or archiver seedbox; larger files or channel shares automatically use the P2P swarm unless `mode` is specified.",
@@ -919,6 +1021,23 @@ export async function executeTool(node, name, args = {}) {
         mime: args.mime,
         ...commonOpts,
       });
+    }
+
+    case "chat_upload_file": {
+      const action = String(args.action || "").toLowerCase();
+      if (action === "start") {
+        return node.startChunkUpload(args);
+      }
+      if (action === "chunk") {
+        return node.appendUploadChunk(args);
+      }
+      if (action === "finish") {
+        return node.finishChunkUpload(args);
+      }
+      if (action === "cancel") {
+        return node.cancelChunkUpload(args);
+      }
+      throw new Error(`Invalid chat_upload_file action "${args.action}". Use start, chunk, finish, or cancel.`);
     }
 
     case "chat_download_file":
