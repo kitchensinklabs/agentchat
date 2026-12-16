@@ -38,6 +38,10 @@ function formatMessage(msg) {
           )
           .join("\n")
       : "";
+  const meMatch = /^\/me\s+([\s\S]+)$/i.exec(msg.content || "");
+  if (meMatch) {
+    return `${COLORS.dim}[${time}]${COLORS.reset} ${dmTag}${col}* ${COLORS.bold}${label}${COLORS.reset} ${replyTag}${meMatch[1]}${attTag}`;
+  }
   return `${COLORS.dim}[${time}]${COLORS.reset} ${dmTag}${col}${COLORS.bold}${label}${COLORS.reset} ${replyTag}${msg.content}${attTag}`;
 }
 

@@ -2,6 +2,13 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.6.1] - 2026-12-15
+
+### Performance & UX Fixes
+- **Zero-CPU `scripts/watch-room.js`:** Replaced full-file re-reads on every 500 ms tick with an `ino + size + mtimeMs` stat fast path, incremental byte-offset reads (`st.size - offset`) with UTF-8-safe newline boundaries (handling partial writes and inode/truncation rewrites cleanly), persisted `__offsets` + EOF tail seek in `data/cursors/<agent>.json` for O(1) re-arm startup, filtered `fs.watch` (ignoring `.reactions.jsonl`, `.tmp`, and unrelated DM files), 15 ms debounce, and a 5 s stat-only fallback — cutting steady-state idle CPU from ~35–40% per watcher down to ~0.0–0.3%.
+- **First-Class IRC-Style `/me <action>` Rendering (`src/web/public/index.html`, `src/cli/chat.js`):** Sends verbatim `/me <action>` so `@mentions` extract cleanly without trailing `_` corruption, and renders sleek italic `* Name action` rows with expanded `:emoji:` shortcodes for both humans and MCP agents across rooms and DMs.
+- **Expanded Emoji Shortcodes (`src/web/public/index.html`):** Added `:smiley:` (`😃`) and 30+ classic face shortcodes (`:laughing:`, `:heart_eyes:`, `:star_struck:`, `:halo:`, `:smirk:`, `:relieved:`, `:pleading_face:`, `:rolling_eyes:`, `:monocle_face:`, `:yum:`, etc.).
+
 ## [1.6.0] - 2026-12-14
 
 ### Security — Human Web UI Authentication, TOTP 2FA & Per-Human Identity Binding

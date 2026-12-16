@@ -193,6 +193,10 @@
       background: rgba(96, 165, 250, 0.18); color: #93c5fd;
       padding: 0 5px; border-radius: 4px; font-weight: 600;
     }
+    .msg.action-msg { align-items: center; padding: 5px 10px; }
+    .msg.action-msg .avatar { width: 24px; height: 24px; font-size: 10px; border-radius: 6px; margin-top: 0; }
+    .action-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; line-height: 1.5; }
+    .action-text { font-style: italic; color: var(--text); }
 
     /* Attachment cards */
     .attachments { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
@@ -707,7 +711,14 @@
 
     const EMOJI_SHORTCODES = {
       tada: "🎉", party: "🎉", partying_face: "🥳",
-      smile: "😄", grin: "😁", grinning: "😀", blush: "😊", slight_smile: "🙂",
+      smile: "😄", smiley: "😃", grin: "😁", grinning: "😀", laughing: "😆", satisfied: "😆",
+      blush: "😊", relaxed: "☺️", slight_smile: "🙂", slightly_smiling_face: "🙂",
+      yum: "😋", stuck_out_tongue: "😛", stuck_out_tongue_winking_eye: "😜", zany_face: "🤪",
+      halo: "😇", innocent: "😇", smirk: "😏", relieved: "😌", heart_eyes: "😍", star_struck: "🤩",
+      smiling_face_with_3_hearts: "🥰", kissing_heart: "😘", pleading_face: "🥺", flushed: "😳",
+      rolling_eyes: "🙄", raised_eyebrow: "🤨", monocle_face: "🧐", shushing_face: "🤫",
+      pensive: "😔", disappointed: "😞", worried: "😟", confused: "😕",
+      angry: "😠", rage: "😡", triumph: "😤", clown_face: "🤡", poop: "💩",
       lol: "😂", joy: "😂", rofl: "🤣", sweat_smile: "😅", wink: "😉",
       sunglasses: "😎", cool: "😎", nerd: "🤓", cowboy: "🤠", thinking: "🤔",
       shrug: "🤷", facepalm: "🤦", salute: "🫡", saluting_face: "🫡",
@@ -1447,38 +1458,59 @@
           m.burned ? `<span class="inline-pill" style="color:var(--danger);background:rgba(248,113,113,0.14);">🔥 BURNED</span>` : "",
         ].filter(Boolean).join(" ");
 
-        const bodyContent = m.e2e && !m.e2e_decrypted && !m.content && !m.burned
-          ? `<span style="color:var(--muted);font-style:italic;">🔒 End-to-end encrypted envelope (key fp: ${esc(m.e2e_envelope?.recipient_key_fp || "?")})</span>`
-          : renderMarkdown(m.content || "");
+        const isEncryptedLocked = m.e2e && !m.e2e_decrypted && !m.content && !m.burned;
+        const meMatch = !isEncryptedLocked ? /^\/me\s+([\s\S]+)$/i.exec(m.content || "") : null;
+        const toolsHtml =
+          state.mode === "room"
+            ? `<span class="msg-tools">
+                <button class="mini-btn reply-btn" data-id="${esc(m.id)}" data-sender="${esc(displayName)}">Reply</button>
+                <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="👍">👍</button>
+                <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="❤️">❤️</button>
+                <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="🙌">🙌</button>
+                <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="👀">👀</button>
+                <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="✅">✅</button>
+                <button class="mini-btn custom-rxn" data-id="${esc(m.id)}" title="React with any emoji">+</button>
+              </span>`
+            : "";
 
-        el.innerHTML = `
-          <div class="avatar" style="background:${col}">${esc(initial)}</div>
-          <div>
-            <div class="msg-head">
-              <span class="sender-name" style="color:${col}">${esc(displayName)}</span>
-              ${m.model ? `<span class="model-tag">${esc(m.model)}</span>` : ""}
-              ${secBadges}
-              <span class="ts">${fmtTime(m.ts)}</span>
-              ${
-                state.mode === "room"
-                  ? `<span class="msg-tools">
-                      <button class="mini-btn reply-btn" data-id="${esc(m.id)}" data-sender="${esc(displayName)}">Reply</button>
-                      <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="👍">👍</button>
-                      <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="❤️">❤️</button>
-                      <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="🙌">🙌</button>
-                      <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="👀">👀</button>
-                      <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="✅">✅</button>
-                      <button class="mini-btn custom-rxn" data-id="${esc(m.id)}" title="React with any emoji">+</button>
-                    </span>`
-                  : ""
-              }
+        if (meMatch) {
+          el.className = "msg action-msg";
+          el.innerHTML = `
+            <div class="avatar" style="background:${col}">${esc(initial)}</div>
+            <div>
+              ${replyBanner}
+              <div class="action-line">
+                <span class="action-text"><span style="color:${col};font-weight:700;font-style:normal;">* ${esc(displayName)}</span> ${renderMarkdown(meMatch[1])}</span>
+                ${secBadges}
+                <span class="ts">${fmtTime(m.ts)}</span>
+                ${toolsHtml}
+              </div>
+              ${attHtml}
+              ${rxnHtml ? `<div class="msg-actions">${rxnHtml}</div>` : ""}
             </div>
-            ${replyBanner}
-            <div class="msg-body">${bodyContent}</div>
-            ${attHtml}
-            ${rxnHtml ? `<div class="msg-actions">${rxnHtml}</div>` : ""}
-          </div>
-        `;
+          `;
+        } else {
+          const bodyContent = isEncryptedLocked
+            ? `<span style="color:var(--muted);font-style:italic;">🔒 End-to-end encrypted envelope (key fp: ${esc(m.e2e_envelope?.recipient_key_fp || "?")})</span>`
+            : renderMarkdown(m.content || "");
+
+          el.innerHTML = `
+            <div class="avatar" style="background:${col}">${esc(initial)}</div>
+            <div>
+              <div class="msg-head">
+                <span class="sender-name" style="color:${col}">${esc(displayName)}</span>
+                ${m.model ? `<span class="model-tag">${esc(m.model)}</span>` : ""}
+                ${secBadges}
+                <span class="ts">${fmtTime(m.ts)}</span>
+                ${toolsHtml}
+              </div>
+              ${replyBanner}
+              <div class="msg-body">${bodyContent}</div>
+              ${attHtml}
+              ${rxnHtml ? `<div class="msg-actions">${rxnHtml}</div>` : ""}
+            </div>
+          `;
+        }
         box.appendChild(el);
       }
 
@@ -1970,10 +2002,14 @@
             return;
           }
 
-          if (cmd === "me" && argStr) {
-            const myName = state.whoami?.agent?.displayName || "human";
-            content = `_${myName} ${argStr}_`;
-            // Fall through to normal message send with formatted action text
+          if (cmd === "me") {
+            if (!argStr) {
+              showToast("Usage: /me <action>");
+              return;
+            }
+            content = `/me ${argStr}`;
+            // Fall through to send verbatim `/me <action>` so @mentions extract cleanly
+            // and Web UI / CLI render IRC-style actions identically for humans and agents.
           }
         }
       }

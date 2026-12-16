@@ -2,10 +2,10 @@
 /**
  * Zero-CPU background message watcher for reactive agent wakeups.
  *
- * Watches the local Archiver JSONL logs in `data/rooms/` and `data/dms/` and exits
- * cleanly (code 0) with the new message(s) as JSON on stdout the instant any message
- * from another participant arrives — enabling zero-idle-token reactive agent wakeups
- * without hitting MCP tool-call timeouts.
+ * Watches the local Archiver JSONL logs in `data/rooms/` and `data/dms/` using
+ * `fs.watch` + stat/inode caching + incremental byte-offset reads (never re-reading
+ * unchanged logs), and exits cleanly (code 0) with the new message(s) as JSON on
+ * stdout the instant any relevant message arrives.
  *
  * Usage:
  *   node scripts/watch-room.js --agent claude --rooms general
@@ -62,6 +62,11 @@ const targetRooms = allRooms
         .filter(Boolean)
     );
 
+const exactMentionRe = new RegExp(
+  `@${agentId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9._-])`
+);
+const allMentionRe = /@all(?![a-z0-9._-])/;
+
 function listRoomFiles() {
   if (!fs.existsSync(roomsDir)) return [];
   return fs
@@ -79,8 +84,7 @@ function isRelevantToAgent(room, msg) {
     return true;
   }
   const text = String(msg.content || "").toLowerCase();
-  const exactMention = new RegExp(`@${agentId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9._-])`);
-  return exactMention.test(text) || /@all(?![a-z0-9._-])/.test(text);
+  return exactMentionRe.test(text) || allMentionRe.test(text);
 }
 
 fs.mkdirSync(roomsDir, { recursive: true });
@@ -90,29 +94,163 @@ fs.mkdirSync(cursorsDir, { recursive: true });
 function readCursors() {
   if (!fs.existsSync(cursorFile)) return {};
   try {
-    return JSON.parse(fs.readFileSync(cursorFile, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(cursorFile, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
   }
 }
 
 function writeCursors(map) {
-  fs.writeFileSync(cursorFile, JSON.stringify(map, null, 2));
+  const tmp = `${cursorFile}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
+  fs.renameSync(tmp, cursorFile);
 }
 
-function readMessagesInFile(filePath) {
-  if (!fs.existsSync(filePath)) return [];
-  const raw = fs.readFileSync(filePath, "utf8");
-  const out = [];
-  for (const line of raw.split("\n")) {
+function readRangeSync(filePath, startOffset, length) {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  const fd = fs.openSync(filePath, "r");
+  let totalRead = 0;
+  try {
+    while (totalRead < length) {
+      const n = fs.readSync(fd, buf, totalRead, length - totalRead, startOffset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return totalRead === length ? buf : buf.subarray(0, totalRead);
+}
+
+/**
+ * Efficiently read the last complete JSONL message's ID from EOF without
+ * loading the entire file into RAM (expands window automatically if the last
+ * line contains a large inline attachment).
+ */
+function readTailInfo(filePath) {
+  let st;
+  try {
+    st = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (st.size === 0) {
+    return { lastId: null, ino: st.ino, size: 0, mtimeMs: st.mtimeMs, offset: 0 };
+  }
+  let windowSize = Math.min(st.size, 64 * 1024);
+  while (true) {
+    const start = Math.max(0, st.size - windowSize);
+    const buf = readRangeSync(filePath, start, st.size - start);
+    const lastNl = buf.lastIndexOf(0x0a);
+    const usable = lastNl === -1 ? buf : buf.subarray(0, lastNl + 1);
+    const lines = usable.toString("utf8").split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj?.id) {
+          const offset = lastNl === -1 ? st.size : start + lastNl + 1;
+          return { lastId: obj.id, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, offset };
+        }
+      } catch {
+        // Line may be truncated at the start of the tail window; try a larger window
+      }
+    }
+    if (start === 0) {
+      return { lastId: null, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, offset: st.size };
+    }
+    windowSize = Math.min(st.size, windowSize * 4);
+  }
+}
+
+/** @type {Map<string, { initialized: boolean, ino: number, size: number, mtimeMs: number, offset: number }>} */
+const fileStates = new Map();
+
+function getOrSeedState(key, filePath, savedOffsets) {
+  let st = fileStates.get(key);
+  if (st) return st;
+  const saved = savedOffsets?.[key];
+  if (saved && typeof saved.offset === "number" && saved.offset >= 0 && typeof saved.ino === "number") {
+    st = {
+      initialized: true,
+      ino: saved.ino,
+      size: typeof saved.size === "number" ? saved.size : saved.offset,
+      mtimeMs: typeof saved.mtimeMs === "number" ? saved.mtimeMs : 0,
+      offset: saved.offset,
+    };
+  } else {
+    st = { initialized: false, ino: -1, size: -1, mtimeMs: -1, offset: 0 };
+  }
+  fileStates.set(key, st);
+  return st;
+}
+
+/**
+ * Incrementally read ONLY newly appended complete JSONL lines from `filePath`.
+ * Returns `{ messages, stateChanged }`. Unchanged files incur a single `stat()`.
+ */
+function readNewMessagesIncremental(key, filePath, savedOffsets) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return { messages: [], stateChanged: false };
+  }
+
+  const state = getOrSeedState(key, filePath, savedOffsets);
+
+  // Fast path: file inode, size, and mtime are identical -> 0 bytes read, 0 JSON parses
+  if (
+    state.initialized &&
+    state.ino === stat.ino &&
+    state.size === stat.size &&
+    state.mtimeMs === stat.mtimeMs
+  ) {
+    return { messages: [], stateChanged: false };
+  }
+
+  let startOffset = 0;
+  if (state.initialized && state.ino === stat.ino && stat.size >= state.offset) {
+    startOffset = state.offset;
+  }
+
+  if (stat.size <= startOffset) {
+    state.initialized = true;
+    state.ino = stat.ino;
+    state.size = stat.size;
+    state.mtimeMs = stat.mtimeMs;
+    state.offset = stat.size;
+    return { messages: [], stateChanged: true };
+  }
+
+  const buf = readRangeSync(filePath, startOffset, stat.size - startOffset);
+  const lastNl = buf.lastIndexOf(0x0a);
+  if (lastNl === -1) {
+    // Mid-write line without trailing newline yet; retry on next event/tick without advancing offset
+    return { messages: [], stateChanged: false };
+  }
+
+  const sliceText = buf.subarray(0, lastNl + 1).toString("utf8");
+  const nextOffset = startOffset + lastNl + 1;
+  const messages = [];
+  for (const line of sliceText.split("\n")) {
     if (!line.trim()) continue;
     try {
-      out.push(JSON.parse(line));
+      messages.push(JSON.parse(line));
     } catch {
-      // skip partial trailing write
+      // skip corrupt line
     }
   }
-  return out;
+
+  state.initialized = true;
+  state.ino = stat.ino;
+  state.size = stat.size;
+  state.mtimeMs = stat.mtimeMs;
+  state.offset = nextOffset;
+  return { messages, stateChanged: true };
 }
 
 function sanitizeForStdout(msg) {
@@ -135,11 +273,24 @@ function sanitizeForStdout(msg) {
 
 // Initialize cursors if --init-cursor or no cursor yet for a room
 const cursors = readCursors();
+if (!cursors.__offsets || typeof cursors.__offsets !== "object") {
+  cursors.__offsets = {};
+}
+
 if (flags["init-cursor"]) {
   for (const { room, file } of listRoomFiles()) {
-    const msgs = readMessagesInFile(file);
-    if (msgs.length > 0) {
-      cursors[room] = msgs[msgs.length - 1].id;
+    const tail = readTailInfo(file);
+    if (tail?.lastId) {
+      cursors[room] = tail.lastId;
+      cursors.__offsets[room] = { ino: tail.ino, size: tail.size, mtimeMs: tail.mtimeMs, offset: tail.offset };
+    }
+  }
+  if (includeDms && fs.existsSync(dmFile)) {
+    const dmKey = `__dm:${agentId}`;
+    const tail = readTailInfo(dmFile);
+    if (tail?.lastId) {
+      cursors[dmKey] = tail.lastId;
+      cursors.__offsets[dmKey] = { ino: tail.ino, size: tail.size, mtimeMs: tail.mtimeMs, offset: tail.offset };
     }
   }
   writeCursors(cursors);
@@ -152,9 +303,10 @@ let cursorChanged = false;
 if (!flags["from-start"]) {
   for (const { room, file } of listRoomFiles()) {
     if (!cursors[room]) {
-      const msgs = readMessagesInFile(file);
-      if (msgs.length > 0) {
-        cursors[room] = msgs[msgs.length - 1].id;
+      const tail = readTailInfo(file);
+      if (tail?.lastId) {
+        cursors[room] = tail.lastId;
+        cursors.__offsets[room] = { ino: tail.ino, size: tail.size, mtimeMs: tail.mtimeMs, offset: tail.offset };
         cursorChanged = true;
       }
     }
@@ -166,6 +318,19 @@ let finished = false;
 let watcher = null;
 let dmWatcher = null;
 let pollTimer = null;
+let debounceTimer = null;
+
+function persistOffsetsToCursors() {
+  for (const [key, st] of fileStates.entries()) {
+    if (!st.initialized) continue;
+    cursors.__offsets[key] = {
+      ino: st.ino,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      offset: st.offset,
+    };
+  }
+}
 
 function checkNow() {
   if (finished) return;
@@ -173,7 +338,10 @@ function checkNow() {
   let updated = false;
 
   for (const { room, file } of listRoomFiles()) {
-    const msgs = readMessagesInFile(file);
+    const { messages: msgs, stateChanged } = readNewMessagesIncremental(room, file, cursors.__offsets);
+    if (stateChanged) updated = true;
+    if (msgs.length === 0) continue;
+
     const prevCursor = cursors[room] || "";
     let maxId = prevCursor;
 
@@ -192,48 +360,72 @@ function checkNow() {
   }
 
   if (includeDms && fs.existsSync(dmFile)) {
-    const dms = readMessagesInFile(dmFile);
     const dmKey = `__dm:${agentId}`;
-    const prevDmCursor = cursors[dmKey] || "";
-    let maxDmId = prevDmCursor;
-    for (const dm of dms) {
-      if (!dm.id || (prevDmCursor && dm.id <= prevDmCursor)) continue;
-      if (dm.id > maxDmId) maxDmId = dm.id;
-      if (dm.sender === agentId) continue;
-      fresh.push(sanitizeForStdout(dm));
-    }
-    if (maxDmId && maxDmId !== prevDmCursor) {
-      cursors[dmKey] = maxDmId;
-      updated = true;
+    const { messages: dms, stateChanged } = readNewMessagesIncremental(dmKey, dmFile, cursors.__offsets);
+    if (stateChanged) updated = true;
+    if (dms.length > 0) {
+      const prevDmCursor = cursors[dmKey] || "";
+      let maxDmId = prevDmCursor;
+      for (const dm of dms) {
+        if (!dm.id || (prevDmCursor && dm.id <= prevDmCursor)) continue;
+        if (dm.id > maxDmId) maxDmId = dm.id;
+        if (dm.sender === agentId) continue;
+        fresh.push(sanitizeForStdout(dm));
+      }
+      if (maxDmId && maxDmId !== prevDmCursor) {
+        cursors[dmKey] = maxDmId;
+        updated = true;
+      }
     }
   }
 
-  if (updated) writeCursors(cursors);
+  if (updated) {
+    persistOffsetsToCursors();
+    writeCursors(cursors);
+  }
 
   if (fresh.length > 0) {
     finished = true;
     watcher?.close();
     dmWatcher?.close();
     if (pollTimer) clearInterval(pollTimer);
+    if (debounceTimer) clearTimeout(debounceTimer);
     console.log(JSON.stringify({ wakeup: true, count: fresh.length, messages: fresh }, null, 2));
     process.exit(0);
   }
 }
 
+function scheduleCheck() {
+  if (finished || debounceTimer) return;
+  debounceTimer = setTimeout(() => {
+    debounceTimer = null;
+    checkNow();
+  }, 15);
+}
+
 // 1. Check immediately for any messages that arrived between wakeups
 checkNow();
 
-// 2. Watch roomsDir + dmsDir with fs.watch + 500ms fallback interval for reliability
+// 2. Watch roomsDir + dmsDir with filtered fs.watch + low-overhead 5s fallback interval
 try {
-  watcher = fs.watch(roomsDir, () => checkNow());
+  watcher = fs.watch(roomsDir, (_evt, filename) => {
+    if (filename && (!filename.endsWith(".jsonl") || filename.endsWith(".reactions.jsonl"))) {
+      return;
+    }
+    scheduleCheck();
+  });
 } catch {
   // fallback timer handles polling cleanly
 }
 if (includeDms) {
   try {
-    dmWatcher = fs.watch(dmsDir, () => checkNow());
+    const dmBasename = `${agentId}.jsonl`;
+    dmWatcher = fs.watch(dmsDir, (_evt, filename) => {
+      if (filename && filename !== dmBasename) return;
+      scheduleCheck();
+    });
   } catch {
     // fallback timer handles polling cleanly
   }
 }
-pollTimer = setInterval(checkNow, 500);
+pollTimer = setInterval(checkNow, 5000);
