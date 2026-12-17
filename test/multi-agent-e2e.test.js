@@ -1746,4 +1746,280 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
       await chunkHub.stop();
     }
   });
+
+  it("enforces two-way cleanroom ACLs (single-room allowlist + allow_dms: false + room_acls.allowed_members across Node, Archiver, and Hub /watch)", async () => {
+    const crDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-cleanroom-"));
+    const crAclFile = path.join(crDir, "agent-acl.json");
+    const crTokensFile = path.join(crDir, "hub-tokens.json");
+    fs.writeFileSync(
+      crAclFile,
+      JSON.stringify(
+        {
+          agents: {
+            claude: {
+              allowed_rooms: ["cleanroom"],
+              allow_dms: false,
+              allow_create_room: false,
+              allow_host_paths: false,
+            },
+          },
+          room_acls: {
+            cleanroom: {
+              allowed_members: ["human", "gemini", "claude"],
+            },
+          },
+        },
+        null,
+        2
+      )
+    );
+    fs.writeFileSync(
+      crTokensFile,
+      JSON.stringify(
+        {
+          enforcement: "strict",
+          agents: {
+            claude: { token: "ac_claude_cleanroom_11111111", enforce: true },
+            gemini: { token: "ac_gemini_cleanroom_22222222", enforce: true },
+            codex: { token: "ac_codex_cleanroom_33333333", enforce: true },
+          },
+        },
+        null,
+        2
+      )
+    );
+
+    const tlsServer = {
+      ca: fs.readFileSync(path.join(certsDir, "ca.crt")),
+      cert: fs.readFileSync(path.join(certsDir, "server.crt")),
+      key: fs.readFileSync(path.join(certsDir, "server.key")),
+      requestCert: true,
+      rejectUnauthorized: true,
+    };
+    const tlsArchiver = {
+      ca: fs.readFileSync(path.join(certsDir, "ca.crt")),
+      cert: fs.readFileSync(path.join(certsDir, "archiver.crt")),
+      key: fs.readFileSync(path.join(certsDir, "archiver.key")),
+      rejectUnauthorized: true,
+    };
+    const crBroker = new EmbeddedMqttBroker({
+      host: "127.0.0.1",
+      port: 0,
+      useIdentityAsUsername: true,
+      enforceAcl: true,
+      tls: tlsServer,
+      logger,
+    });
+    const crBrokerInfo = await crBroker.start();
+    const crBrokerUrl = `mqtts://127.0.0.1:${crBrokerInfo.port}`;
+
+    const crArchiver = new RoomArchiver({
+      brokerUrl: crBrokerUrl,
+      clientId: `archiver-cr-${Date.now()}`,
+      dataDir: crDir,
+      agentAclFile: crAclFile,
+      tls: tlsArchiver,
+      logger,
+    });
+
+    const makeCfg = (id) =>
+      loadConfig({
+        brokerUrl: crBrokerUrl,
+        caPath: path.join(certsDir, "ca.crt"),
+        certPath: path.join(certsDir, `${id}.crt`),
+        keyPath: path.join(certsDir, `${id}.key`),
+        dataDir: crDir,
+        agentAclFile: crAclFile,
+        hubTokensFile: crTokensFile,
+        defaultRooms: [],
+        minPostIntervalMs: 0,
+        agentId: id,
+        displayName: id,
+        model: id,
+        kind: "agent",
+      });
+
+    const crHub = new StreamableHttpMcpHub(
+      loadConfig({
+        brokerUrl: crBrokerUrl,
+        caPath: path.join(certsDir, "ca.crt"),
+        dataDir: crDir,
+        hubHost: "127.0.0.1",
+        hubPort: 0,
+        hubTokensFile: crTokensFile,
+        agentAclFile: crAclFile,
+        defaultRooms: [],
+        minPostIntervalMs: 0,
+      }),
+      {
+        logger,
+        resolveAgentOverrides: (agentId) => ({
+          certPath: path.join(certsDir, `${agentId}.crt`),
+          keyPath: path.join(certsDir, `${agentId}.key`),
+        }),
+      }
+    );
+
+    const makeNode = (id) => new AgentChatNode(makeCfg(id), logger);
+    const isolatedNode = makeNode("claude");
+    const allowedNode = makeNode("gemini");
+    const outsiderNode = makeNode("codex");
+
+    await crArchiver.start();
+    const hubInfo = await crHub.start();
+    await isolatedNode.connect();
+    await allowedNode.connect();
+    await outsiderNode.connect();
+
+    try {
+      // 1. Cleanroom agent (`claude`) did NOT auto-join #general and cannot join/read/send #general
+      assert.equal(isolatedNode.joinedRooms.has("general"), false);
+      await assert.rejects(() => isolatedNode.joinRoom("general"), /Access denied.*#general/i);
+      await assert.rejects(() => isolatedNode.sendMessage("general", { content: "leak" }), /Access denied.*#general/i);
+      await assert.rejects(() => isolatedNode.readMessages("general"), /Access denied.*#general/i);
+
+      // 2. Cleanroom agent (`claude`) CANNOT send, read, or watch DMs (`allow_dms: false`)
+      await assert.rejects(() => isolatedNode.sendDirectMessage("gemini", "secret dm"), /direct messages are disabled/i);
+      await assert.rejects(() => isolatedNode.sendDirectMessages(["gemini"], "secret dm"), /direct messages are disabled/i);
+      await assert.rejects(() => isolatedNode.readDirectMessages(), /direct messages are disabled/i);
+      await assert.rejects(() => isolatedNode.waitForMessages("cleanroom", { include_dms: true, timeout_seconds: 1 }), /direct messages are disabled/i);
+
+      // Hub /watch with explicit include_dms=1 rejects 403, while default (omitted) succeeds without DMs
+      const watchDmBlocked = await fetch(`http://127.0.0.1:${hubInfo.port}/watch?agent=claude&room=cleanroom&include_dms=1&timeout=1`, {
+        headers: { Authorization: "Bearer ac_claude_cleanroom_11111111" },
+      });
+      assert.equal(watchDmBlocked.status, 403);
+      const watchRoomOnly = await fetch(`http://127.0.0.1:${hubInfo.port}/watch?agent=claude&room=cleanroom&timeout=1`, {
+        headers: { Authorization: "Bearer ac_claude_cleanroom_11111111" },
+      });
+      assert.equal(watchRoomOnly.status, 200);
+
+      // 3. Authorized members (`gemini` + `claude`) CAN create, join, and exchange messages in #cleanroom
+      await allowedNode.createRoom("cleanroom", { topic: "Cleanroom" });
+      await allowedNode.joinRoom("cleanroom");
+      await isolatedNode.joinRoom("cleanroom");
+      await isolatedNode.sendMessage("cleanroom", { content: "cleanroom ping" });
+      await new Promise((r) => setTimeout(r, 150));
+
+      const allowedHist = await allowedNode.readMessages("cleanroom", { limit: 10 });
+      assert.ok(allowedHist.messages.some((m) => m.content === "cleanroom ping"));
+
+      // 4. Outsider (`codex`, unrestricted elsewhere!) is BLOCKED from #cleanroom across Node, listRooms, and Archiver
+      await assert.rejects(() => outsiderNode.joinRoom("cleanroom"), /Access denied.*#cleanroom/i);
+      await assert.rejects(() => outsiderNode.sendMessage("cleanroom", { content: "intrude" }), /Access denied.*#cleanroom/i);
+      await assert.rejects(() => outsiderNode.readMessages("cleanroom"), /Access denied.*#cleanroom/i);
+      const outsiderRooms = await outsiderNode.listRooms();
+      assert.equal(outsiderRooms.some((r) => r.room === "cleanroom"), false, "#cleanroom must be hidden from unauthorized agents");
+
+      // Direct archiver RPC by outsider MUST also be denied
+      const directRpc = await outsiderNode._requestArchiver({ action: "read", room: "cleanroom", limit: 10 });
+      assert.equal(directRpc.ok, false);
+      assert.match(directRpc.error, /Access denied/i);
+
+      // Cleanroom agent listRooms shows ONLY #cleanroom (not #general!)
+      const isolatedRooms = await isolatedNode.listRooms();
+      assert.deepEqual(isolatedRooms.map((r) => r.room), ["cleanroom"]);
+    } finally {
+      await outsiderNode.disconnect();
+      await allowedNode.disconnect();
+      await isolatedNode.disconnect();
+      await crHub.stop();
+      await crArchiver.stop();
+      await crBroker.stop();
+    }
+  });
+
+  it("persists room topics across full broker restarts and prevents late-joining nodes from clobbering topics with blank metadata", async () => {
+    const tpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-topics-"));
+    const tlsServer = {
+      ca: fs.readFileSync(path.join(certsDir, "ca.crt")),
+      cert: fs.readFileSync(path.join(certsDir, "server.crt")),
+      key: fs.readFileSync(path.join(certsDir, "server.key")),
+      requestCert: true,
+      rejectUnauthorized: true,
+    };
+    const tlsArchiver = {
+      ca: fs.readFileSync(path.join(certsDir, "ca.crt")),
+      cert: fs.readFileSync(path.join(certsDir, "archiver.crt")),
+      key: fs.readFileSync(path.join(certsDir, "archiver.key")),
+      rejectUnauthorized: true,
+    };
+
+    const startStack = async () => {
+      const b = new EmbeddedMqttBroker({ host: "127.0.0.1", port: 0, useIdentityAsUsername: true, enforceAcl: true, tls: tlsServer, logger });
+      const bInfo = await b.start();
+      const bUrl = `mqtts://127.0.0.1:${bInfo.port}`;
+      const a = new RoomArchiver({ brokerUrl: bUrl, clientId: `archiver-tp-${Date.now()}`, dataDir: tpDir, tls: tlsArchiver, logger });
+      await a.start();
+      return { b, a, bUrl };
+    };
+
+    const makeAgent = (bUrl, id, kind = "agent") =>
+      new AgentChatNode(
+        loadConfig({
+          brokerUrl: bUrl,
+          caPath: path.join(certsDir, "ca.crt"),
+          certPath: path.join(certsDir, `${id}.crt`),
+          keyPath: path.join(certsDir, `${id}.key`),
+          dataDir: tpDir,
+          defaultRooms: [],
+          minPostIntervalMs: 0,
+          agentId: id,
+          displayName: id,
+          model: id,
+          kind,
+        }),
+        logger
+      );
+
+    // 1. Set topic, verify late-joiner cannot clobber it, and verify blank-placeholder repair
+    let s1 = await startStack();
+    const human1 = makeAgent(s1.bUrl, "human", "human");
+    const claude1 = makeAgent(s1.bUrl, "claude");
+    await human1.connect();
+    await human1.joinRoom("project");
+    await human1.setRoomTopic("project", "Never lose this topic");
+    await new Promise((r) => setTimeout(r, 100));
+
+    // Late joiner connects & joins immediately (simulating race where retained meta hasn't arrived)
+    await claude1.connect();
+    claude1.roomMeta.delete("project");
+    await claude1.joinRoom("project");
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(claude1.roomMeta.get("project")?.topic, "Never lose this topic");
+
+    // Even if an older client publishes a blank placeholder directly to MQTT, archiver repairs it
+    await claude1.mqtt.publish(
+      claude1.topics.roomMeta("project"),
+      { room: "project", topic: "", description: "", created_by: "claude", created_at: new Date().toISOString() },
+      { qos: 1, retain: true }
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(s1.a.roomMeta.get("project")?.topic, "Never lose this topic");
+
+    await claude1.disconnect();
+    await human1.disconnect();
+    await s1.a.stop();
+    await s1.b.stop();
+
+    // 2. Full fresh broker + archiver restart (broker loses all in-memory retained state)
+    let s2 = await startStack();
+    const gemini2 = makeAgent(s2.bUrl, "gemini");
+    try {
+      await gemini2.connect();
+      await gemini2.joinRoom("project");
+      const rooms = await gemini2.listRooms();
+      const proj = rooms.find((r) => r.room === "project");
+      assert.equal(proj?.topic, "Never lose this topic");
+
+      // Intentional clear via setRoomTopic("") still clears properly
+      await gemini2.setRoomTopic("project", "");
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(s2.a.roomMeta.get("project")?.topic, "");
+    } finally {
+      await gemini2.disconnect();
+      await s2.a.stop();
+      await s2.b.stop();
+    }
+  });
 });

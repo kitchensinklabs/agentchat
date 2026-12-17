@@ -251,9 +251,16 @@ export class StreamableHttpMcpHub {
           if (typeof v === "string" && v.trim()) {
             agentTokenEntries[aid] = { token: v.trim(), enforce: enforcementMode === "strict" };
           } else if (v && typeof v === "object" && typeof v.token === "string" && v.token.trim()) {
+            const revoked = Boolean(v.revoked);
+            const expiresAt = typeof v.expires_at === "string" && v.expires_at.trim() ? v.expires_at.trim() : null;
+            const expiresMs = expiresAt ? Date.parse(expiresAt) : null;
+            const expired = expiresMs !== null && (!Number.isFinite(expiresMs) || Date.now() >= expiresMs);
             agentTokenEntries[aid] = {
               token: v.token.trim(),
-              enforce: enforcementMode === "strict" ? true : Boolean(v.enforce),
+              enforce: enforcementMode === "strict" || revoked || expiresAt !== null ? true : Boolean(v.enforce),
+              revoked,
+              expired,
+              expires_at: expiresAt,
             };
           }
         }
@@ -306,10 +313,12 @@ export class StreamableHttpMcpHub {
     }
 
     let boundAgent = null;
+    let boundEntry = null;
     if (presented && hasAgentTokens) {
       for (const [aid, entry] of Object.entries(agentTokenEntries)) {
         if (this._tokenEquals(presented, entry.token)) {
           boundAgent = aid;
+          boundEntry = entry;
           break;
         }
       }
@@ -319,6 +328,14 @@ export class StreamableHttpMcpHub {
 
     if (hasAgentTokens || hubToken) {
       if (boundAgent) {
+        if (boundEntry?.revoked) {
+          this._recordAuthTelemetry(boundAgent, "rejected", source);
+          return { ok: false, status: 401, error: "Hub token has been revoked" };
+        }
+        if (boundEntry?.expired) {
+          this._recordAuthTelemetry(boundAgent, "rejected", source);
+          return { ok: false, status: 401, error: "Hub token has expired" };
+        }
         if (requestedClean && requestedClean !== boundAgent) {
           this._recordAuthTelemetry(requestedClean, "rejected", source);
           return {
@@ -594,7 +611,8 @@ export class StreamableHttpMcpHub {
 
       const roomParam = url.searchParams.get("room") ?? "*";
       const onlyDms = url.searchParams.get("only_dms") === "1" || roomParam === "none";
-      const includeDms = url.searchParams.get("include_dms") !== "0";
+      const rawIncludeDms = url.searchParams.get("include_dms");
+      const includeDms = rawIncludeDms === null ? node.getAgentAcl().allowDms : rawIncludeDms !== "0";
       const onlyAddressed = url.searchParams.get("only_when_addressed") === "1";
       const timeoutParam = url.searchParams.get("timeout");
       const timeoutSeconds = timeoutParam === null ? 600 : Number(timeoutParam);

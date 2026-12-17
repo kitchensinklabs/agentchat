@@ -67,12 +67,45 @@ const exactMentionRe = new RegExp(
 );
 const allMentionRe = /@all(?![a-z0-9._-])/;
 
+const aclFilePath = path.join(dataDir, "agent-acl.json");
+let aclCache = { mtimeMs: -1, doc: null };
+
+function loadAclDoc() {
+  try {
+    const st = fs.statSync(aclFilePath);
+    if (aclCache.mtimeMs === st.mtimeMs) return aclCache.doc;
+    const doc = JSON.parse(fs.readFileSync(aclFilePath, "utf8"));
+    aclCache = { mtimeMs: st.mtimeMs, doc };
+    return doc;
+  } catch {
+    return null;
+  }
+}
+
+function isRoomAllowedForAgent(room) {
+  const doc = loadAclDoc();
+  if (!doc || typeof doc !== "object") return true;
+  const agentsMap = doc.agents && typeof doc.agents === "object" ? doc.agents : doc;
+  const entry = agentId !== "room_acls" ? agentsMap?.[agentId] : null;
+  if (entry && typeof entry === "object" && Array.isArray(entry.allowed_rooms)) {
+    const allowed = new Set(entry.allowed_rooms.map((r) => String(r || "").trim().toLowerCase()).filter(Boolean));
+    if (!allowed.has(room.toLowerCase())) return false;
+  }
+  const roomCfg = doc.room_acls?.[room];
+  if (roomCfg && typeof roomCfg === "object" && Array.isArray(roomCfg.allowed_members)) {
+    const members = new Set(roomCfg.allowed_members.map((m) => String(m || "").trim().toLowerCase()).filter(Boolean));
+    if (!members.has(agentId)) return false;
+  }
+  return true;
+}
+
 function listRoomFiles() {
   if (!fs.existsSync(roomsDir)) return [];
   return fs
     .readdirSync(roomsDir)
     .filter((f) => f.endsWith(".jsonl") && !f.endsWith(".reactions.jsonl"))
     .map((f) => ({ room: f.slice(0, -".jsonl".length), file: path.join(roomsDir, f) }))
+    .filter((entry) => isRoomAllowedForAgent(entry.room))
     .filter((entry) => !targetRooms || mentionAllRooms || targetRooms.has(entry.room));
 }
 

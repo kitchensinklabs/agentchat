@@ -36,6 +36,8 @@ export class RoomArchiver {
     this.brokerUrl = options.brokerUrl;
     this.dataDir = path.resolve(options.dataDir);
     this.roomsDir = path.join(this.dataDir, "rooms");
+    this.agentAclFile = path.resolve(options.agentAclFile || path.join(this.dataDir, "agent-acl.json"));
+    this._aclCache = { mtimeMs: -1, parsed: null };
     this.topicPrefix = options.topicPrefix ?? DEFAULT_TOPIC_PREFIX;
     this.topics = makeTopics(this.topicPrefix);
     this.memoryLimitPerRoom = options.memoryLimitPerRoom ?? 1000;
@@ -115,8 +117,43 @@ export class RoomArchiver {
     return path.join(this.roomsDir, `${sanitizeSegment(room, "room")}.reactions.jsonl`);
   }
 
+  _roomMetaPath() {
+    return path.join(this.roomsDir, "_meta.json");
+  }
+
+  _persistRoomMeta() {
+    try {
+      const obj = {};
+      for (const [room, meta] of this.roomMeta.entries()) {
+        obj[room] = meta;
+      }
+      const target = this._roomMetaPath();
+      const tmp = `${target}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", "utf8");
+      fs.renameSync(tmp, target);
+    } catch (err) {
+      this.logger?.warn(`Failed to persist room metadata: ${err.message}`);
+    }
+  }
+
   _loadExistingFromDisk() {
     if (!fs.existsSync(this.roomsDir)) return;
+    // 1. Load persisted room metadata (_meta.json) if present
+    const metaPath = this._roomMetaPath();
+    if (fs.existsSync(metaPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+        if (parsed && typeof parsed === "object") {
+          for (const [room, meta] of Object.entries(parsed)) {
+            if (meta && typeof meta === "object") {
+              this.roomMeta.set(room, { ...meta, room });
+            }
+          }
+        }
+      } catch (err) {
+        this.logger?.warn(`Failed to load persisted room metadata: ${err.message}`);
+      }
+    }
     for (const entry of fs.readdirSync(this.roomsDir)) {
       if (entry.endsWith(".reactions.jsonl")) {
         const room = entry.slice(0, -".reactions.jsonl".length);
@@ -137,11 +174,32 @@ export class RoomArchiver {
           .readFileSync(path.join(this.roomsDir, entry), "utf8")
           .split("\n")
           .filter(Boolean);
+        let recoveredTopic = null;
         for (const line of lines) {
           try {
-            this._storeMessageInMemory(room, JSON.parse(line));
+            const msg = JSON.parse(line);
+            this._storeMessageInMemory(room, msg);
+            if (msg?.system_event === "topic_change" && msg?.metadata && typeof msg.metadata.topic === "string") {
+              recoveredTopic = {
+                topic: msg.metadata.topic,
+                topic_updated_by: msg.sender || "unknown",
+                topic_updated_at: msg.ts || null,
+              };
+            }
           } catch {
             // skip corrupt line
+          }
+        }
+        // If _meta.json had no topic for this room, recover the latest topic_change from history
+        if (recoveredTopic) {
+          const existing = this.roomMeta.get(room);
+          if (!existing || (!existing.topic && !existing.topic_updated_at)) {
+            this.roomMeta.set(room, {
+              room,
+              description: "",
+              ...(existing || {}),
+              ...recoveredTopic,
+            });
           }
         }
       }
@@ -149,6 +207,7 @@ export class RoomArchiver {
   }
 
   async start() {
+    this._brokerSeenMetaRooms = new Set();
     await this.mqtt.connect();
     await this.mqtt.publish(
       this.topics.agentStatus("archiver"),
@@ -171,6 +230,17 @@ export class RoomArchiver {
       ],
       1
     );
+    // Allow retained room_meta packets from the broker to arrive, then re-publish
+    // any persisted room metadata missing from the broker (e.g. after broker restart).
+    await new Promise((r) => setTimeout(r, 80));
+    for (const [room, meta] of this.roomMeta.entries()) {
+      if (!this._brokerSeenMetaRooms.has(room) && (meta.topic || meta.description || meta.helm)) {
+        await this.mqtt
+          .publish(this.topics.roomMeta(room), meta, { qos: 1, retain: true })
+          .catch(() => {});
+      }
+    }
+    this._persistRoomMeta();
     if (this.swarm) {
       await this.swarm.start();
     }
@@ -236,7 +306,36 @@ export class RoomArchiver {
     }
 
     if (parsed.kind === "room_meta") {
-      this.roomMeta.set(parsed.room, { ...data, room: parsed.room });
+      const existing = this.roomMeta.get(parsed.room);
+      const incoming = { ...data, room: parsed.room };
+      const isBlankPlaceholder =
+        !incoming.topic &&
+        !incoming.description &&
+        !incoming.topic_updated_at;
+      const existingHasText = Boolean(existing && (existing.topic || existing.description));
+
+      if (isBlankPlaceholder && existingHasText) {
+        // Protect persisted topic/description from blank-placeholder clobber races
+        // (e.g. a node joining before retained meta arrives, or restoring helm only).
+        const repaired = {
+          ...existing,
+          ...(incoming.helm !== undefined ? { helm: incoming.helm } : {}),
+          room: parsed.room,
+        };
+        this.roomMeta.set(parsed.room, repaired);
+        this._brokerSeenMetaRooms?.add(parsed.room);
+        this._persistRoomMeta();
+        if (this.mqtt.connected) {
+          this.mqtt
+            .publish(this.topics.roomMeta(parsed.room), repaired, { qos: 1, retain: true })
+            .catch(() => {});
+        }
+        return;
+      }
+
+      this.roomMeta.set(parsed.room, incoming);
+      this._brokerSeenMetaRooms?.add(parsed.room);
+      this._persistRoomMeta();
       return;
     }
 
@@ -302,6 +401,42 @@ export class RoomArchiver {
     return out;
   }
 
+  _loadAclDoc() {
+    try {
+      const st = fs.statSync(this.agentAclFile);
+      if (this._aclCache.mtimeMs === st.mtimeMs) {
+        return this._aclCache.parsed;
+      }
+      const parsed = JSON.parse(fs.readFileSync(this.agentAclFile, "utf8"));
+      this._aclCache = { mtimeMs: st.mtimeMs, parsed };
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  _isRequesterAllowedInRoom(requesterAgent, room) {
+    if (!requesterAgent || requesterAgent === "archiver") return true;
+    const doc = this._loadAclDoc();
+    if (!doc || typeof doc !== "object") return true;
+    const agentsMap = doc.agents && typeof doc.agents === "object" ? doc.agents : doc;
+    const entry = requesterAgent !== "room_acls" ? agentsMap?.[requesterAgent] : null;
+    if (entry && typeof entry === "object" && Array.isArray(entry.allowed_rooms)) {
+      const allowed = new Set(
+        entry.allowed_rooms.map((r) => String(r || "").trim()).filter(Boolean)
+      );
+      if (!allowed.has(room)) return false;
+    }
+    const roomCfg = doc.room_acls?.[room];
+    if (roomCfg && typeof roomCfg === "object" && Array.isArray(roomCfg.allowed_members)) {
+      const members = new Set(
+        roomCfg.allowed_members.map((m) => String(m || "").trim()).filter(Boolean)
+      );
+      if (!members.has(requesterAgent)) return false;
+    }
+    return true;
+  }
+
   async _handleHistoryRequest(requesterAgent, reqId, req) {
     const responseTopic = this.topics.historyRes(requesterAgent, reqId);
     try {
@@ -310,25 +445,51 @@ export class RoomArchiver {
           ...this.roomMeta.keys(),
           ...this.roomMessages.keys(),
         ]);
-        const rooms = [...roomNames].sort().map((room) => {
-          const meta = this.roomMeta.get(room) || {};
-          const msgs = this.roomMessages.get(room) || [];
-          const last = msgs[msgs.length - 1];
-          return {
-            room,
-            topic: meta.topic || "",
-            description: meta.description || "",
-            message_count: msgs.length,
-            last_message_at: last?.ts || meta.created_at || null,
-            last_sender: last?.sender || null,
-          };
-        });
+        const rooms = [...roomNames]
+          .filter((room) => this._isRequesterAllowedInRoom(requesterAgent, room))
+          .sort()
+          .map((room) => {
+            const meta = this.roomMeta.get(room) || {};
+            const msgs = this.roomMessages.get(room) || [];
+            const last = msgs[msgs.length - 1];
+            return {
+              room,
+              topic: meta.topic || "",
+              description: meta.description || "",
+              message_count: msgs.length,
+              last_message_at: last?.ts || meta.created_at || null,
+              last_sender: last?.sender || null,
+            };
+          });
         await this.mqtt.publish(responseTopic, { ok: true, rooms }, { qos: 1 });
+        return;
+      }
+
+      if (req.action === "get_meta") {
+        const room = sanitizeSegment(req.room, "room");
+        if (!this._isRequesterAllowedInRoom(requesterAgent, room)) {
+          await this.mqtt.publish(
+            responseTopic,
+            { ok: false, error: `Access denied: agent "${requesterAgent}" is not permitted in room "#${room}".` },
+            { qos: 1 }
+          );
+          return;
+        }
+        const meta = this.roomMeta.get(room) || null;
+        await this.mqtt.publish(responseTopic, { ok: true, room, meta }, { qos: 1 });
         return;
       }
 
       // Default action: "read" or "search"
       const room = sanitizeSegment(req.room, "room");
+      if (!this._isRequesterAllowedInRoom(requesterAgent, room)) {
+        await this.mqtt.publish(
+          responseTopic,
+          { ok: false, error: `Access denied: agent "${requesterAgent}" is not permitted in room "#${room}".` },
+          { qos: 1 }
+        );
+        return;
+      }
       let msgs = [...(this.roomMessages.get(room) || [])];
 
       if (req.after_id) {

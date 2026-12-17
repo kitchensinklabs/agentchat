@@ -320,15 +320,15 @@ export class AgentChatNode extends EventEmitter {
 
   async connect() {
     const info = await this.mqtt.connect();
-    await this.mqtt.subscribe(
-      [
-        this.topics.agentStatusWildcard(),
-        this.topics.roomMetaWildcard(),
-        this.topics.dmInboxSub(this.agent.id),
-        this.topics.historyResSub(this.agent.id),
-      ],
-      1
-    );
+    const subs = [
+      this.topics.agentStatusWildcard(),
+      this.topics.roomMetaWildcard(),
+      this.topics.historyResSub(this.agent.id),
+    ];
+    if (this.getAgentAcl().allowDms) {
+      subs.push(this.topics.dmInboxSub(this.agent.id));
+    }
+    await this.mqtt.subscribe(subs, 1);
     await this._publishOnlineStatus();
 
     if (this.swarm) {
@@ -351,8 +351,19 @@ export class AgentChatNode extends EventEmitter {
       if (this.roomHelm.size > 0) {
         for (const [room, helm] of this.roomHelm.entries()) {
           if (helm?.holder && helm.granted_by_kind === "human") {
-            const existing = this.roomMeta.get(room) || { room, topic: "", description: "" };
-            const updatedMeta = { ...existing, room, helm };
+            let existing = this.roomMeta.get(room);
+            if (!existing || (!existing.topic && !existing.description)) {
+              try {
+                const res = await this._requestArchiver({ action: "get_meta", room }, 1500);
+                if (res?.ok && res.meta) {
+                  existing = res.meta;
+                  this.roomMeta.set(room, existing);
+                }
+              } catch {
+                // Archiver optional
+              }
+            }
+            const updatedMeta = { ...(existing || { room, topic: "", description: "" }), room, helm };
             this.roomMeta.set(room, updatedMeta);
             await this.mqtt
               .publish(this.topics.roomMeta(room), updatedMeta, { qos: 1, retain: true })
@@ -499,12 +510,18 @@ export class AgentChatNode extends EventEmitter {
   }
 
   /**
-   * Hot-load per-agent ACL policy from `agent-acl.json` (cached by mtimeMs).
-   * Returns `{ allowedRooms: Set<string> | null, allowCreateRoom: boolean, allowHostPaths: boolean }`.
-   * When no entry exists for this agent (or no ACL file exists), `allowedRooms` is `null` (unrestricted).
+   * Hot-load per-agent and per-room ACL policy from `agent-acl.json` (cached by mtimeMs).
+   * Returns `{ allowedRooms: Set<string> | null, roomMembers: Map<string, Set<string>>, allowCreateRoom: boolean, allowHostPaths: boolean, allowDms: boolean }`.
+   * When no entry exists for this agent (or no ACL file exists), `allowedRooms` is `null` (unrestricted unless a room has `room_acls.<room>.allowed_members`).
    */
   getAgentAcl() {
-    const unrestricted = { allowedRooms: null, allowCreateRoom: true, allowHostPaths: true };
+    const unrestricted = {
+      allowedRooms: null,
+      roomMembers: new Map(),
+      allowCreateRoom: true,
+      allowHostPaths: true,
+      allowDms: true,
+    };
     const filePath = this._aclFilePath();
     if (!filePath) return unrestricted;
     let st;
@@ -523,7 +540,36 @@ export class AgentChatNode extends EventEmitter {
       const agentsMap = parsed && typeof parsed === "object" && parsed.agents && typeof parsed.agents === "object"
         ? parsed.agents
         : parsed;
-      const entry = agentsMap && typeof agentsMap === "object" ? agentsMap[this.agent.id] : null;
+      const roomMembers = new Map();
+      const rawRoomAcls = parsed && typeof parsed === "object" && parsed.room_acls && typeof parsed.room_acls === "object"
+        ? parsed.room_acls
+        : null;
+      if (rawRoomAcls) {
+        for (const [rawRoom, cfg] of Object.entries(rawRoomAcls)) {
+          if (!cfg || typeof cfg !== "object" || !Array.isArray(cfg.allowed_members)) continue;
+          let cleanRoom;
+          try {
+            cleanRoom = sanitizeSegment(rawRoom, "room");
+          } catch {
+            continue;
+          }
+          const members = new Set();
+          for (const m of cfg.allowed_members) {
+            const s = String(m || "").trim();
+            if (!s) continue;
+            try {
+              members.add(sanitizeSegment(s, "agent"));
+            } catch {
+              // skip invalid member
+            }
+          }
+          roomMembers.set(cleanRoom, members);
+        }
+      }
+      const entry =
+        agentsMap && typeof agentsMap === "object" && this.agent.id !== "room_acls"
+          ? agentsMap[this.agent.id]
+          : null;
       if (entry && typeof entry === "object") {
         let allowedRooms = null;
         if (Array.isArray(entry.allowed_rooms)) {
@@ -536,13 +582,18 @@ export class AgentChatNode extends EventEmitter {
         }
         policy = {
           allowedRooms,
+          roomMembers,
           allowCreateRoom:
             entry.allow_create_room !== undefined
               ? Boolean(entry.allow_create_room)
               : allowedRooms === null,
           allowHostPaths:
             entry.allow_host_paths !== undefined ? Boolean(entry.allow_host_paths) : true,
+          allowDms:
+            entry.allow_dms !== undefined ? Boolean(entry.allow_dms) : true,
         };
+      } else {
+        policy = { ...unrestricted, roomMembers };
       }
     } catch {
       // Malformed ACL file: keep previous policy if we had one to fail closed on restricted agents
@@ -550,27 +601,42 @@ export class AgentChatNode extends EventEmitter {
       return unrestricted;
     }
     this._aclCache = { path: filePath, mtimeMs: st.mtimeMs, policy };
-    // Reconcile any currently joined rooms that were revoked
-    if (policy.allowedRooms !== null) {
-      this._reconcileAllowedRooms(policy.allowedRooms);
+    // Reconcile any currently joined rooms that were revoked (via per-agent OR room_acls)
+    if (policy.allowedRooms !== null || policy.roomMembers.size > 0) {
+      this._reconcileAllowedRooms(policy);
     }
     return policy;
   }
 
+  _isRoomAllowedByPolicy(room, policy) {
+    if (this.agent.id === "archiver") return true;
+    if (policy.allowedRooms !== null && !policy.allowedRooms.has(room)) {
+      return false;
+    }
+    const members = policy.roomMembers?.get(room);
+    if (members && !members.has(this.agent.id)) {
+      return false;
+    }
+    return true;
+  }
+
   isRoomAllowed(roomInput) {
     const room = sanitizeSegment(roomInput, "room");
-    const { allowedRooms } = this.getAgentAcl();
-    if (allowedRooms === null) return true;
-    return allowedRooms.has(room);
+    return this._isRoomAllowedByPolicy(room, this.getAgentAcl());
   }
 
   _assertRoomAllowed(roomInput) {
     const room = sanitizeSegment(roomInput, "room");
-    const { allowedRooms } = this.getAgentAcl();
-    if (allowedRooms !== null && !allowedRooms.has(room)) {
+    if (!this._isRoomAllowedByPolicy(room, this.getAgentAcl())) {
       throw new Error(`Access denied: agent "${this.agent.id}" is not permitted in room "#${room}".`);
     }
     return room;
+  }
+
+  _assertDmsAllowed() {
+    if (!this.getAgentAcl().allowDms) {
+      throw new Error(`Access denied: direct messages are disabled for agent "${this.agent.id}".`);
+    }
   }
 
   _assertHostPathAllowed() {
@@ -582,9 +648,9 @@ export class AgentChatNode extends EventEmitter {
     }
   }
 
-  _reconcileAllowedRooms(allowedRooms) {
-    if (!allowedRooms) return;
-    const revoked = [...this.joinedRooms].filter((r) => !allowedRooms.has(r));
+  _reconcileAllowedRooms(policy) {
+    if (!policy) return;
+    const revoked = [...this.joinedRooms].filter((r) => !this._isRoomAllowedByPolicy(r, policy));
     if (revoked.length === 0) return;
     for (const room of revoked) {
       this.joinedRooms.delete(room);
@@ -762,6 +828,9 @@ export class AgentChatNode extends EventEmitter {
       }
 
       case "dm": {
+        if (!this.getAgentAcl().allowDms) {
+          break;
+        }
         const dm = {
           ...data,
           dm: true,
@@ -1666,7 +1735,6 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async listRooms() {
-    const { allowedRooms } = this.getAgentAcl();
     let archiverRooms = [];
     try {
       const res = await this._requestArchiver({ action: "list_rooms" });
@@ -1677,12 +1745,12 @@ export class AgentChatNode extends EventEmitter {
 
     const byName = new Map();
     for (const r of archiverRooms) {
-      if (allowedRooms !== null && !allowedRooms.has(r.room)) continue;
+      if (!this.isRoomAllowed(r.room)) continue;
       byName.set(r.room, { ...r });
     }
 
     for (const [room, meta] of this.roomMeta.entries()) {
-      if (allowedRooms !== null && !allowedRooms.has(room)) continue;
+      if (!this.isRoomAllowed(room)) continue;
       const existing = byName.get(room) || { room, message_count: 0 };
       byName.set(room, {
         ...existing,
@@ -1693,7 +1761,7 @@ export class AgentChatNode extends EventEmitter {
     }
 
     for (const room of this.joinedRooms) {
-      if (allowedRooms !== null && !allowedRooms.has(room)) continue;
+      if (!this.isRoomAllowed(room)) continue;
       if (!byName.has(room)) {
         const msgs = this.roomMessages.get(room) || [];
         byName.set(room, {
@@ -1712,14 +1780,11 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async createRoom(roomInput, { topic = "", description = "" } = {}) {
-    const { allowedRooms, allowCreateRoom } = this.getAgentAcl();
+    const { allowCreateRoom } = this.getAgentAcl();
     if (!allowCreateRoom) {
       throw new Error(`Access denied: agent "${this.agent.id}" is not permitted to create rooms.`);
     }
-    const room = sanitizeSegment(roomInput, "room");
-    if (allowedRooms !== null && !allowedRooms.has(room)) {
-      throw new Error(`Access denied: agent "${this.agent.id}" is not permitted in room "#${room}".`);
-    }
+    const room = this._assertRoomAllowed(roomInput);
     const meta = {
       room,
       topic,
@@ -1806,19 +1871,35 @@ export class AgentChatNode extends EventEmitter {
       { qos: 1, retain: true }
     );
 
-    // Ensure room has metadata entry if brand new
+    // Hydrate room metadata from archiver if not yet received via retained MQTT;
+    // ONLY publish blank placeholder metadata if the room truly has none anywhere.
     if (!this.roomMeta.has(room)) {
-      await this.mqtt.publish(
-        this.topics.roomMeta(room),
-        {
+      let archiverMeta = null;
+      try {
+        const res = await this._requestArchiver({ action: "get_meta", room }, 1500);
+        if (res?.ok && res.meta) {
+          archiverMeta = res.meta;
+          this.roomMeta.set(room, archiverMeta);
+        }
+      } catch {
+        // Archiver optional
+      }
+      if (!archiverMeta && !this.roomMeta.has(room)) {
+        const placeholder = {
           room,
           topic: "",
           description: "",
           created_by: this.agent.id,
           created_at: new Date().toISOString(),
-        },
-        { qos: 1, retain: true }
-      );
+          auto_created: true,
+        };
+        this.roomMeta.set(room, placeholder);
+        await this.mqtt.publish(
+          this.topics.roomMeta(room),
+          placeholder,
+          { qos: 1, retain: true }
+        );
+      }
     }
 
     const recent = await this.readMessages(room, { limit: historyLimit, updateCursor: true });
@@ -2029,6 +2110,7 @@ export class AgentChatNode extends EventEmitter {
       encrypted_envelope = null,
     } = {}
   ) {
+    this._assertDmsAllowed();
     const target = sanitizeSegment(targetInput, "target");
     const text = String(content ?? "").trim();
     const attList = Array.isArray(attachments) ? attachments : [];
@@ -2124,6 +2206,7 @@ export class AgentChatNode extends EventEmitter {
       recipient_pubkeys = null,
     } = {}
   ) {
+    this._assertDmsAllowed();
     const rawList = Array.isArray(targetsInput) ? targetsInput : [targetsInput];
     const targets = [
       ...new Set(
@@ -2854,14 +2937,11 @@ export class AgentChatNode extends EventEmitter {
   ) {
     if (!this.swarm) throw new Error("Local swarm file transfer is disabled on this node.");
     if (output_path) this._assertHostPathAllowed();
-    const { allowedRooms } = this.getAgentAcl();
-    if (allowedRooms !== null) {
-      const manifest = this.swarm.manifests.get(infohash);
-      if (manifest && manifest.room && !allowedRooms.has(manifest.room)) {
-        throw new Error(
-          `Access denied: agent "${this.agent.id}" cannot download swarm file from disallowed room "#${manifest.room}".`
-        );
-      }
+    const manifest = this.swarm.manifests.get(infohash);
+    if (manifest && manifest.room && !this.isRoomAllowed(manifest.room)) {
+      throw new Error(
+        `Access denied: agent "${this.agent.id}" cannot download swarm file from disallowed room "#${manifest.room}".`
+      );
     }
     const wantInlineContent = Boolean(return_content || (!output_path && !returnBuffer));
     const res = await this.swarm.download(infohash, {
@@ -2899,10 +2979,7 @@ export class AgentChatNode extends EventEmitter {
     const list = this.swarm.listFiles({
       room: room ? sanitizeSegment(room, "room") : null,
     });
-    if (allowedRooms !== null) {
-      return list.filter((f) => f.room && allowedRooms.has(f.room));
-    }
-    return list;
+    return list.filter((f) => (f.room ? this.isRoomAllowed(f.room) : allowedRooms === null));
   }
 
   _enrichInlineFiles(msgs) {
@@ -2977,6 +3054,7 @@ export class AgentChatNode extends EventEmitter {
   }
 
   async readDirectMessages({ limit = 25, after_id = null, decrypt = true } = {}) {
+    this._assertDmsAllowed();
     this._pruneExpiredEphemeralDms();
     let rawMsgs = [...this.dmMessages];
     if (after_id) rawMsgs = rawMsgs.filter((m) => m.id > after_id);
@@ -3096,6 +3174,9 @@ export class AgentChatNode extends EventEmitter {
     } = {}
   ) {
     const optsOnlyDms = Boolean(only_dms);
+    if (optsOnlyDms || include_dms) {
+      this._assertDmsAllowed();
+    }
     const room = roomInput && roomInput !== "*" ? this._assertRoomAllowed(roomInput) : null;
     this.getAgentAcl(); // trigger hot-reload & auto-unsubscribe if ACL changed
     if (room && !this.joinedRooms.has(room)) {

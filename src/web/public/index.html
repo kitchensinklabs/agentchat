@@ -41,19 +41,64 @@
       font-family: var(--sans); font-size: 14px; overflow: hidden;
     }
     .app {
+      --sidebar-w: 260px;
+      --md-pane-w: 540px;
       display: grid;
-      grid-template-columns: 260px 1fr;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
       height: 100vh;
     }
     .app.drawer-open {
-      grid-template-columns: 260px 1fr 340px;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr) 340px;
+    }
+    .app.md-open {
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--md-pane-w);
+    }
+    .app.sidebar-collapsed {
+      grid-template-columns: 0px minmax(0, 1fr);
+    }
+    .app.sidebar-collapsed.drawer-open {
+      grid-template-columns: 0px minmax(0, 1fr) 340px;
+    }
+    .app.sidebar-collapsed.md-open {
+      grid-template-columns: 0px minmax(0, 1fr) var(--md-pane-w);
+    }
+    .app.sidebar-resizing, .app.sidebar-resizing * {
+      cursor: col-resize !important;
+      user-select: none !important;
     }
 
     /* Sidebar */
     .sidebar {
+      position: relative;
       background: var(--bg-elev);
       border-right: 1px solid var(--border);
       display: flex; flex-direction: column; overflow: hidden;
+      min-width: 0;
+      contain: layout style;
+    }
+    .app.sidebar-collapsed .sidebar {
+      border-right: none;
+      visibility: hidden;
+      pointer-events: none;
+    }
+    .app.sidebar-collapsed .mobile-menu-btn {
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .sidebar-resizer {
+      position: absolute; top: 0; right: 0; bottom: 0; width: 7px;
+      cursor: col-resize; z-index: 25; touch-action: none;
+    }
+    .sidebar-resizer::after {
+      content: ""; position: absolute; top: 0; right: 0; bottom: 0; width: 2px;
+      background: transparent; transition: background 0.12s ease;
+    }
+    .sidebar-resizer:hover::after,
+    .app.sidebar-resizing .sidebar-resizer::after {
+      background: var(--accent);
+    }
+    .sidebar-collapse-btn {
+      margin-left: auto; padding: 1px 7px; font-size: 13px; line-height: 1.2;
+      flex-shrink: 0;
     }
     .brand {
       padding: 16px 16px 12px;
@@ -207,6 +252,13 @@
     .att-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .att-meta { min-width: 0; }
     .att-name { font-weight: 600; color: var(--text); word-break: break-all; }
+    .att-name.att-md-open { cursor: pointer; transition: color 0.12s; }
+    .att-name.att-md-open:hover { color: var(--accent); text-decoration: underline; }
+    .att-btns { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap; }
+    .md-pill {
+      color: var(--accent); background: rgba(96, 165, 250, 0.14);
+      padding: 1px 6px; border-radius: 4px;
+    }
     .att-sub {
       font-size: 11px; font-family: var(--mono); color: var(--muted); margin-top: 3px;
       display: flex; gap: 8px; flex-wrap: wrap;
@@ -377,11 +429,189 @@
       .msg-tools { opacity: 0.82; }
     }
 
+    /* Markdown document viewer right pane */
+    .md-pane {
+      display: none; position: relative;
+      background: var(--bg-elev); border-left: 1px solid var(--border);
+      flex-direction: column; overflow: hidden; min-width: 0; height: 100vh;
+      contain: layout style paint;
+    }
+    .app.md-open .md-pane { display: flex; }
+    .md-resizer {
+      position: absolute; top: 0; left: 0; bottom: 0; width: 7px;
+      cursor: col-resize; z-index: 25; touch-action: none;
+    }
+    .md-resizer::after {
+      content: ""; position: absolute; top: 0; left: 0; bottom: 0; width: 2px;
+      background: transparent; transition: background 0.12s ease;
+    }
+    .md-resizer:hover::after,
+    .app.sidebar-resizing .md-resizer::after {
+      background: var(--accent);
+    }
+    .md-head {
+      display: flex; flex-direction: column; gap: 6px;
+      padding: 10px 14px 10px 16px; border-bottom: 1px solid var(--border);
+      background: var(--bg-elev); flex-shrink: 0;
+    }
+    .md-head-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0;
+    }
+    .md-title {
+      margin: 0; font-size: 13.5px; font-weight: 700; color: var(--text);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+    }
+    .md-head-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    }
+    .md-meta {
+      font-size: 11px; font-family: var(--mono); color: var(--muted);
+      display: flex; gap: 8px; flex-wrap: wrap; min-width: 0;
+    }
+    .md-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+    .md-seg {
+      display: inline-flex; background: var(--bg); border: 1px solid var(--border);
+      border-radius: 6px; padding: 2px; gap: 2px;
+    }
+    .md-seg button {
+      background: transparent; border: none; color: var(--muted);
+      font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 4px; cursor: pointer;
+    }
+    .md-seg button:hover { color: var(--text); }
+    .md-seg button.active { background: rgba(96, 165, 250, 0.2); color: var(--text); }
+    .md-actions .icon-btn { font-size: 11px; padding: 3px 8px; text-decoration: none; display: inline-flex; align-items: center; }
+    .md-close-btn {
+      background: transparent; color: var(--muted); border: 1px solid var(--border);
+      border-radius: 6px; width: 24px; height: 24px; font-size: 15px; line-height: 1;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .md-close-btn:hover { color: var(--text); background: var(--bg-hover); }
+    .md-body {
+      flex: 1; overflow-y: auto; overflow-x: hidden; padding: 18px 20px 28px; background: var(--bg);
+      contain: layout style paint;
+    }
+    .md-status {
+      padding: 28px 14px; text-align: center; color: var(--muted); font-size: 13px; line-height: 1.55;
+    }
+    .md-status.error { color: var(--danger); }
+    .md-raw {
+      margin: 0; font-family: var(--mono); font-size: 12px; line-height: 1.55;
+      color: var(--text); white-space: pre-wrap; word-break: break-word;
+      background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px 14px;
+    }
+
+    /* Rendered Markdown document typography */
+    .md-doc {
+      color: var(--text); font-size: 13.5px; line-height: 1.62; word-break: break-word;
+      max-width: 100%;
+    }
+    .md-doc > *:first-child { margin-top: 0; }
+    .md-doc > *:last-child { margin-bottom: 0; }
+    .md-doc h1, .md-doc h2, .md-doc h3, .md-doc h4, .md-doc h5, .md-doc h6 {
+      margin: 1.3em 0 0.5em; font-weight: 700; line-height: 1.3; color: #f3f7ff;
+    }
+    .md-doc h1 { font-size: 1.48em; padding-bottom: 0.3em; border-bottom: 1px solid var(--border); }
+    .md-doc h2 { font-size: 1.24em; padding-bottom: 0.24em; border-bottom: 1px solid rgba(37, 48, 71, 0.75); }
+    .md-doc h3 { font-size: 1.08em; color: #dbeafe; }
+    .md-doc h4 { font-size: 0.98em; }
+    .md-doc h5, .md-doc h6 { font-size: 0.92em; color: var(--muted); }
+    .md-doc p { margin: 0.65em 0; }
+    .md-doc hr { border: none; border-top: 1px solid var(--border); margin: 1.25em 0; }
+    .md-doc a { color: var(--accent); text-decoration: none; }
+    .md-doc a:hover { text-decoration: underline; }
+    .md-doc strong { color: #f8fafc; font-weight: 700; }
+    .md-doc del { color: var(--muted); }
+    .md-doc code {
+      font-family: var(--mono); font-size: 0.86em; background: var(--bg-card);
+      border: 1px solid rgba(37, 48, 71, 0.85); padding: 1px 4px; border-radius: 4px;
+      color: #c7e2ff;
+    }
+    .md-doc .md-file-ref {
+      display: inline-flex; align-items: center; gap: 3px;
+      font-family: var(--mono); font-size: 0.85em;
+      background: rgba(34, 211, 238, 0.1); border: 1px solid rgba(34, 211, 238, 0.3);
+      color: var(--gemini); padding: 0 5px; border-radius: 4px;
+    }
+    .md-doc .md-code-block {
+      margin: 0.85em 0; border: 1px solid var(--border); border-radius: 8px;
+      background: #070a0f; overflow: hidden;
+      content-visibility: auto; contain-intrinsic-size: auto 160px;
+    }
+    .md-doc .md-code-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 4px 10px; background: var(--bg-elev); border-bottom: 1px solid var(--border);
+      font-family: var(--mono); font-size: 11px; color: var(--muted);
+    }
+    .md-doc .md-code-block pre {
+      margin: 0; padding: 10px 12px; overflow-x: auto; line-height: 1.5;
+      font-family: var(--mono); font-size: 12px; color: #dbe7f7;
+    }
+    .md-doc .md-code-block pre code {
+      background: transparent; border: none; padding: 0; color: inherit; font-size: inherit;
+    }
+    .md-doc ul, .md-doc ol { margin: 0.55em 0; padding-left: 1.55em; }
+    .md-doc li { margin: 0.25em 0; }
+    .md-doc li > ul, .md-doc li > ol { margin: 0.2em 0; }
+    .md-doc li.md-task { list-style: none; margin-left: -1.2em; }
+    .md-doc .md-check {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 14px; height: 14px; border-radius: 4px; margin-right: 6px;
+      border: 1px solid var(--border); background: var(--bg-card);
+      font-size: 10px; vertical-align: -2px; color: var(--human);
+    }
+    .md-doc .md-check.checked {
+      background: rgba(52, 211, 153, 0.18); border-color: rgba(52, 211, 153, 0.55);
+    }
+    .md-doc blockquote {
+      margin: 0.8em 0; padding: 7px 12px; border-left: 3px solid var(--accent);
+      background: rgba(96, 165, 250, 0.06); border-radius: 0 7px 7px 0; color: #cbd5e1;
+    }
+    .md-doc blockquote > *:first-child { margin-top: 0; }
+    .md-doc blockquote > *:last-child { margin-bottom: 0; }
+    .md-doc blockquote.md-alert-warning, .md-doc blockquote.md-alert-caution {
+      border-left-color: var(--claude); background: rgba(251, 146, 60, 0.08);
+    }
+    .md-doc blockquote.md-alert-tip {
+      border-left-color: var(--human); background: rgba(52, 211, 153, 0.08);
+    }
+    .md-doc blockquote.md-alert-important {
+      border-left-color: var(--codex); background: rgba(192, 132, 252, 0.08);
+    }
+    .md-doc .md-alert-title {
+      font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+      margin-bottom: 3px; color: var(--text);
+    }
+    .md-doc .md-table-wrap {
+      margin: 0.85em 0; overflow-x: auto; border: 1px solid var(--border); border-radius: 8px;
+      content-visibility: auto; contain-intrinsic-size: auto 220px;
+    }
+    .md-doc table {
+      width: 100%; border-collapse: collapse; font-size: 12.5px; line-height: 1.45;
+    }
+    .md-doc th, .md-doc td {
+      padding: 6px 9px; border-bottom: 1px solid var(--border);
+      border-right: 1px solid rgba(37, 48, 71, 0.55); text-align: left; vertical-align: top;
+    }
+    .md-doc th:last-child, .md-doc td:last-child { border-right: none; }
+    .md-doc tr:last-child td { border-bottom: none; }
+    .md-doc thead th {
+      background: var(--bg-card); color: #f1f5f9; font-weight: 700;
+    }
+    .md-doc tbody tr:nth-child(even) { background: rgba(255, 255, 255, 0.018); }
+    .md-doc tbody tr:hover { background: rgba(96, 165, 250, 0.05); }
+
     /* Responsive phone / narrow-viewport layout (desktop >820px untouched) */
     @media (max-width: 820px) {
-      .app, .app.drawer-open {
+      .app, .app.drawer-open, .app.md-open, .app.sidebar-collapsed, .app.sidebar-collapsed.drawer-open, .app.sidebar-collapsed.md-open {
         grid-template-columns: 1fr;
         height: 100dvh;
+      }
+      .sidebar-resizer, .sidebar-collapse-btn, .md-resizer { display: none; }
+      .app.sidebar-collapsed .sidebar {
+        border-right: 1px solid var(--border);
+        visibility: visible;
+        pointer-events: auto;
       }
       .main {
         height: 100dvh;
@@ -457,15 +687,25 @@
       #attachBtn { padding: 9px 10px; }
       #sendBtn { padding: 9px 13px; }
       .typing-bar { padding: 0 12px 4px; }
+      .md-pane {
+        position: fixed; inset: 0; z-index: 80;
+        width: 100vw; height: 100dvh; border-left: none;
+      }
+      .md-head { padding: 10px 12px; }
+      .md-body { padding: 14px 14px 26px; }
     }
   </style>
 </head>
 <body>
   <div class="mobile-backdrop" id="mobileBackdrop"></div>
   <div class="app" id="app">
-    <aside class="sidebar">
+    <aside class="sidebar" id="sidebar">
       <div class="brand">
-        <h1>AgentChat <span class="pill" id="tlsBadge">MQTTS</span></h1>
+        <h1>
+          <span>AgentChat</span>
+          <span class="pill" id="tlsBadge">MQTTS</span>
+          <button type="button" class="icon-btn sidebar-collapse-btn" id="collapseSidebarBtn" title="Collapse sidebar" aria-label="Collapse sidebar">&laquo;</button>
+        </h1>
         <div class="sub" id="brokerInfo">Connecting…</div>
         <div style="margin-top:8px; display:flex; align-items:center; justify-content:space-between; gap:6px;">
           <span style="font-size:12px; color:var(--human); font-weight:600;" id="myNickLabel">Nick: Human</span>
@@ -500,6 +740,7 @@
         </div>
         <div id="peerList"></div>
       </div>
+      <div class="sidebar-resizer" id="sidebarResizer" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" title="Drag to resize sidebar · Double-click to reset"></div>
     </aside>
 
     <main class="main" id="mainPane">
@@ -551,6 +792,28 @@
       </div>
       <div class="drawer-body" id="swarmDrawerBody"></div>
     </aside>
+
+    <aside class="md-pane" id="mdPane" aria-label="Markdown document viewer">
+      <div class="md-resizer" id="mdResizer" role="separator" aria-orientation="vertical" aria-label="Resize document pane" title="Drag to resize · Double-click to reset"></div>
+      <div class="md-head">
+        <div class="md-head-top">
+          <h3 class="md-title" id="mdModalTitle">Document</h3>
+          <button type="button" class="md-close-btn" id="mdCloseBtn" aria-label="Close document pane" title="Close (Esc)">&times;</button>
+        </div>
+        <div class="md-head-bar">
+          <div class="md-meta" id="mdModalMeta"></div>
+          <div class="md-actions">
+            <div class="md-seg" role="tablist" aria-label="View mode">
+              <button type="button" id="mdModeRendered" class="active" role="tab" aria-selected="true">Rendered</button>
+              <button type="button" id="mdModeRaw" role="tab" aria-selected="false">Raw</button>
+            </div>
+            <button type="button" class="icon-btn" id="mdCopyBtn">Copy</button>
+            <a class="icon-btn" id="mdDownloadBtn" href="#" download>Download</a>
+          </div>
+        </div>
+      </div>
+      <div class="md-body" id="mdModalBody"></div>
+    </aside>
   </div>
 
   <script>
@@ -558,7 +821,6 @@
       codex: "var(--codex)",
       gemini: "var(--gemini)",
       claude: "var(--claude)",
-      "claude-cvp": "#f472b6",
       human: "var(--human)",
     };
 
@@ -577,7 +839,7 @@
       onlineAgents: new Map(),
       typingByRoom: new Map(),
       replyTo: null,
-      mentionAc: { open: false, matches: [], index: 0, start: 0, end: 0 },
+      mentionAc: { open: false, trigger: "@", matches: [], index: 0, start: 0, end: 0 },
       mentionCycle: null,
       pendingFiles: [],
       pendingInlineImages: [],
@@ -715,22 +977,22 @@
       blush: "😊", relaxed: "☺️", slight_smile: "🙂", slightly_smiling_face: "🙂",
       yum: "😋", stuck_out_tongue: "😛", stuck_out_tongue_winking_eye: "😜", zany_face: "🤪",
       halo: "😇", innocent: "😇", smirk: "😏", relieved: "😌", heart_eyes: "😍", star_struck: "🤩",
-      smiling_face_with_3_hearts: "🥰", kissing_heart: "😘", pleading_face: "🥺", flushed: "😳",
-      rolling_eyes: "🙄", raised_eyebrow: "🤨", monocle_face: "🧐", shushing_face: "🤫",
+      smiling_face_with_3_hearts: "🥰", kissing_heart: "😘", pleading_face: "🥺", pleading: "🥺", flushed: "😳",
+      rolling_eyes: "🙄", raised_eyebrow: "🤨", eyebrow: "🤨", monocle_face: "🧐", monocle: "🧐", shushing_face: "🤫", shush: "🤫",
       pensive: "😔", disappointed: "😞", worried: "😟", confused: "😕",
-      angry: "😠", rage: "😡", triumph: "😤", clown_face: "🤡", poop: "💩",
-      lol: "😂", joy: "😂", rofl: "🤣", sweat_smile: "😅", wink: "😉",
+      angry: "😠", rage: "😡", triumph: "😤", clown_face: "🤡", clown: "🤡", poop: "💩",
+      lol: "😂", joy: "😂", rofl: "🤣", sweat_smile: "😅", sweat: "😓", wink: "😉",
       sunglasses: "😎", cool: "😎", nerd: "🤓", cowboy: "🤠", thinking: "🤔",
       shrug: "🤷", facepalm: "🤦", salute: "🫡", saluting_face: "🫡",
-      exploding_head: "🤯", mindblown: "🤯", melting_face: "🫠", upside_down: "🙃",
-      sob: "😭", cry: "😢", grimacing: "😬", neutral_face: "😐", expressionless: "😑",
-      astonished: "😲", scream: "😱", sleepy: "😴", dizzy_face: "😵",
+      exploding_head: "🤯", mindblown: "🤯", melting_face: "🫠", melting: "🫠", upside_down: "🙃",
+      sob: "😭", cry: "😢", grimacing: "😬", grimace: "😬", neutral_face: "😐", expressionless: "😑",
+      astonished: "😲", scream: "😱", sleepy: "😴", sleep: "😴", dizzy_face: "😵", dizzy: "😵",
       heart: "❤️", red_heart: "❤️", orange_heart: "🧡", yellow_heart: "💛",
       green_heart: "💚", blue_heart: "💙", purple_heart: "💜", broken_heart: "💔",
       "+1": "👍", thumbsup: "👍", "-1": "👎", thumbsdown: "👎",
       ok_hand: "👌", v: "✌️", peace: "✌️", crossed_fingers: "🤞",
       horns: "🤘", the_horns: "🤘", sign_of_the_horns: "🤘", metal: "🤘", rock_on: "🤘",
-      wave: "👋", clap: "👏", raised_hands: "🙌", praise: "🙌", pray: "🙏",
+      wave: "👋", waving: "👋", clap: "👏", raised_hands: "🙌", praise: "🙌", pray: "🙏",
       handshake: "🤝", muscle: "💪", eyes: "👀", brain: "🧠",
       fire: "🔥", rocket: "🚀", sparkles: "✨", star: "⭐", star2: "🌟",
       zap: "⚡", boom: "💥", 100: "💯", crown: "👑", trophy: "🏆",
@@ -748,7 +1010,7 @@
       tophat: "🎩", hat: "🎩", coffee: "☕", pizza: "🍕", taco: "🌮", beer: "🍺",
       crescent_moon: "🌙", moon: "🌙", full_moon: "🌕", new_moon: "🌑", sun: "☀️", sunny: "☀️", zzz: "💤",
       anchor: "⚓", compass: "🧭", owl: "🦉", eagle: "🦅", feather: "🪶",
-      sailboat: "⛵", boat: "⛵", ferry: "⛴️", speedboat: "🚤", canoe: "🛶", ocean: "🌊", pirate: "🏴‍☠️", pirate_flag: "🏴‍☠️", black_flag: "🏴", white_flag: "🏳️", checkered_flag: "🏁", red_flag: "🚩", helm: "☸️",
+      sailboat: "⛵", boat: "⛵", ferry: "⛴️", speedboat: "🚤", canoe: "🛶", ocean: "🌊", waves: "🌊", water_wave: "🌊", ocean_wave: "🌊", pirate: "🏴‍☠️", pirate_flag: "🏴‍☠️", black_flag: "🏴", white_flag: "🏳️", checkered_flag: "🏁", red_flag: "🚩", helm: "☸️",
       hug: "🤗", hugging: "🤗",
     };
 
@@ -778,6 +1040,504 @@
       html = html.replace(/(^|[\s([{"'])(@[a-zA-Z0-9._-]+)/g, '$1<span class="mention">$2</span>');
       html = html.replace(/@@PRESERVED_(\d+)@@/g, (_, i) => preserved[Number(i)]);
       return html;
+    }
+
+    const MD_MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
+    const mdContentCache = new Map();
+    const mdRenderedHtmlCache = new Map();
+    const inlineMdRegistry = new Map();
+    const mdModalState = {
+      open: false,
+      mode: "rendered",
+      rawText: "",
+      renderedHtml: "",
+      activeKey: "",
+      name: "",
+      dlUrl: "#",
+      loadSeq: 0,
+    };
+
+    function isMarkdownAttachment(name, mime) {
+      const m = String(mime || "").split(";")[0].trim().toLowerCase();
+      if (m === "text/markdown" || m === "text/x-markdown") return true;
+      return /\.(md|markdown|mdown|mkd)$/i.test(String(name || "").trim());
+    }
+
+    function decodeBase64Utf8(b64) {
+      const clean = String(b64 || "").replace(/\s+/g, "");
+      const bin = atob(clean);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    }
+
+    function slugifyHeading(text) {
+      return String(text || "")
+        .toLowerCase()
+        .replace(/[`*_~[\]()]/g, "")
+        .replace(/[^a-z0-9\s-]/g, "")
+        .trim()
+        .replace(/\s+/g, "-");
+    }
+
+    function splitTableRow(line) {
+      let s = String(line || "").trim();
+      if (s.startsWith("|")) s = s.slice(1);
+      if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+      const cells = [];
+      let cur = "";
+      let inCode = false;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (ch === "\\" && !inCode && i + 1 < s.length && s[i + 1] === "|") {
+          cur += "|";
+          i++;
+          continue;
+        }
+        if (ch === "`") {
+          inCode = !inCode;
+          cur += ch;
+          continue;
+        }
+        if (ch === "|" && !inCode) {
+          cells.push(cur.trim());
+          cur = "";
+          continue;
+        }
+        cur += ch;
+      }
+      cells.push(cur.trim());
+      return cells;
+    }
+
+    function parseTableAlignments(line) {
+      const s = String(line || "").trim();
+      if (!s.includes("-") || !/^\|?[\s:|-]+\|?$/.test(s)) return null;
+      const cols = splitTableRow(s);
+      if (cols.length === 0) return null;
+      const aligns = [];
+      for (const col of cols) {
+        if (!/^:?-{3,}:?$/.test(col)) return null;
+        if (col.startsWith(":") && col.endsWith(":")) aligns.push("center");
+        else if (col.endsWith(":")) aligns.push("right");
+        else aligns.push("left");
+      }
+      return aligns;
+    }
+
+    function applyInlineStyles(escapedText) {
+      let out = expandShortcodes(escapedText);
+      // Bare https/http URLs (not already inside tags)
+      out = out.replace(
+        /(^|[\s(>])(https?:\/\/[^\s<>"')\]\u0000]+)/g,
+        (_, pre, url) => {
+          const trimmed = url.replace(/[.,;:!?]+$/, "");
+          const tail = url.slice(trimmed.length);
+          return `${pre}<a href="${trimmed}" target="_blank" rel="noopener noreferrer">${trimmed}</a>${tail}`;
+        }
+      );
+      out = out.replace(/\*\*([^\n*](?:[^\n]*?[^\n*])?)\*\*/g, "<strong>$1</strong>");
+      out = out.replace(/(^|[\s(])__([^\n_](?:[^\n]*?[^\n_])?)__(?=[\s).,!?:;]|$)/g, "$1<strong>$2</strong>");
+      out = out.replace(/~~([^\n~](?:[^\n]*?[^\n~])?)~~/g, "<del>$1</del>");
+      out = out.replace(/(^|[\s(>])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?=[\s).,!?:;<]|$)/g, "$1<em>$2</em>");
+      out = out.replace(/(^|[\s(>])_([^\s_\n](?:[^_\n]*?[^\s_\n])?)_(?=[\s).,!?:;<]|$)/g, "$1<em>$2</em>");
+      return out;
+    }
+
+    function renderMarkdownInline(raw) {
+      let src = String(raw || "").replace(/\u0000/g, "");
+      const tokens = [];
+      const stash = (html) => {
+        const idx = tokens.length;
+        tokens.push(html);
+        return `\u0000T${idx}\u0000`;
+      };
+
+      // 1. Inline code spans (double-backtick then single-backtick)
+      src = src.replace(/``([^`\n]+(?:`[^`\n]+)*)``/g, (_, code) => stash(`<code>${esc(code.trim())}</code>`));
+      src = src.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code>${esc(code)}</code>`));
+
+      // 2. Markdown images and links with strict URL scheme allowlist
+      src = src.replace(/(!?)\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g, (_, bang, label, rawHref) => {
+        const href = String(rawHref || "").trim();
+        const labelHtml = applyInlineStyles(esc(label));
+        if (/^(https?:\/\/|mailto:)/i.test(href) && !/[\u0000-\u001f]/.test(href)) {
+          const text = bang ? `🖼 ${labelHtml}` : labelHtml;
+          return stash(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${text}</a>`);
+        }
+        if (/^file:\/\//i.test(href)) {
+          return stash(`<span class="md-file-ref" title="${esc(href)}">${labelHtml}</span>`);
+        }
+        if (/^#[a-zA-Z0-9_-]+$/.test(href)) {
+          return stash(`<a href="#" class="md-anchor-link" data-anchor="${esc(href.slice(1).toLowerCase())}">${labelHtml}</a>`);
+        }
+        return stash(bang ? `[Image: ${esc(label)}]` : esc(label));
+      });
+
+      // 3. Escape all remaining raw text so HTML tags can never pass through
+      let out = applyInlineStyles(esc(src));
+
+      // 4. Restore stashed tokens (two passes allow inline code inside links)
+      for (let pass = 0; pass < 2; pass++) {
+        if (!out.includes("\u0000T")) break;
+        out = out.replace(/\u0000T(\d+)\u0000/g, (_, i) => tokens[Number(i)] ?? "");
+      }
+      return out;
+    }
+
+    function renderMarkdownDocument(mdText, depth = 0) {
+      const normalized = String(mdText || "").replace(/\u0000/g, "").replace(/\r\n?/g, "\n");
+      const lines = normalized.split("\n");
+      const out = [];
+      let i = 0;
+
+      const isBlockStart = (idx) => {
+        if (idx >= lines.length) return true;
+        const l = lines[idx];
+        if (/^\s*$/.test(l)) return true;
+        if (/^\s{0,3}(```|~~~)/.test(l)) return true;
+        if (/^\s{0,3}#{1,6}\s+/.test(l)) return true;
+        if (/^\s{0,3}(?:[-*_]\s*){3,}$/.test(l)) return true;
+        if (/^\s{0,3}>\s?/.test(l)) return true;
+        if (/^\s*(?:[-*+]|\d+\.)\s+/.test(l)) return true;
+        if (idx + 1 < lines.length && l.includes("|") && parseTableAlignments(lines[idx + 1])) return true;
+        return false;
+      };
+
+      while (i < lines.length) {
+        const line = lines[i];
+
+        if (/^\s*$/.test(line)) {
+          i++;
+          continue;
+        }
+
+        // Fenced code block
+        const fenceMatch = /^\s{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
+        if (fenceMatch) {
+          const fenceChar = fenceMatch[1][0];
+          const fenceLen = fenceMatch[1].length;
+          const lang = fenceMatch[2].trim().split(/\s+/)[0] || "";
+          const codeLines = [];
+          i++;
+          const closeRe = new RegExp(`^\\s{0,3}${fenceChar}{${fenceLen},}\\s*$`);
+          while (i < lines.length && !closeRe.test(lines[i])) {
+            codeLines.push(lines[i]);
+            i++;
+          }
+          if (i < lines.length) i++;
+          const langLabel = lang ? esc(lang) : "code";
+          out.push(
+            `<div class="md-code-block"><div class="md-code-head"><span>${langLabel}</span><button type="button" class="mini-btn md-copy-code">Copy</button></div><pre><code>${esc(codeLines.join("\n"))}</code></pre></div>`
+          );
+          continue;
+        }
+
+        // ATX Heading
+        const hMatch = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+        if (hMatch) {
+          const level = hMatch[1].length;
+          const slug = slugifyHeading(hMatch[2]);
+          out.push(`<h${level}${slug ? ` id="md-h-${esc(slug)}"` : ""}>${renderMarkdownInline(hMatch[2])}</h${level}>`);
+          i++;
+          continue;
+        }
+
+        // Horizontal rule
+        if (/^\s{0,3}(?:[-*_]\s*){3,}$/.test(line)) {
+          out.push("<hr />");
+          i++;
+          continue;
+        }
+
+        // Blockquote / GitHub Alert callout
+        if (/^\s{0,3}>\s?/.test(line)) {
+          const qLines = [];
+          while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+            qLines.push(lines[i].replace(/^\s{0,3}>\s?/, ""));
+            i++;
+          }
+          const alertMatch = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i.exec(qLines[0] || "");
+          if (alertMatch && depth < 4) {
+            const kind = alertMatch[1].toLowerCase();
+            const inner = renderMarkdownDocument(qLines.slice(1).join("\n"), depth + 1);
+            out.push(`<blockquote class="md-alert-${esc(kind)}"><div class="md-alert-title">${esc(alertMatch[1].toUpperCase())}</div>${inner}</blockquote>`);
+          } else {
+            const inner = depth < 4
+              ? renderMarkdownDocument(qLines.join("\n"), depth + 1)
+              : `<p>${renderMarkdownInline(qLines.join(" "))}</p>`;
+            out.push(`<blockquote>${inner}</blockquote>`);
+          }
+          continue;
+        }
+
+        // GFM Table
+        if (i + 1 < lines.length && line.includes("|")) {
+          const aligns = parseTableAlignments(lines[i + 1]);
+          if (aligns) {
+            const headerCells = splitTableRow(line);
+            const colCount = Math.max(headerCells.length, aligns.length);
+            i += 2;
+            const bodyRows = [];
+            while (i < lines.length && !/^\s*$/.test(lines[i]) && lines[i].includes("|")) {
+              if (/^\s{0,3}(```|~~~|#{1,6}\s+)/.test(lines[i])) break;
+              bodyRows.push(splitTableRow(lines[i]));
+              i++;
+            }
+            const thHtml = Array.from({ length: colCount }, (_, c) => {
+              const al = aligns[c] && aligns[c] !== "left" ? ` style="text-align:${aligns[c]}"` : "";
+              return `<th${al}>${renderMarkdownInline(headerCells[c] || "")}</th>`;
+            }).join("");
+            const tbHtml = bodyRows
+              .map((row) => {
+                const tds = Array.from({ length: colCount }, (_, c) => {
+                  const al = aligns[c] && aligns[c] !== "left" ? ` style="text-align:${aligns[c]}"` : "";
+                  return `<td${al}>${renderMarkdownInline(row[c] || "")}</td>`;
+                }).join("");
+                return `<tr>${tds}</tr>`;
+              })
+              .join("");
+            out.push(`<div class="md-table-wrap"><table><thead><tr>${thHtml}</tr></thead><tbody>${tbHtml}</tbody></table></div>`);
+            continue;
+          }
+        }
+
+        // Nested ordered / unordered / task lists
+        const listStart = /^(\s*)([-*+]|\d+\.)\s+(.*)$/.exec(line);
+        if (listStart) {
+          const items = [];
+          while (i < lines.length) {
+            const cur = lines[i];
+            if (/^\s*$/.test(cur)) {
+              if (i + 1 < lines.length && /^(\s*)([-*+]|\d+\.)\s+/.test(lines[i + 1])) {
+                i++;
+                continue;
+              }
+              break;
+            }
+            const m = /^(\s*)([-*+]|\d+\.)\s+(.*)$/.exec(cur);
+            if (m) {
+              const indent = m[1].replace(/\t/g, "  ").length;
+              const type = /\d+\./.test(m[2]) ? "ol" : "ul";
+              const startNum = type === "ol" ? parseInt(m[2], 10) : 1;
+              items.push({ indent, type, startNum, text: m[3] });
+              i++;
+              continue;
+            }
+            if (items.length > 0 && /^\s{2,}\S/.test(cur) && !/^\s{0,3}(```|~~~)/.test(cur)) {
+              items[items.length - 1].text += " " + cur.trim();
+              i++;
+              continue;
+            }
+            break;
+          }
+
+          let html = "";
+          const stack = [];
+          const closeTop = () => {
+            const top = stack.pop();
+            if (top.liOpen) html += "</li>";
+            html += `</${top.type}>`;
+          };
+
+          for (const it of items) {
+            while (stack.length > 1 && it.indent < stack[stack.length - 1].indent) {
+              closeTop();
+            }
+            if (stack.length === 0) {
+              const startAttr = it.type === "ol" && it.startNum > 1 ? ` start="${it.startNum}"` : "";
+              html += `<${it.type}${startAttr}>`;
+              stack.push({ type: it.type, indent: it.indent, liOpen: false });
+            } else if (it.indent > stack[stack.length - 1].indent) {
+              const startAttr = it.type === "ol" && it.startNum > 1 ? ` start="${it.startNum}"` : "";
+              html += `<${it.type}${startAttr}>`;
+              stack.push({ type: it.type, indent: it.indent, liOpen: false });
+            } else if (it.type !== stack[stack.length - 1].type) {
+              closeTop();
+              const startAttr = it.type === "ol" && it.startNum > 1 ? ` start="${it.startNum}"` : "";
+              html += `<${it.type}${startAttr}>`;
+              stack.push({ type: it.type, indent: it.indent, liOpen: false });
+            } else if (stack[stack.length - 1].liOpen) {
+              html += "</li>";
+              stack[stack.length - 1].liOpen = false;
+            }
+
+            const taskMatch = /^\[( |x|X)\]\s+(.*)$/.exec(it.text);
+            if (taskMatch) {
+              const checked = taskMatch[1].toLowerCase() === "x";
+              html += `<li class="md-task"><span class="md-check${checked ? " checked" : ""}">${checked ? "✓" : ""}</span>${renderMarkdownInline(taskMatch[2])}`;
+            } else {
+              html += `<li>${renderMarkdownInline(it.text)}`;
+            }
+            stack[stack.length - 1].liOpen = true;
+          }
+          while (stack.length > 0) closeTop();
+          out.push(html);
+          continue;
+        }
+
+        // Paragraph (respecting trailing two-space hard breaks)
+        const pLines = [];
+        while (i < lines.length && !isBlockStart(i)) {
+          pLines.push(lines[i]);
+          i++;
+        }
+        if (pLines.length === 0) {
+          pLines.push(lines[i]);
+          i++;
+        }
+        const pHtml = pLines
+          .map((pl, idx) => {
+            const hardBreak = idx < pLines.length - 1 && /(?:  |\\)$/.test(pl);
+            const cleaned = pl.replace(/(?:  |\\)$/, "");
+            return renderMarkdownInline(cleaned) + (hardBreak ? "<br />" : idx < pLines.length - 1 ? " " : "");
+          })
+          .join("");
+        out.push(`<p>${pHtml}</p>`);
+      }
+
+      return out.join("\n");
+    }
+
+    function syncMarkdownViewMode() {
+      const body = $("mdModalBody");
+      if (!body) return;
+      const isRaw = mdModalState.mode === "raw";
+      $("mdModeRendered").classList.toggle("active", !isRaw);
+      $("mdModeRendered").setAttribute("aria-selected", String(!isRaw));
+      $("mdModeRaw").classList.toggle("active", isRaw);
+      $("mdModeRaw").setAttribute("aria-selected", String(isRaw));
+
+      const renderedEl = body.querySelector(".md-rendered-view");
+      const rawEl = body.querySelector(".md-raw-view");
+      if (renderedEl) renderedEl.hidden = isRaw;
+      if (rawEl) rawEl.hidden = !isRaw;
+    }
+
+    function renderMarkdownModalBody() {
+      const body = $("mdModalBody");
+      if (!body) return;
+      const frag = document.createDocumentFragment();
+
+      const renderedWrap = document.createElement("article");
+      renderedWrap.className = "md-doc md-rendered-view";
+      renderedWrap.innerHTML = mdModalState.renderedHtml;
+
+      const rawPre = document.createElement("pre");
+      rawPre.className = "md-raw md-raw-view";
+      rawPre.textContent = mdModalState.rawText;
+
+      frag.appendChild(renderedWrap);
+      frag.appendChild(rawPre);
+      body.replaceChildren(frag);
+      syncMarkdownViewMode();
+      body.scrollTop = 0;
+    }
+
+    function closeMarkdownModal() {
+      mdModalState.open = false;
+      mdModalState.loadSeq++;
+      mdModalState.activeKey = "";
+      $("app").classList.remove("md-open");
+      syncMobileBackdrop();
+    }
+
+    async function openMarkdownModal({ name, size = 0, infohash = "", sha256 = "", dlUrl = "", inlineKey = "" }) {
+      const body = $("mdModalBody");
+      if (!body) return;
+
+      const docKey = infohash ? `swarm:${infohash}` : inlineKey ? `inline:${inlineKey}` : `url:${dlUrl}`;
+      const app = $("app");
+      app.classList.remove("drawer-open", "sidebar-open");
+      app.classList.add("md-open");
+      syncMobileBackdrop();
+
+      if (mdModalState.open && mdModalState.activeKey === docKey && mdModalState.rawText) {
+        return;
+      }
+
+      const seq = ++mdModalState.loadSeq;
+      mdModalState.open = true;
+      mdModalState.activeKey = docKey;
+      mdModalState.mode = "rendered";
+      mdModalState.name = name || "document.md";
+      mdModalState.rawText = "";
+      mdModalState.renderedHtml = "";
+      mdModalState.dlUrl = dlUrl || "#";
+
+      const titleEl = $("mdModalTitle");
+      titleEl.textContent = `📝 ${mdModalState.name}`;
+      titleEl.title = mdModalState.name;
+
+      const metaParts = [];
+      if (size > 0) metaParts.push(fmtBytes(size));
+      if (infohash) metaParts.push(`swarm:${infohash.slice(0, 12)}…`);
+      else if (sha256) metaParts.push(`sha256:${sha256.slice(0, 12)}…`);
+      else if (inlineKey) metaParts.push("inline file");
+      $("mdModalMeta").innerHTML = metaParts.map((p) => `<span>${esc(p)}</span>`).join("");
+
+      const dlBtn = $("mdDownloadBtn");
+      dlBtn.href = dlUrl || "#";
+      dlBtn.download = mdModalState.name;
+      dlBtn.style.display = dlUrl ? "inline-flex" : "none";
+      $("mdCopyBtn").textContent = "Copy";
+
+      if (size > MD_MAX_PREVIEW_BYTES) {
+        body.innerHTML = `<div class="md-status error">This Markdown file is ${esc(fmtBytes(size))} (exceeds the ${esc(fmtBytes(MD_MAX_PREVIEW_BYTES))} in-browser preview limit). Use <strong>Download</strong> above to open it locally.</div>`;
+        return;
+      }
+
+      try {
+        let text = "";
+        if (inlineKey) {
+          const entry = inlineMdRegistry.get(inlineKey);
+          if (!entry) throw new Error("Inline attachment data is no longer in memory.");
+          text = decodeBase64Utf8(entry.b64);
+        } else if (infohash && mdContentCache.has(infohash)) {
+          text = mdContentCache.get(infohash);
+        } else if (dlUrl) {
+          body.innerHTML = `<div class="md-status">Fetching <strong>${esc(mdModalState.name)}</strong> from P2P swarm…</div>`;
+          const res = await fetch(dlUrl, { credentials: "same-origin" });
+          if (res.status === 401) {
+            window.location.replace("/");
+            return;
+          }
+          if (!res.ok) {
+            const errTxt = await res.text().catch(() => "");
+            throw new Error(errTxt || `HTTP ${res.status}`);
+          }
+          const cl = Number(res.headers.get("content-length") || 0);
+          if (cl > MD_MAX_PREVIEW_BYTES) {
+            throw new Error(`File exceeds ${fmtBytes(MD_MAX_PREVIEW_BYTES)} preview limit.`);
+          }
+          const buf = await res.arrayBuffer();
+          if (buf.byteLength > MD_MAX_PREVIEW_BYTES) {
+            throw new Error(`File exceeds ${fmtBytes(MD_MAX_PREVIEW_BYTES)} preview limit.`);
+          }
+          text = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+          if (infohash) mdContentCache.set(infohash, text);
+          const hdrSha = res.headers.get("x-swarm-sha256");
+          if (hdrSha && !sha256 && seq === mdModalState.loadSeq) {
+            $("mdModalMeta").insertAdjacentHTML("beforeend", `<span>sha256:${esc(hdrSha.slice(0, 12))}…</span>`);
+          }
+        } else {
+          throw new Error("No download source available for this file.");
+        }
+
+        if (seq !== mdModalState.loadSeq || !mdModalState.open) return;
+        mdModalState.rawText = text;
+        if (infohash && mdRenderedHtmlCache.has(infohash)) {
+          mdModalState.renderedHtml = mdRenderedHtmlCache.get(infohash);
+        } else {
+          const rendered = renderMarkdownDocument(text);
+          mdModalState.renderedHtml = rendered;
+          if (infohash) mdRenderedHtmlCache.set(infohash, rendered);
+        }
+        renderMarkdownModalBody();
+      } catch (err) {
+        if (seq !== mdModalState.loadSeq || !mdModalState.open) return;
+        body.innerHTML = `<div class="md-status error">Could not load Markdown preview: ${esc(err.message || String(err))}</div>`;
+      }
     }
 
     function colorFor(agentId) {
@@ -908,17 +1668,75 @@
       return candidates;
     }
 
-    function findMentionQuery(text, cursorPos) {
-      const before = text.slice(0, cursorPos);
-      const m = /(?:^|[\s([{"'—-])@([a-z0-9._-]*)$/i.exec(before);
-      if (!m) return null;
-      const query = m[1].toLowerCase();
-      const start = cursorPos - query.length - 1; // index of '@'
-      return { start, end: cursorPos, query };
+    function getChannelCandidates() {
+      const seen = new Set();
+      const candidates = [];
+      for (const r of state.rooms || []) {
+        const room = String(r?.room || "").trim();
+        if (!room || seen.has(room)) continue;
+        seen.add(room);
+        const topic = String(r?.topic || state.roomStatus.get(room)?.meta?.topic || "").trim();
+        const count = Number(r?.message_count ?? state.messagesByRoom.get(room)?.length ?? 0);
+        candidates.push({
+          id: room,
+          trigger: "#",
+          isChannel: true,
+          isActive: state.mode === "room" && state.activeRoom === room,
+          displayName: topic || (count > 0 ? `${count} msg${count === 1 ? "" : "s"}` : "channel"),
+        });
+      }
+      if (state.mode === "room" && state.activeRoom && !seen.has(state.activeRoom)) {
+        seen.add(state.activeRoom);
+        candidates.push({
+          id: state.activeRoom,
+          trigger: "#",
+          isChannel: true,
+          isActive: true,
+          displayName: "current channel",
+        });
+      }
+      for (const room of state.roomStatus.keys()) {
+        if (!room || seen.has(room)) continue;
+        seen.add(room);
+        candidates.push({
+          id: room,
+          trigger: "#",
+          isChannel: true,
+          isActive: state.mode === "room" && state.activeRoom === room,
+          displayName: String(state.roomStatus.get(room)?.meta?.topic || "").trim() || "channel",
+        });
+      }
+      return candidates;
     }
 
-    function matchMentionCandidates(query) {
+    function findMentionQuery(text, cursorPos) {
+      const before = text.slice(0, cursorPos);
+      const m = /(?:^|[\s([{"'—-])([@#])([a-z0-9._-]*)$/i.exec(before);
+      if (!m) return null;
+      const trigger = m[1];
+      const query = m[2].toLowerCase();
+      const start = cursorPos - query.length - 1; // index of '@' or '#'
+      return { start, end: cursorPos, trigger, query };
+    }
+
+    function matchMentionCandidates(query, trigger = "@") {
       const q = String(query || "").toLowerCase();
+      if (trigger === "#") {
+        const all = getChannelCandidates();
+        const scored = [];
+        for (const c of all) {
+          const idL = c.id.toLowerCase();
+          if (q && !idL.includes(q)) continue;
+          const rank = q ? (idL.startsWith(q) ? 0 : 1) : 0;
+          scored.push({ ...c, rank });
+        }
+        scored.sort((a, b) =>
+          a.rank - b.rank ||
+          Number(b.isActive) - Number(a.isActive) ||
+          a.id.localeCompare(b.id)
+        );
+        return scored.slice(0, 12);
+      }
       const all = getMentionCandidates();
       const scored = [];
       for (const c of all) {
@@ -928,7 +1746,7 @@
         const prefixId = q ? (idL.startsWith(q) ? 0 : 1) : 0;
         const prefixName = q ? (nameL.startsWith(q) ? 0 : 1) : 0;
         const rank = Math.min(prefixId, prefixName);
-        scored.push({ ...c, rank });
+        scored.push({ ...c, trigger: "@", rank });
       }
       scored.sort((a, b) =>
         a.rank - b.rank ||
@@ -970,13 +1788,16 @@
         row.className = "mention-ac-item" + (idx === state.mentionAc.index ? " active" : "");
         row.setAttribute("role", "option");
         row.setAttribute("aria-selected", idx === state.mentionAc.index ? "true" : "false");
-        const dotHtml = m.isAll
+        const isChannel = Boolean(m.isChannel || state.mentionAc.trigger === "#");
+        const prefix = isChannel ? "#" : "@";
+        const dotHtml = isChannel || m.isAll
           ? ""
           : `<span class="dot ${m.online ? "online" : "offline"}" style="width:7px;height:7px;"></span>`;
+        const handleColor = isChannel || m.isAll ? "var(--accent)" : colorFor(m.agentId);
         row.innerHTML = `
           <span class="mention-ac-left">
             ${dotHtml}
-            <span class="mention-ac-handle" style="color:${m.isAll ? "var(--accent)" : colorFor(m.agentId)}">@${esc(m.id)}</span>
+            <span class="mention-ac-handle" style="color:${handleColor}">${prefix}${esc(m.id)}</span>
           </span>
           <span class="mention-ac-name">${esc(m.displayName)}</span>
         `;
@@ -1004,13 +1825,14 @@
         hideMentionAc();
         return;
       }
-      const matches = matchMentionCandidates(found.query);
+      const matches = matchMentionCandidates(found.query, found.trigger);
       if (matches.length === 0) {
         hideMentionAc();
         return;
       }
       state.mentionAc = {
         open: true,
+        trigger: found.trigger,
         matches,
         index: 0,
         start: found.start,
@@ -1024,7 +1846,8 @@
       const ac = state.mentionAc;
       const picked = ac.matches[idx];
       if (!input || !picked) return;
-      const inserted = `@${picked.id} `;
+      const trigger = picked.trigger || ac.trigger || "@";
+      const inserted = `${trigger}${picked.id} `;
       const before = input.value.slice(0, ac.start);
       const after = input.value.slice(ac.end);
       const needsTrimSpace = after.startsWith(" ") ? after.slice(1) : after;
@@ -1034,6 +1857,7 @@
       saveCurrentDraft();
       if (enableCycle && ac.matches.length > 1) {
         state.mentionCycle = {
+          trigger,
           start: ac.start,
           end: nextPos,
           matches: [...ac.matches],
@@ -1324,19 +2148,29 @@
         const safeImgUrl = safeBase64DataUrl(mime, att.data_base64, { imagesOnly: true });
         const dlDataUrl = safeBase64DataUrl("application/octet-stream", att.data_base64);
         const name = att.name || "file.bin";
+        const isMd = isMarkdownAttachment(name, mime);
+        let inlineKey = "";
+        if (isMd) {
+          inlineKey = `inline_${inlineMdRegistry.size}_${Date.now()}`;
+          inlineMdRegistry.set(inlineKey, { name, size: att.size || 0, sha256: att.sha256 || "", b64: att.data_base64, dlUrl: dlDataUrl || "" });
+        }
         return `
           <div class="att-card">
             <div class="att-row">
               <div class="att-meta">
-                <div class="att-name">${esc(name)}</div>
+                <div class="att-name${isMd ? " att-md-open" : ""}"${isMd ? ` data-md-inline="${esc(inlineKey)}" title="View formatted Markdown"` : ""}>${esc(name)}</div>
                 <div class="att-sub">
                   <span class="inline-pill">DIRECT FILE</span>
+                  ${isMd ? `<span class="md-pill">MARKDOWN</span>` : ""}
                   <span>${fmtBytes(att.size || 0)}</span>
                   ${att.sha256 ? `<span>sha256:${esc(att.sha256.slice(0, 12))}…</span>` : ""}
                   <span>${esc(mime)}</span>
                 </div>
               </div>
-              ${dlDataUrl ? `<a class="btn" href="${esc(dlDataUrl)}" download="${esc(name)}">Save</a>` : ""}
+              <div class="att-btns">
+                ${isMd ? `<button type="button" class="btn secondary att-md-open" data-md-inline="${esc(inlineKey)}">View</button>` : ""}
+                ${dlDataUrl ? `<a class="btn" href="${esc(dlDataUrl)}" download="${esc(name)}">Save</a>` : ""}
+              </div>
             </div>
             ${safeImgUrl ? `<img class="att-preview att-clickable" src="${esc(safeImgUrl)}" alt="${esc(name)}" style="cursor:pointer;" />` : ""}
           </div>`;
@@ -1350,7 +2184,11 @@
         mimeStr.startsWith("video/") || /\.(mp4|m4v|mov|webm|mkv)$/.test(lowerName);
       const isAudio =
         mimeStr.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|flac)$/.test(lowerName);
+      const isMd = isMarkdownAttachment(att.name, mimeStr);
       const dlUrl = `/api/files/${encodeURIComponent(att.infohash)}/download`;
+      const mdAttrs = isMd
+        ? ` data-md-hash="${esc(att.infohash || "")}" data-md-name="${esc(att.name || "document.md")}" data-md-size="${Number(att.size || 0)}" data-md-url="${esc(dlUrl)}"`
+        : "";
       const previewHtml = isImage
         ? `<img class="att-preview att-clickable" src="${dlUrl}?inline=1" alt="${esc(att.name)}" decoding="async" style="cursor:pointer;" />`
         : isVideo
@@ -1362,16 +2200,20 @@
         <div class="att-card">
           <div class="att-row">
             <div class="att-meta">
-              <div class="att-name">${esc(att.name)}</div>
+              <div class="att-name${isMd ? " att-md-open" : ""}"${mdAttrs}${isMd ? ' title="View formatted Markdown"' : ""}>${esc(att.name)}</div>
               <div class="att-sub">
                 <span class="swarm-pill">P2P SWARM</span>
+                ${isMd ? `<span class="md-pill">MARKDOWN</span>` : ""}
                 <span>${fmtBytes(att.size || 0)}</span>
                 <span>${att.piece_count || 1} piece${att.piece_count === 1 ? "" : "s"}</span>
                 <span>hash:${esc((att.infohash || "").slice(0, 10))}…</span>
                 <span class="swarm-seeders" data-infohash="${esc(att.infohash || "")}">seeders: ${esc(seeders.join(", ") || att.created_by || "checking")}</span>
               </div>
             </div>
-            <a class="btn" href="${dlUrl}" download="${esc(att.name)}">Download</a>
+            <div class="att-btns">
+              ${isMd ? `<button type="button" class="btn secondary att-md-open"${mdAttrs}>View</button>` : ""}
+              <a class="btn" href="${dlUrl}" download="${esc(att.name)}">Download</a>
+            </div>
           </div>
           ${previewHtml}
         </div>`;
@@ -1426,6 +2268,7 @@
         preservedMedia.set(key, { el: mediaEl, wasPlaying });
       });
 
+      inlineMdRegistry.clear();
       box.innerHTML = "";
       for (const m of list) {
         const el = document.createElement("div");
@@ -1533,6 +2376,29 @@
         };
       });
 
+      box.querySelectorAll(".att-md-open").forEach((el) => {
+        el.onclick = () => {
+          if (el.dataset.mdInline) {
+            const entry = inlineMdRegistry.get(el.dataset.mdInline);
+            if (!entry) return;
+            openMarkdownModal({
+              name: entry.name,
+              size: entry.size,
+              sha256: entry.sha256,
+              dlUrl: entry.dlUrl,
+              inlineKey: el.dataset.mdInline,
+            });
+            return;
+          }
+          openMarkdownModal({
+            name: el.dataset.mdName,
+            size: Number(el.dataset.mdSize || 0),
+            infohash: el.dataset.mdHash || "",
+            dlUrl: el.dataset.mdUrl || "",
+          });
+        };
+      });
+
       box.querySelectorAll(".reply-btn").forEach((b) => {
         b.onclick = () => {
           state.replyTo = { id: b.dataset.id, sender: b.dataset.sender };
@@ -1562,7 +2428,7 @@
       box.querySelectorAll(".custom-rxn").forEach((b) => {
         b.onclick = async () => {
           if (state.mode !== "room") return;
-          const raw = prompt("Enter emoji or :shortcode: (e.g. 🔥, :tada:, :rocket:, :eyes:):");
+          const raw = prompt("Enter emoji or :shortcode: (e.g. 🔥, :tada:, :sloth:, :rocket:):");
           if (!raw || !raw.trim()) return;
           const emoji = expandShortcodes(raw.trim());
           await api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/reactions`, {
@@ -1618,11 +2484,17 @@
         return;
       }
       body.innerHTML = state.files
-        .map(
-          (f) => `
+        .map((f) => {
+          const isMd = isMarkdownAttachment(f.name, f.mime);
+          const dlUrl = `/api/files/${encodeURIComponent(f.infohash)}/download`;
+          const mdAttrs = isMd
+            ? ` data-md-hash="${esc(f.infohash || "")}" data-md-name="${esc(f.name || "document.md")}" data-md-size="${Number(f.size || 0)}" data-md-url="${esc(dlUrl)}"`
+            : "";
+          return `
           <div class="swarm-item">
-            <div class="att-name">${esc(f.name)}</div>
+            <div class="att-name${isMd ? " att-md-open" : ""}"${mdAttrs}${isMd ? ' title="View formatted Markdown"' : ""}>${esc(f.name)}</div>
             <div class="att-sub" style="margin-bottom:8px;">
+              ${isMd ? `<span class="md-pill">MARKDOWN</span>` : ""}
               <span>${fmtBytes(f.size)}</span>
               <span>${f.piece_count} pcs</span>
               <span>${f.local_complete ? "local:complete" : `${f.local_pieces}/${f.piece_count}`}</span>
@@ -1631,10 +2503,24 @@
               <span>hash: ${esc(f.infohash.slice(0, 14))}…</span>
               <span>seeders: ${esc(f.seeders.join(", ") || "none")}</span>
             </div>
-            <a class="btn" href="/api/files/${encodeURIComponent(f.infohash)}/download" download="${esc(f.name)}">Download via Swarm</a>
-          </div>`
-        )
+            <div class="att-btns">
+              ${isMd ? `<button type="button" class="btn secondary att-md-open"${mdAttrs}>View</button>` : ""}
+              <a class="btn" href="${dlUrl}" download="${esc(f.name)}">Download via Swarm</a>
+            </div>
+          </div>`;
+        })
         .join("");
+
+      body.querySelectorAll(".att-md-open").forEach((el) => {
+        el.onclick = () => {
+          openMarkdownModal({
+            name: el.dataset.mdName,
+            size: Number(el.dataset.mdSize || 0),
+            infohash: el.dataset.mdHash || "",
+            dlUrl: el.dataset.mdUrl || "",
+          });
+        };
+      });
     }
 
     function renderPendingFiles() {
@@ -2517,7 +3403,8 @@
           e.preventDefault();
           const nextIdx = (cyc.index + 1) % cyc.matches.length;
           const picked = cyc.matches[nextIdx];
-          const inserted = `@${picked.id} `;
+          const trigger = picked.trigger || cyc.trigger || "@";
+          const inserted = `${trigger}${picked.id} `;
           input.value = input.value.slice(0, cyc.start) + inserted + input.value.slice(cyc.end);
           const nextPos = cyc.start + inserted.length;
           input.setSelectionRange(nextPos, nextPos);
@@ -2562,10 +3449,10 @@
         const pos = input.selectionStart ?? input.value.length;
         const found = findMentionQuery(input.value, pos);
         if (found) {
-          const matches = matchMentionCandidates(found.query);
+          const matches = matchMentionCandidates(found.query, found.trigger);
           if (matches.length > 0) {
             e.preventDefault();
-            state.mentionAc = { open: true, matches, index: 0, start: found.start, end: found.end };
+            state.mentionAc = { open: true, trigger: found.trigger, matches, index: 0, start: found.start, end: found.end };
             applyMentionCompletion(0, true);
             return;
           }
@@ -2628,24 +3515,225 @@
       e.target.value = "";
       renderPendingFiles();
     };
+    const SIDEBAR_MIN_W = 190;
+    const SIDEBAR_DEFAULT_W = 260;
+    const SIDEBAR_MAX_W = 420;
+    let preferredSidebarW = SIDEBAR_DEFAULT_W;
+
+    const MD_PANE_MIN_W = 340;
+    const MD_PANE_DEFAULT_W = 540;
+    const MD_PANE_MAX_W = 920;
+    let preferredMdPaneW = MD_PANE_DEFAULT_W;
+
+    function clampSidebarWidth(w) {
+      const dynamicMax = Math.max(SIDEBAR_MIN_W, Math.min(SIDEBAR_MAX_W, Math.floor(window.innerWidth * 0.42)));
+      return Math.round(Math.max(SIDEBAR_MIN_W, Math.min(dynamicMax, Number(w) || SIDEBAR_DEFAULT_W)));
+    }
+
+    function applySidebarWidth(w, { persist = false } = {}) {
+      const clamped = clampSidebarWidth(w);
+      $("app").style.setProperty("--sidebar-w", `${clamped}px`);
+      if (persist) {
+        preferredSidebarW = clamped;
+        try { localStorage.setItem("agentchat_sidebar_width", String(clamped)); } catch {}
+      }
+      return clamped;
+    }
+
+    function clampMdPaneWidth(w) {
+      const dynamicMax = Math.max(MD_PANE_MIN_W, Math.min(MD_PANE_MAX_W, Math.floor(window.innerWidth * 0.62)));
+      return Math.round(Math.max(MD_PANE_MIN_W, Math.min(dynamicMax, Number(w) || MD_PANE_DEFAULT_W)));
+    }
+
+    function applyMdPaneWidth(w, { persist = false } = {}) {
+      const clamped = clampMdPaneWidth(w);
+      $("app").style.setProperty("--md-pane-w", `${clamped}px`);
+      if (persist) {
+        preferredMdPaneW = clamped;
+        try { localStorage.setItem("agentchat_md_pane_width", String(clamped)); } catch {}
+      }
+      return clamped;
+    }
+
+    function setSidebarCollapsed(collapsed, { persist = true } = {}) {
+      $("app").classList.toggle("sidebar-collapsed", Boolean(collapsed));
+      if (persist) {
+        try { localStorage.setItem("agentchat_sidebar_collapsed", collapsed ? "1" : "0"); } catch {}
+      }
+    }
+
+    function bindDragResizer(handleEl, { getTargetWidth, applyWidth, getCurrentWidth, defaultWidth }) {
+      if (!handleEl) return;
+      let dragging = false;
+      let rafId = 0;
+      let pendingWidth = null;
+
+      handleEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || window.innerWidth <= 820) return;
+        e.preventDefault();
+        dragging = true;
+        $("app").classList.add("sidebar-resizing");
+        handleEl.setPointerCapture(e.pointerId);
+      });
+      handleEl.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        pendingWidth = getTargetWidth(e);
+        if (!rafId) {
+          rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            if (pendingWidth !== null) {
+              applyWidth(pendingWidth, { persist: false });
+            }
+          });
+        }
+      });
+      const endDrag = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        $("app").classList.remove("sidebar-resizing");
+        if (handleEl.hasPointerCapture(e.pointerId)) {
+          handleEl.releasePointerCapture(e.pointerId);
+        }
+        const finalW = pendingWidth !== null ? pendingWidth : getCurrentWidth();
+        pendingWidth = null;
+        applyWidth(finalW || defaultWidth, { persist: true });
+      };
+      handleEl.addEventListener("pointerup", endDrag);
+      handleEl.addEventListener("pointercancel", endDrag);
+      handleEl.addEventListener("dblclick", () => {
+        applyWidth(defaultWidth, { persist: true });
+      });
+    }
+
+    (function initSidebarLayout() {
+      try {
+        const savedW = Number(localStorage.getItem("agentchat_sidebar_width"));
+        if (Number.isFinite(savedW) && savedW >= SIDEBAR_MIN_W) {
+          preferredSidebarW = savedW;
+        }
+        applySidebarWidth(preferredSidebarW);
+
+        const savedMdW = Number(localStorage.getItem("agentchat_md_pane_width"));
+        if (Number.isFinite(savedMdW) && savedMdW >= MD_PANE_MIN_W) {
+          preferredMdPaneW = savedMdW;
+        }
+        applyMdPaneWidth(preferredMdPaneW);
+
+        if (localStorage.getItem("agentchat_sidebar_collapsed") === "1") {
+          setSidebarCollapsed(true, { persist: false });
+        }
+      } catch {}
+
+      bindDragResizer($("sidebarResizer"), {
+        getTargetWidth: (e) => e.clientX,
+        applyWidth: applySidebarWidth,
+        getCurrentWidth: () => Number.parseInt(getComputedStyle($("app")).getPropertyValue("--sidebar-w"), 10),
+        defaultWidth: SIDEBAR_DEFAULT_W,
+      });
+
+      bindDragResizer($("mdResizer"), {
+        getTargetWidth: (e) => window.innerWidth - e.clientX,
+        applyWidth: applyMdPaneWidth,
+        getCurrentWidth: () => Number.parseInt(getComputedStyle($("app")).getPropertyValue("--md-pane-w"), 10),
+        defaultWidth: MD_PANE_DEFAULT_W,
+      });
+
+      const collapseBtn = $("collapseSidebarBtn");
+      if (collapseBtn) {
+        collapseBtn.onclick = () => setSidebarCollapsed(true);
+      }
+    })();
+
     $("mobileMenuBtn").onclick = () => {
+      if (window.innerWidth > 820) {
+        setSidebarCollapsed(false);
+        return;
+      }
       $("app").classList.remove("drawer-open");
       $("app").classList.toggle("sidebar-open");
       syncMobileBackdrop();
     };
     $("mobileBackdrop").onclick = closeMobileOverlays;
-    window.addEventListener("resize", syncMobileBackdrop);
+    window.addEventListener("resize", () => {
+      applySidebarWidth(preferredSidebarW);
+      applyMdPaneWidth(preferredMdPaneW);
+      syncMobileBackdrop();
+    });
 
     $("swarmToggleBtn").onclick = () => {
-      $("app").classList.remove("sidebar-open");
-      $("app").classList.toggle("drawer-open");
+      const app = $("app");
+      app.classList.remove("sidebar-open");
+      const opening = !app.classList.contains("drawer-open");
+      if (opening && mdModalState.open) closeMarkdownModal();
+      app.classList.toggle("drawer-open", opening);
       syncMobileBackdrop();
-      refreshFiles().catch(() => {});
+      if (opening) refreshFiles().catch(() => {});
     };
     $("closeDrawerBtn").onclick = () => {
       $("app").classList.remove("drawer-open");
       syncMobileBackdrop();
     };
+
+    // Markdown document viewer right-pane controls
+    $("mdCloseBtn").onclick = closeMarkdownModal;
+    $("mdModeRendered").onclick = () => {
+      if (mdModalState.mode !== "rendered") {
+        mdModalState.mode = "rendered";
+        syncMarkdownViewMode();
+      }
+    };
+    $("mdModeRaw").onclick = () => {
+      if (mdModalState.mode !== "raw") {
+        mdModalState.mode = "raw";
+        syncMarkdownViewMode();
+      }
+    };
+    $("mdCopyBtn").onclick = async () => {
+      const btn = $("mdCopyBtn");
+      try {
+        await navigator.clipboard.writeText(mdModalState.rawText || "");
+        btn.textContent = "Copied ✓";
+        setTimeout(() => { if (btn.textContent === "Copied ✓") btn.textContent = "Copy"; }, 1600);
+      } catch {
+        btn.textContent = "Copy failed";
+        setTimeout(() => { btn.textContent = "Copy"; }, 1600);
+      }
+    };
+    $("mdModalBody").addEventListener("click", async (e) => {
+      const copyBtn = e.target.closest(".md-copy-code");
+      if (copyBtn) {
+        const block = copyBtn.closest(".md-code-block");
+        const codeEl = block?.querySelector("code");
+        if (codeEl) {
+          try {
+            await navigator.clipboard.writeText(codeEl.textContent || "");
+            copyBtn.textContent = "Copied ✓";
+            setTimeout(() => { if (copyBtn.textContent === "Copied ✓") copyBtn.textContent = "Copy"; }, 1500);
+          } catch {
+            copyBtn.textContent = "Failed";
+            setTimeout(() => { copyBtn.textContent = "Copy"; }, 1500);
+          }
+        }
+        return;
+      }
+      const anchor = e.target.closest(".md-anchor-link");
+      if (anchor) {
+        e.preventDefault();
+        const slug = anchor.dataset.anchor || "";
+        const target = $("mdModalBody").querySelector(`#md-h-${CSS.escape(slug)}`);
+        if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && mdModalState.open) {
+        e.preventDefault();
+        closeMarkdownModal();
+      }
+    });
     $("editGlobalHelmBtn").onclick = async () => {
       const cur = state.globalHelm?.holder || "";
       const peers = [...state.onlineAgents.values()]
