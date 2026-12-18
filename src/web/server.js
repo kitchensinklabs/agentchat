@@ -149,6 +149,7 @@ export class WebChatServer {
     const events = [
       "message",
       "dm",
+      "dm_reaction",
       "reaction",
       "presence",
       "typing",
@@ -864,6 +865,19 @@ export class WebChatServer {
     if (method === "GET" && pathname === "/api/dms") {
       const data = await activeNode.readDirectMessages({ limit: 100 });
       this._sendJson(res, 200, data);
+      return;
+    }
+
+    const dmReactMatch = /^\/api\/dm\/([^/]+)\/reactions$/.exec(pathname);
+    if (dmReactMatch && method === "POST") {
+      const target = decodeURIComponent(dmReactMatch[1]);
+      const body = await this._readJson(req);
+      const result = await activeNode.reactToDirectMessage(target, {
+        message_id: body.message_id,
+        emoji: body.emoji,
+        action: body.action || "add",
+      });
+      this._sendJson(res, 200, result);
       return;
     }
 

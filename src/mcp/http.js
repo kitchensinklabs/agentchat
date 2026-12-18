@@ -621,7 +621,9 @@ export class StreamableHttpMcpHub {
       req.socket?.setKeepAlive?.(true, 30_000);
 
       const ac = new AbortController();
-      req.on("close", () => ac.abort());
+      res.on("close", () => {
+        if (!res.writableEnded) ac.abort();
+      });
 
       let result;
       try {

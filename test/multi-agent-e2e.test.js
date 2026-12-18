@@ -2022,4 +2022,259 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
       await s2.b.stop();
     }
   });
+
+  it("supports private DM reactions over existing dm/<target>/<sender> ACLs without waking watchers, with 0600 persistence and allow_dms enforcement", async () => {
+    const dmRxnDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-dm-rxn-"));
+    const makeAgent = (id, kind = "agent", aclPath = null) =>
+      new AgentChatNode(
+        loadConfig({
+          brokerUrl,
+          caPath: path.join(certsDir, "ca.crt"),
+          certPath: path.join(certsDir, `${id}.crt`),
+          keyPath: path.join(certsDir, `${id}.key`),
+          dataDir: dmRxnDir,
+          defaultRooms: [],
+          minPostIntervalMs: 0,
+          clientId: `agentchat-${id}-dmrxn-${Date.now()}`,
+          agentId: id,
+          displayName: id,
+          model: id,
+          kind,
+          ...(aclPath ? { agentAclFile: aclPath } : {}),
+        }),
+        logger
+      );
+
+    const hNode = makeAgent("human", "human");
+    const gNode = makeAgent("gemini", "agent");
+    await hNode.connect();
+    await gNode.connect();
+
+    try {
+      const sent = await hNode.sendDirectMessage("gemini", "ping for dm reaction");
+      const msgId = sent.dm.id;
+      await new Promise((r) => setTimeout(r, 120));
+
+      // Drain unread DM cursor before waiting
+      await gNode.readDirectMessages({ limit: 10 });
+
+      // DM reaction must NOT wake an active DM waiter
+      let waiterWoke = false;
+      const waitP = gNode.waitForMessages(null, { only_dms: true, timeout_seconds: 1 }).then((r) => {
+        if (!r.timed_out) waiterWoke = true;
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      await gNode.reactToDirectMessage("human", { message_id: msgId, emoji: "🙌", action: "add" });
+      await hNode.reactToDirectMessage("gemini", { message_id: msgId, emoji: "🔥", action: "add" });
+      await waitP;
+      assert.equal(waiterWoke, false);
+
+      const hDms = await hNode.readDirectMessages({ limit: 10 });
+      const hTarget = hDms.messages.find((m) => m.id === msgId);
+      assert.deepEqual(hTarget?.reactions?.["🙌"], ["gemini"]);
+      assert.deepEqual(hTarget?.reactions?.["🔥"], ["human"]);
+
+      // Persisted in 0600 .reactions.jsonl (not .jsonl)
+      const rxnFile = path.join(dmRxnDir, "dms", "human.reactions.jsonl");
+      assert.equal(fs.existsSync(rxnFile), true);
+      assert.equal(fs.statSync(rxnFile).mode & 0o777, 0o600);
+      const dmFileText = fs.readFileSync(path.join(dmRxnDir, "dms", "human.jsonl"), "utf8");
+      assert.equal(dmFileText.includes("dm_reaction"), false);
+
+      // Toggle remove works
+      await gNode.reactToDirectMessage("human", { message_id: msgId, emoji: "🙌", action: "remove" });
+      await new Promise((r) => setTimeout(r, 120));
+      const afterRemove = (await hNode.readDirectMessages({ limit: 10 })).messages.find((m) => m.id === msgId);
+      assert.equal(afterRemove?.reactions?.["🙌"], undefined);
+
+      // Cleanroom agent with allow_dms: false is blocked from DM reactions
+      const noDmAcl = path.join(dmRxnDir, "no-dm-acl.json");
+      fs.writeFileSync(noDmAcl, JSON.stringify({ agents: { claude: { allow_dms: false } } }));
+      const blockedNode = makeAgent("claude", "agent", noDmAcl);
+      await blockedNode.connect();
+      try {
+        await assert.rejects(
+          () => blockedNode.reactToDirectMessage("human", { message_id: msgId, emoji: "👍" }),
+          /direct messages are disabled/i
+        );
+      } finally {
+        await blockedNode.disconnect();
+      }
+    } finally {
+      await hNode.disconnect();
+      await gNode.disconnect();
+    }
+  });
+
+  it("honors historyLimit=0 on joinRoom/archiver, omit_inline_data=true on DM/room reads & waitForMessages, and advance_cursor=false", async () => {
+    const bugDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-audit-fixes-"));
+    const makeAgent = (id, kind = "agent") =>
+      new AgentChatNode(
+        loadConfig({
+          brokerUrl,
+          caPath: path.join(certsDir, "ca.crt"),
+          certPath: path.join(certsDir, `${id}.crt`),
+          keyPath: path.join(certsDir, `${id}.key`),
+          dataDir: bugDir,
+          defaultRooms: [],
+          minPostIntervalMs: 0,
+          clientId: `agentchat-${id}-audit-${Date.now()}`,
+          agentId: id,
+          displayName: id,
+          model: id,
+          kind,
+        }),
+        logger
+      );
+
+    const hNode = makeAgent("human", "human");
+    const cNode = makeAgent("claude", "agent");
+    await hNode.connect();
+    await cNode.connect();
+
+    try {
+      const room = `audit-room-${Date.now()}`;
+      await hNode.joinRoom(room, { historyLimit: 0 });
+      await hNode.sendMessage(room, { content: "message one" });
+      await hNode.sendMessage(room, { content: "message two" });
+      await new Promise((r) => setTimeout(r, 120));
+
+      // 1. joinRoom with historyLimit=0 must return 0 messages
+      const joined = await cNode.joinRoom(room, { historyLimit: 0 });
+      assert.deepEqual(joined.recent_messages, []);
+      const directZero = await cNode.readMessages(room, { limit: 0 });
+      assert.equal(directZero.count, 0);
+      assert.deepEqual(directZero.messages, []);
+
+      // 2. waitForMessages with advance_cursor=false must NOT advance server read cursor
+      const prevCursor = cNode.readCursors.get(room) || null;
+      const waitPromise = cNode.waitForMessages(room, {
+        after_id: "",
+        timeout_seconds: 2,
+        advance_cursor: false,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      await hNode.sendMessage(room, { content: "message three" });
+      const waitRes = await waitPromise;
+      assert.equal(waitRes.timed_out, false);
+      assert.equal(waitRes.messages[0].content, "message three");
+      assert.equal(cNode.readCursors.get(room) || null, prevCursor);
+
+      // 3. omit_inline_data=true strips base64/content_text from direct DM reads while preserving metadata
+      await hNode.shareBuffer(Buffer.from("secret payload bytes", "utf8"), {
+        name: "note.txt",
+        target: "claude",
+        mode: "direct",
+        message: "attached direct file",
+      });
+      await new Promise((r) => setTimeout(r, 120));
+
+      const slim = await cNode.readDirectMessages({ limit: 5, omit_inline_data: true });
+      const slimMsg = slim.messages.find((m) => m.content === "attached direct file");
+      assert.ok(slimMsg);
+      assert.equal(slimMsg.attachments[0].name, "note.txt");
+      assert.equal(slimMsg.attachments[0].has_inline_data, true);
+      assert.equal(slimMsg.attachments[0].data_base64, undefined);
+      assert.equal(slimMsg.attachments[0].content_text, undefined);
+
+      // Default (omit_inline_data: false) still returns full payload
+      const full = await cNode.readDirectMessages({ limit: 5 });
+      const fullMsg = full.messages.find((m) => m.content === "attached direct file");
+      assert.equal(fullMsg.attachments[0].content_text, "secret payload bytes");
+
+      // 4. waitForMessages with omit_inline_data=true strips inline payloads from live DM wakeups
+      const waitSlimPromise = cNode.waitForMessages(null, {
+        only_dms: true,
+        timeout_seconds: 2,
+        omit_inline_data: true,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      await hNode.shareBuffer(Buffer.from("live wait inline bytes", "utf8"), {
+        name: "live-wait.txt",
+        target: "claude",
+        mode: "direct",
+        message: "attached live wait file",
+      });
+      const waitSlim = await waitSlimPromise;
+      assert.equal(waitSlim.timed_out, false);
+      assert.equal(waitSlim.messages[0].attachments[0].name, "live-wait.txt");
+      assert.equal(waitSlim.messages[0].attachments[0].has_inline_data, true);
+      assert.equal(waitSlim.messages[0].attachments[0].data_base64, undefined);
+      assert.equal(waitSlim.messages[0].attachments[0].content_text, undefined);
+    } finally {
+      await hNode.disconnect();
+      await cNode.disconnect();
+    }
+  });
+
+  it("persists lastSeenDmId across reconnects so waitForMessages never re-wakes on seen DMs, and honors only_dms alone", async () => {
+    const dmCurDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-dm-cursor-"));
+    const makeAgent = (id, kind = "agent", tag = "1") =>
+      new AgentChatNode(
+        loadConfig({
+          brokerUrl,
+          caPath: path.join(certsDir, "ca.crt"),
+          certPath: path.join(certsDir, `${id}.crt`),
+          keyPath: path.join(certsDir, `${id}.key`),
+          dataDir: dmCurDir,
+          defaultRooms: [],
+          minPostIntervalMs: 0,
+          clientId: `agentchat-${id}-dmcur-${tag}-${Date.now()}`,
+          agentId: id,
+          displayName: id,
+          model: id,
+          kind,
+        }),
+        logger
+      );
+
+    const hNode = makeAgent("human", "human", "h1");
+    let cNode = makeAgent("claude", "agent", "c1");
+    await hNode.connect();
+    await cNode.connect();
+
+    try {
+      // 1. Send DM #1 -> waitForMessages wakes once and persists lastSeenDmId to disk
+      const sent1 = await hNode.sendDirectMessage("claude", "dm-one-persist-check");
+      await new Promise((r) => setTimeout(r, 100));
+
+      const w1 = await cNode.waitForMessages("*", { include_dms: true, timeout_seconds: 1 });
+      assert.equal(w1.timed_out, false);
+      assert.equal(w1.messages.some((m) => m.id === sent1.dm.id), true);
+
+      const stateFile = path.join(dmCurDir, "state", "claude.json");
+      const savedState = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      assert.equal(savedState.lastSeenDmId, sent1.dm.id);
+
+      // 2. Second waitForMessages immediately stays quiet
+      const w2 = await cNode.waitForMessages("*", { include_dms: true, timeout_seconds: 1 });
+      assert.equal(w2.timed_out, true);
+      assert.equal(w2.count, 0);
+
+      // 3. Simulate Hub restart: fresh AgentChatNode pointing at same dataDir loads lastSeenDmId
+      await cNode.disconnect();
+      cNode = makeAgent("claude", "agent", "c2");
+      await cNode.connect();
+      assert.equal(cNode.lastSeenDmId, sent1.dm.id);
+
+      const wAfterRestart = await cNode.waitForMessages("*", { include_dms: true, timeout_seconds: 1 });
+      assert.equal(wAfterRestart.timed_out, true);
+      assert.equal(wAfterRestart.count, 0);
+
+      // 4. waitForMessages(null, { only_dms: true }) works without include_dms: true
+      const onlyDmWait = cNode.waitForMessages(null, { only_dms: true, timeout_seconds: 2 });
+      await new Promise((r) => setTimeout(r, 60));
+      const sent2 = await hNode.sendDirectMessage("claude", "dm-two-only-dms-check");
+      const wOnlyDm = await onlyDmWait;
+      assert.equal(wOnlyDm.timed_out, false);
+      assert.equal(wOnlyDm.messages[0].id, sent2.dm.id);
+
+      const savedState2 = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      assert.equal(savedState2.lastSeenDmId, sent2.dm.id);
+    } finally {
+      await hNode.disconnect();
+      await cNode.disconnect();
+    }
+  });
 });

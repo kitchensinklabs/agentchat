@@ -152,8 +152,11 @@ export class AgentChatNode extends EventEmitter {
     /** @type {Array<any>} DM messages (inbox + sent) */
     this.dmMessages = [];
     this.seenDmIds = new Set();
+    /** @type {Map<string, Map<string, Set<string>>>} dmMessageId -> emoji -> Set<sender> */
+    this.dmReactions = new Map();
     this.lastSeenDmId = "";
     this._loadPersistedDms();
+    this._loadPersistedDmReactions();
 
     // End-to-end encryption X25519 keypair (persistent per-agent in data/keys/ or in-memory)
     this.e2e = config.dataDir
@@ -214,6 +217,11 @@ export class AgentChatNode extends EventEmitter {
   _dmLogPath() {
     if (!this.config.dataDir) return null;
     return path.join(path.resolve(this.config.dataDir), "dms", `${this.agent.id}.jsonl`);
+  }
+
+  _dmReactionsPath() {
+    if (!this.config.dataDir) return null;
+    return path.join(path.resolve(this.config.dataDir), "dms", `${this.agent.id}.reactions.jsonl`);
   }
 
   _statePath() {
@@ -289,6 +297,7 @@ export class AgentChatNode extends EventEmitter {
         try {
           const dm = JSON.parse(line);
           if (!dm?.id || this.seenDmIds.has(dm.id)) continue;
+          if (dm.dm !== true) dm.dm = true;
           this.seenDmIds.add(dm.id);
           this.dmMessages.push(dm);
         } catch {
@@ -312,6 +321,65 @@ export class AgentChatNode extends EventEmitter {
     } catch {
       // non-fatal
     }
+  }
+
+  _loadPersistedDmReactions() {
+    const filePath = this._dmReactionsPath();
+    if (!filePath || !fs.existsSync(filePath)) return;
+    try {
+      const lines = fs.readFileSync(filePath, "utf8").split("\n").filter(Boolean);
+      for (const line of lines) {
+        try {
+          const evt = JSON.parse(line);
+          this._applyDmReaction(evt);
+        } catch {
+          // skip corrupt line
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  _persistDmReaction(evt) {
+    const filePath = this._dmReactionsPath();
+    if (!filePath) return;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(filePath, JSON.stringify(evt) + "\n", { encoding: "utf8", mode: 0o600 });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  _applyDmReaction(evt) {
+    if (!evt?.message_id || !evt?.emoji || !evt?.sender) return;
+    let byEmoji = this.dmReactions.get(evt.message_id);
+    if (!byEmoji) {
+      byEmoji = new Map();
+      this.dmReactions.set(evt.message_id, byEmoji);
+    }
+    let senders = byEmoji.get(evt.emoji);
+    if (!senders) {
+      senders = new Set();
+      byEmoji.set(evt.emoji, senders);
+    }
+    if (evt.action === "remove") {
+      senders.delete(evt.sender);
+      if (senders.size === 0) byEmoji.delete(evt.emoji);
+    } else {
+      senders.add(evt.sender);
+    }
+  }
+
+  _getDmReactionsObject(messageId) {
+    const byEmoji = this.dmReactions.get(messageId);
+    if (!byEmoji) return {};
+    const out = {};
+    for (const [emoji, senders] of byEmoji.entries()) {
+      if (senders.size > 0) out[emoji] = [...senders];
+    }
+    return out;
   }
 
   get connected() {
@@ -829,6 +897,26 @@ export class AgentChatNode extends EventEmitter {
 
       case "dm": {
         if (!this.getAgentAcl().allowDms) {
+          break;
+        }
+        if (data && data.kind === "dm_reaction") {
+          const evt = {
+            kind: "dm_reaction",
+            dm: true,
+            target: parsed.target,
+            message_id: String(data.message_id || ""),
+            emoji: String(data.emoji || ""),
+            action: data.action === "remove" ? "remove" : "add",
+            sender: parsed.topicSender,
+            verified_sender: parsed.topicSender,
+            display_name: data.display_name || parsed.topicSender,
+            ts: data.ts || new Date().toISOString(),
+          };
+          if (evt.message_id && evt.emoji) {
+            this._applyDmReaction(evt);
+            this._persistDmReaction(evt);
+            this.emit("dm_reaction", evt);
+          }
           break;
         }
         const dm = {
@@ -1902,7 +1990,10 @@ export class AgentChatNode extends EventEmitter {
       }
     }
 
-    const recent = await this.readMessages(room, { limit: historyLimit, updateCursor: true });
+    const recent =
+      Number(historyLimit) <= 0
+        ? { messages: [] }
+        : await this.readMessages(room, { limit: historyLimit, updateCursor: true });
 
     if (announce) {
       await this.sendMessage(room, {
@@ -2177,6 +2268,9 @@ export class AgentChatNode extends EventEmitter {
         this._persistDm(dm);
       }
       this.emit("dm", dm);
+    }
+    if (reply_to && this.seenDmIds.has(reply_to)) {
+      this._advanceDmCursor(reply_to);
     }
 
     return {
@@ -3053,17 +3147,37 @@ export class AgentChatNode extends EventEmitter {
     }
   }
 
-  async readDirectMessages({ limit = 25, after_id = null, decrypt = true } = {}) {
+  _stripInlinePayloads(msgs) {
+    return msgs.map((m) => {
+      if (!m?.attachments?.length) return m;
+      return {
+        ...m,
+        attachments: m.attachments.map((att) => {
+          if (att.kind === "inline_image" && att.data_base64) {
+            const { data_base64, ...rest } = att;
+            return { ...rest, has_inline_image: true, has_inline_data: true };
+          }
+          if (att.kind === "inline_file" && (att.data_base64 || att.content_text)) {
+            const { data_base64, content_text, ...rest } = att;
+            return { ...rest, has_inline_file: true, has_inline_data: true };
+          }
+          return att;
+        }),
+      };
+    });
+  }
+
+  async readDirectMessages({ limit = 25, after_id = null, decrypt = true, omit_inline_data = false } = {}) {
     this._assertDmsAllowed();
     this._pruneExpiredEphemeralDms();
     let rawMsgs = [...this.dmMessages];
     if (after_id) rawMsgs = rawMsgs.filter((m) => m.id > after_id);
-    if (rawMsgs.length > limit) rawMsgs = rawMsgs.slice(rawMsgs.length - limit);
+    const rawLimit = limit === undefined || limit === null ? 25 : Number(limit);
+    const capped = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 0), 200) : 25;
+    if (capped === 0) rawMsgs = [];
+    else if (rawMsgs.length > capped) rawMsgs = rawMsgs.slice(rawMsgs.length - capped);
     if (rawMsgs.length > 0) {
-      const lastId = rawMsgs[rawMsgs.length - 1].id;
-      if (!this.lastSeenDmId || lastId > this.lastSeenDmId) {
-        this.lastSeenDmId = lastId;
-      }
+      this._advanceDmCursor(rawMsgs[rawMsgs.length - 1].id);
     }
 
     const out = [];
@@ -3074,7 +3188,8 @@ export class AgentChatNode extends EventEmitter {
         stored.burn_after_read &&
         stored.target === this.agent.id &&
         !stored.burned;
-      out.push(shouldBurn ? { ...view, burned_after_read: true } : view);
+      const withRxn = { ...view, reactions: this._getDmReactionsObject(stored.id) };
+      out.push(shouldBurn ? { ...withRxn, burned_after_read: true } : withRxn);
       if (shouldBurn) {
         stored.burned = true;
         stored.content = "[burned after read]";
@@ -3082,7 +3197,11 @@ export class AgentChatNode extends EventEmitter {
         delete stored.e2e_envelope;
       }
     }
-    return { count: out.length, messages: this._enrichInlineFiles(out) };
+    const enriched = this._enrichInlineFiles(out);
+    return {
+      count: enriched.length,
+      messages: omit_inline_data ? this._stripInlinePayloads(enriched) : enriched,
+    };
   }
 
   async readMessages(
@@ -3095,9 +3214,21 @@ export class AgentChatNode extends EventEmitter {
       sender = null,
       query = null,
       updateCursor = true,
+      omit_inline_data = false,
     } = {}
   ) {
     const room = this._assertRoomAllowed(roomInput);
+    const rawLimit = limit === undefined || limit === null ? 50 : Number(limit);
+    const capped = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 0), 200) : 50;
+    if (capped === 0) {
+      return {
+        room,
+        source: "local",
+        count: 0,
+        cursor: this.readCursors.get(room) || null,
+        messages: [],
+      };
+    }
     let source = "local";
 
     // Query archiver over MQTT first to hydrate history for late joiners
@@ -3105,7 +3236,7 @@ export class AgentChatNode extends EventEmitter {
       const res = await this._requestArchiver({
         action: "read",
         room,
-        limit,
+        limit: capped,
         after_id,
         before_id,
         thread_id,
@@ -3139,19 +3270,19 @@ export class AgentChatNode extends EventEmitter {
       msgs = msgs.filter((m) => String(m.content || "").toLowerCase().includes(q));
     }
 
-    const capped = Math.min(Math.max(Number(limit) || 50, 1), 200);
     if (msgs.length > capped) msgs = msgs.slice(msgs.length - capped);
 
     if (updateCursor && msgs.length > 0 && !before_id && !query) {
       this._advanceCursor(room, msgs[msgs.length - 1].id);
     }
 
+    const enriched = this._enrichInlineFiles(msgs);
     return {
       room,
       source,
-      count: msgs.length,
+      count: enriched.length,
       cursor: this.readCursors.get(room) || null,
-      messages: this._enrichInlineFiles(msgs),
+      messages: omit_inline_data ? this._stripInlinePayloads(enriched) : enriched,
     };
   }
 
@@ -3170,11 +3301,14 @@ export class AgentChatNode extends EventEmitter {
       only_dms = false,
       thread_id = null,
       sender = null,
+      advance_cursor = true,
+      omit_inline_data = false,
       signal = null,
     } = {}
   ) {
     const optsOnlyDms = Boolean(only_dms);
-    if (optsOnlyDms || include_dms) {
+    const watchDms = Boolean(include_dms || optsOnlyDms);
+    if (watchDms) {
       this._assertDmsAllowed();
     }
     const room = roomInput && roomInput !== "*" ? this._assertRoomAllowed(roomInput) : null;
@@ -3215,7 +3349,7 @@ export class AgentChatNode extends EventEmitter {
         }
       }
     }
-    if (include_dms) {
+    if (watchDms) {
       for (const dm of this.dmMessages) {
         if ((!this.lastSeenDmId || dm.id > this.lastSeenDmId) && matches(dm)) {
           unread.push(dm);
@@ -3224,11 +3358,13 @@ export class AgentChatNode extends EventEmitter {
     }
 
     if (unread.length > 0) {
-      this._advanceCursorsFromBatch(room, unread);
+      if (advance_cursor && !signal?.aborted) {
+        this._advanceCursorsFromBatch(room, unread);
+      }
       return {
         timed_out: false,
         count: unread.length,
-        messages: unread,
+        messages: omit_inline_data ? this._stripInlinePayloads(unread) : unread,
         cursor: room ? this.readCursors.get(room) || null : null,
       };
     }
@@ -3249,7 +3385,7 @@ export class AgentChatNode extends EventEmitter {
 
       const waiter = {
         room,
-        includeDms: include_dms,
+        includeDms: watchDms,
         allRooms: room === null && !optsOnlyDms,
         filter: (msg) => {
           if (!msg.dm && cursor && msg.id <= cursor) return false;
@@ -3258,11 +3394,13 @@ export class AgentChatNode extends EventEmitter {
         },
         resolve: (batch) => {
           cleanup();
-          this._advanceCursorsFromBatch(room, batch);
+          if (advance_cursor && !signal?.aborted) {
+            this._advanceCursorsFromBatch(room, batch);
+          }
           resolve({
             timed_out: false,
             count: batch.length,
-            messages: batch,
+            messages: omit_inline_data ? this._stripInlinePayloads(batch) : batch,
             cursor: room ? this.readCursors.get(room) || null : null,
           });
         },
@@ -3304,15 +3442,28 @@ export class AgentChatNode extends EventEmitter {
     }
   }
 
+  _advanceDmCursor(id) {
+    if (!id) return;
+    if (!this.lastSeenDmId || id > this.lastSeenDmId) {
+      this.lastSeenDmId = id;
+      this._persistState();
+    }
+  }
+
   _advanceCursorsFromBatch(room, batch) {
+    let dmAdvanced = false;
     for (const m of batch) {
       if (m.dm) {
         if (!this.lastSeenDmId || m.id > this.lastSeenDmId) {
           this.lastSeenDmId = m.id;
+          dmAdvanced = true;
         }
       } else {
         this._advanceCursor(m.room || room, m.id);
       }
+    }
+    if (dmAdvanced) {
+      this._persistState();
     }
   }
 
@@ -3334,6 +3485,32 @@ export class AgentChatNode extends EventEmitter {
     );
     this._applyReaction(room, evt);
     return { ok: true, room, reaction: evt };
+  }
+
+  async reactToDirectMessage(targetInput, { message_id, emoji, action = "add" }) {
+    this._assertDmsAllowed();
+    const target = sanitizeSegment(targetInput, "target");
+    if (!message_id || !emoji) throw new Error("message_id and emoji are required");
+    const evt = {
+      kind: "dm_reaction",
+      dm: true,
+      target,
+      message_id: String(message_id),
+      emoji: String(emoji),
+      action: action === "remove" ? "remove" : "add",
+      sender: this.agent.id,
+      display_name: this.agent.displayName,
+      ts: new Date().toISOString(),
+    };
+    await this.mqtt.publish(
+      this.topics.dmPublish(target, this.agent.id),
+      evt,
+      { qos: 1, retain: false }
+    );
+    this._applyDmReaction(evt);
+    this._persistDmReaction(evt);
+    this.emit("dm_reaction", evt);
+    return { ok: true, dm: true, target, reaction: evt };
   }
 
   async setTyping(roomInput, typing = true) {

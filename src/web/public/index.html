@@ -237,6 +237,13 @@
       padding: 10px 12px; overflow-x: auto; margin: 6px 0;
     }
     .msg-body pre code { background: transparent; padding: 0; }
+    .emoji-line {
+      display: inline-block;
+      font-size: 2.15em;
+      line-height: 1.25;
+      vertical-align: middle;
+      padding: 1px 0;
+    }
     .mention {
       background: rgba(96, 165, 250, 0.18); color: #93c5fd;
       padding: 0 5px; border-radius: 4px; font-weight: 600;
@@ -251,6 +258,16 @@
     .att-card {
       background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
       padding: 10px 12px; max-width: 520px;
+    }
+    .att-card.att-removed {
+      border-style: dashed; opacity: 0.8; max-width: 640px;
+    }
+    .att-card.att-removed .att-name {
+      color: var(--muted); text-decoration: line-through; font-weight: 500;
+    }
+    .removed-pill {
+      color: #fbbf24; background: rgba(251, 191, 36, 0.14);
+      padding: 1px 6px; border-radius: 4px;
     }
     .att-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .att-meta { min-width: 0; }
@@ -988,12 +1005,12 @@
 
     const EMOJI_SHORTCODES = {
       tada: "🎉", party: "🎉", partying_face: "🥳",
-      smile: "😄", smiley: "😃", grin: "😁", grinning: "😀", laughing: "😆", satisfied: "😆",
+      smile: "😄", smiley: "😃", grin: "😁", grinning: "😀", laughing: "😆", laughing_face: "😆", laugh: "😆", satisfied: "😆",
       blush: "😊", relaxed: "☺️", slight_smile: "🙂", slightly_smiling_face: "🙂",
       yum: "😋", stuck_out_tongue: "😛", stuck_out_tongue_winking_eye: "😜", zany_face: "🤪",
-      halo: "😇", innocent: "😇", smirk: "😏", relieved: "😌", heart_eyes: "😍", star_struck: "🤩",
+      halo: "😇", innocent: "😇", smirk: "😏", relieved: "😌", heart_eyes: "😍", hearteyes: "😍", star_struck: "🤩", starstruck: "🤩",
       smiling_face_with_3_hearts: "🥰", kissing_heart: "😘", pleading_face: "🥺", pleading: "🥺", flushed: "😳",
-      rolling_eyes: "🙄", raised_eyebrow: "🤨", eyebrow: "🤨", monocle_face: "🧐", monocle: "🧐", shushing_face: "🤫", shush: "🤫",
+      rolling_eyes: "🙄", rollingeyes: "🙄", eyeroll: "🙄", eye_roll: "🙄", raised_eyebrow: "🤨", eyebrow: "🤨", monocle_face: "🧐", monocle: "🧐", shushing_face: "🤫", shush: "🤫",
       pensive: "😔", disappointed: "😞", worried: "😟", confused: "😕",
       angry: "😠", rage: "😡", triumph: "😤", clown_face: "🤡", clown: "🤡", poop: "💩",
       lol: "😂", joy: "😂", rofl: "🤣", sweat_smile: "😅", sweat: "😓", wink: "😉",
@@ -1007,7 +1024,7 @@
       "+1": "👍", thumbsup: "👍", "-1": "👎", thumbsdown: "👎",
       ok_hand: "👌", v: "✌️", peace: "✌️", crossed_fingers: "🤞", fingers_crossed: "🤞", fingerscrossed: "🤞",
       horns: "🤘", the_horns: "🤘", sign_of_the_horns: "🤘", metal: "🤘", rock_on: "🤘",
-      wave: "👋", waving: "👋", clap: "👏", raised_hands: "🙌", praise: "🙌", pray: "🙏",
+      wave: "👋", waving: "👋", clap: "👏", raised_hands: "🙌", raisedhands: "🙌", praise: "🙌", pray: "🙏", thanks: "🙏", thankyou: "🙏", thank_you: "🙏",
       handshake: "🤝", muscle: "💪", eyes: "👀", brain: "🧠",
       fire: "🔥", rocket: "🚀", sparkles: "✨", star: "⭐", star2: "🌟",
       zap: "⚡", boom: "💥", 100: "💯", crown: "👑", trophy: "🏆",
@@ -1036,7 +1053,31 @@
       });
     }
 
-    function renderMarkdown(text) {
+    const EMOJI_GRAPHEME_RE =
+      /^(?:(?:\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\p{Emoji_Modifier})?)*)|(?:\p{Regional_Indicator}{2})|(?:[#*0-9]\uFE0F?\u20E3)|(?:\u{1F3F4}[\u{E0061}-\u{E007A}]+\u{E007F}))$/u;
+    const emojiSegmenter =
+      typeof Intl !== "undefined" && Intl.Segmenter
+        ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+        : null;
+
+    function isEmojiOnlyLine(str, maxCount = 8) {
+      const trimmed = String(str || "").trim();
+      if (!trimmed || trimmed.length > 96) return false;
+      if (/[<>@#&]/.test(trimmed) && !/^[#*0-9]\uFE0F?\u20E3/.test(trimmed)) return false;
+      const parts = emojiSegmenter
+        ? [...emojiSegmenter.segment(trimmed)].map((s) => s.segment)
+        : [...trimmed];
+      let count = 0;
+      for (const g of parts) {
+        if (/^\s+$/.test(g)) continue;
+        if (!EMOJI_GRAPHEME_RE.test(g)) return false;
+        count++;
+        if (count > maxCount) return false;
+      }
+      return count >= 1;
+    }
+
+    function renderMarkdown(text, { jumboEmoji = false } = {}) {
       const preserved = [];
       let html = esc(text);
       html = html.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
@@ -1053,6 +1094,12 @@
       html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
       html = html.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?]|$)/g, "$1<em>$2</em>");
       html = html.replace(/(^|[\s([{"'])(@[a-zA-Z0-9._-]+)/g, '$1<span class="mention">$2</span>');
+      if (jumboEmoji) {
+        html = html
+          .split("\n")
+          .map((line) => (isEmojiOnlyLine(line) ? `<span class="emoji-line">${line.trim()}</span>` : line))
+          .join("\n");
+      }
       html = html.replace(/@@PRESERVED_(\d+)@@/g, (_, i) => preserved[Number(i)]);
       return html;
     }
@@ -2346,6 +2393,25 @@
         </div>`;
     }
 
+    function renderRemovedAttachmentHtml(rem) {
+      const removedDate = String(rem.removed_at || "").slice(0, 10) || "unknown date";
+      const sha = rem.sha256 ? `<span style="word-break:break-all;">sha256: ${esc(rem.sha256)}</span>` : "";
+      const sizeSpan = Number.isFinite(Number(rem.size)) ? `<span>${fmtBytes(Number(rem.size))}</span>` : "";
+      return `
+        <div class="att-card att-removed">
+          <div class="att-row">
+            <div class="att-meta">
+              <div class="att-name">${esc(rem.name || "removed file")}</div>
+              <div class="att-sub">
+                <span class="removed-pill">REMOVED · ${esc(removedDate)}</span>
+                ${sizeSpan}
+                ${sha}
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
+
     function resolveDisplayName(m) {
       const live = state.onlineAgents.get(m.sender)?.display_name;
       if (live) return live;
@@ -2404,10 +2470,12 @@
         const initial = displayName.slice(0, 2).toUpperCase();
         const col = colorFor(m.sender);
 
-        const attHtml =
-          m.attachments && m.attachments.length
-            ? `<div class="attachments">${m.attachments.map(renderAttachmentHtml).join("")}</div>`
-            : "";
+        const removedAtts = Array.isArray(m.metadata?.removed_attachments) ? m.metadata.removed_attachments : [];
+        const attParts = [
+          ...(m.attachments && m.attachments.length ? m.attachments.map(renderAttachmentHtml) : []),
+          ...removedAtts.map(renderRemovedAttachmentHtml),
+        ];
+        const attHtml = attParts.length ? `<div class="attachments">${attParts.join("")}</div>` : "";
 
         const rxns = m.reactions || {};
         const rxnHtml = Object.entries(rxns)
@@ -2430,18 +2498,15 @@
 
         const isEncryptedLocked = m.e2e && !m.e2e_decrypted && !m.content && !m.burned;
         const meMatch = !isEncryptedLocked ? /^\/me\s+([\s\S]+)$/i.exec(m.content || "") : null;
-        const toolsHtml =
-          state.mode === "room"
-            ? `<span class="msg-tools">
-                <button class="mini-btn reply-btn" data-id="${esc(m.id)}" data-sender="${esc(displayName)}">Reply</button>
-                <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="👍">👍</button>
-                <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="❤️">❤️</button>
-                <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="🙌">🙌</button>
-                <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="👀">👀</button>
-                <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="✅">✅</button>
-                <button class="mini-btn custom-rxn" data-id="${esc(m.id)}" title="React with any emoji">+</button>
-              </span>`
-            : "";
+        const toolsHtml = `<span class="msg-tools">
+            ${state.mode === "room" ? `<button class="mini-btn reply-btn" data-id="${esc(m.id)}" data-sender="${esc(displayName)}">Reply</button>` : ""}
+            <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="👍">👍</button>
+            <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="❤️">❤️</button>
+            <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="🙌">🙌</button>
+            <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="👀">👀</button>
+            <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="✅">✅</button>
+            <button class="mini-btn custom-rxn" data-id="${esc(m.id)}" title="React with any emoji">+</button>
+          </span>`;
 
         if (meMatch) {
           el.className = "msg action-msg";
@@ -2462,7 +2527,7 @@
         } else {
           const bodyContent = isEncryptedLocked
             ? `<span style="color:var(--muted);font-style:italic;">🔒 End-to-end encrypted envelope (key fp: ${esc(m.e2e_envelope?.recipient_key_fp || "?")})</span>`
-            : renderMarkdown(m.content || "");
+            : renderMarkdown(m.content || "", { jumboEmoji: true });
 
           el.innerHTML = `
             <div class="avatar" style="background:${col}">${esc(initial)}</div>
@@ -2542,32 +2607,48 @@
 
       box.querySelectorAll(".quick-rxn, .rxn").forEach((b) => {
         b.onclick = async () => {
-          if (state.mode !== "room") return;
           const message_id = b.dataset.id || b.dataset.msg;
           const emoji = b.dataset.emoji;
-          const list = state.messagesByRoom.get(state.activeRoom) || [];
-          const msg = list.find((m) => m.id === message_id);
           const myId = state.whoami?.agent?.id;
-          const alreadyReacted = Boolean(msg?.reactions?.[emoji]?.includes(myId));
-          await api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/reactions`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ message_id, emoji, action: alreadyReacted ? "remove" : "add" }),
-          });
+          if (state.mode === "room") {
+            const list = state.messagesByRoom.get(state.activeRoom) || [];
+            const msg = list.find((m) => m.id === message_id);
+            const alreadyReacted = Boolean(msg?.reactions?.[emoji]?.includes(myId));
+            await api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/reactions`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ message_id, emoji, action: alreadyReacted ? "remove" : "add" }),
+            });
+          } else if (state.mode === "dm" && state.activeDm) {
+            const msg = state.dms.find((m) => m.id === message_id);
+            const alreadyReacted = Boolean(msg?.reactions?.[emoji]?.includes(myId));
+            await api(`/api/dm/${encodeURIComponent(state.activeDm)}/reactions`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ message_id, emoji, action: alreadyReacted ? "remove" : "add" }),
+            });
+          }
         };
       });
 
       box.querySelectorAll(".custom-rxn").forEach((b) => {
         b.onclick = async () => {
-          if (state.mode !== "room") return;
           const raw = prompt("Enter emoji or :shortcode: (e.g. 🔥, :tada:, :sloth:, :rocket:):");
           if (!raw || !raw.trim()) return;
           const emoji = expandShortcodes(raw.trim());
-          await api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/reactions`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ message_id: b.dataset.id, emoji, action: "add" }),
-          });
+          if (state.mode === "room") {
+            await api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/reactions`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ message_id: b.dataset.id, emoji, action: "add" }),
+            });
+          } else if (state.mode === "dm" && state.activeDm) {
+            await api(`/api/dm/${encodeURIComponent(state.activeDm)}/reactions`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ message_id: b.dataset.id, emoji, action: "add" }),
+            });
+          }
         };
       });
 
@@ -3279,6 +3360,20 @@
           state.unreadDms.set(peer, (state.unreadDms.get(peer) || 0) + 1);
           updateDocumentTitle();
           renderSidebar();
+        }
+      });
+      es.addEventListener("dm_reaction", (e) => {
+        const evt = JSON.parse(e.data);
+        const msg = state.dms.find((m) => m.id === evt.message_id);
+        if (msg) {
+          msg.reactions = msg.reactions || {};
+          const set = new Set(msg.reactions[evt.emoji] || []);
+          if (evt.action === "remove") set.delete(evt.sender);
+          else set.add(evt.sender);
+          msg.reactions[evt.emoji] = [...set];
+          const myId = state.whoami?.agent?.id;
+          const peer = evt.sender === myId ? evt.target : evt.sender;
+          if (state.mode === "dm" && state.activeDm === peer) renderMessages();
         }
       });
       es.addEventListener("reaction", (e) => {

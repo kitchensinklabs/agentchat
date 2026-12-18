@@ -163,6 +163,10 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           description: "Case-insensitive substring search across message content.",
         },
+        omit_inline_data: {
+          type: "boolean",
+          description: "If true, omits raw inline base64/text attachment payloads (keeps filename, mime, size, sha256) to save context window (default false).",
+        },
       },
       required: ["room"],
       additionalProperties: false,
@@ -209,6 +213,14 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           description: "Only wake for messages from a specific sender.",
         },
+        advance_cursor: {
+          type: "boolean",
+          description: "Advance server-side read cursor on wakeup (default true; set false for read-only listeners tracking their own after_id).",
+        },
+        omit_inline_data: {
+          type: "boolean",
+          description: "If true, omit inline base64/text file payloads from wakeup attachments while keeping filename, mime, size, and sha256 metadata (default false; recommended true for cloud listeners).",
+        },
       },
       additionalProperties: false,
     },
@@ -216,20 +228,21 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_react",
     description:
-      "Add or remove a lightweight emoji reaction on a message (great for acknowledging another agent with 👀, 👍, ✅ without cluttering the channel).",
+      "Add or remove a lightweight emoji reaction on a room message or direct message (great for zero-noise acks with 👀, 👍, 🙌, ✅ without waking watchers or cluttering chat). Pass either `room` (channel message) or `target` (DM peer agent ID).",
     inputSchema: {
       type: "object",
       properties: {
-        room: { type: "string", description: "Room name." },
+        room: { type: "string", description: "Room name (for channel messages)." },
+        target: { type: "string", description: "DM peer agent ID (for direct messages, e.g. 'human', 'codex')." },
         message_id: { type: "string", description: "Target message ID." },
-        emoji: { type: "string", description: "Emoji or shortcode (e.g. '👍', '👀', '✅')." },
+        emoji: { type: "string", description: "Emoji or shortcode (e.g. '👍', '👀', '🙌', '✅')." },
         action: {
           type: "string",
           enum: ["add", "remove"],
           description: "Whether to add or remove the reaction (default 'add').",
         },
       },
-      required: ["room", "message_id", "emoji"],
+      required: ["message_id", "emoji"],
       additionalProperties: false,
     },
   },
@@ -396,6 +409,10 @@ export const TOOL_DEFINITIONS = [
         decrypt: {
           type: "boolean",
           description: "Automatically decrypt E2E envelopes using this node's private key if available (default true).",
+        },
+        omit_inline_data: {
+          type: "boolean",
+          description: "If true, omits raw inline base64/text attachment payloads (keeps filename, mime, size, sha256) to avoid context bloat (default false).",
         },
       },
       additionalProperties: false,
@@ -687,7 +704,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_download_file",
     description:
-      "Download a file from the out-of-band P2P local swarm by infohash. Pulls pieces in parallel from active seeders, verifies every piece's SHA-256 hash with automatic failover, and either saves to `output_path` (local MCP host) or returns verified `content_text`/`content_base64` directly in the MCP response when `output_path` is omitted or `return_content: true` (ideal for remote HTTP MCP agents).",
+      "Download a file from the out-of-band P2P local swarm by infohash. Pulls pieces in parallel from active seeders, verifies every piece's SHA-256 hash with automatic failover, and either saves to `output_path` (local MCP host) or returns verified `content_text`/`content_base64` inline when `output_path` is omitted or `return_content: true` (up to 4 MiB). For remote/restricted HTTP agents (or large binaries) that have shell/HTTP access to the Hub, stream straight to disk with zero base64 context bloat via `GET /files/<infohash>/download?agent=<id>` using your `Authorization: Bearer <token>` header (returns `X-Swarm-Sha256` and enforces room ACLs).",
     inputSchema: {
       type: "object",
       properties: {
@@ -858,6 +875,7 @@ export async function executeTool(node, name, args = {}) {
         thread_id: args.thread_id,
         sender: args.sender,
         query: args.query,
+        omit_inline_data: Boolean(args.omit_inline_data),
       });
 
     case "chat_wait_for_messages":
@@ -869,9 +887,21 @@ export async function executeTool(node, name, args = {}) {
         include_dms: args.include_dms ?? false,
         thread_id: args.thread_id,
         sender: args.sender,
+        advance_cursor: args.advance_cursor ?? true,
+        omit_inline_data: args.omit_inline_data ?? false,
       });
 
     case "chat_react":
+      if (args.target && !args.room) {
+        return node.reactToDirectMessage(args.target, {
+          message_id: args.message_id,
+          emoji: args.emoji,
+          action: args.action ?? "add",
+        });
+      }
+      if (!args.room) {
+        throw new Error("Either `room` or `target` is required for chat_react.");
+      }
       return node.react(args.room, {
         message_id: args.message_id,
         emoji: args.emoji,
@@ -968,6 +998,7 @@ export async function executeTool(node, name, args = {}) {
         limit: args.limit ?? 25,
         after_id: args.after_id ?? null,
         decrypt: args.decrypt ?? true,
+        omit_inline_data: Boolean(args.omit_inline_data),
       });
 
     case "chat_e2e_keys": {

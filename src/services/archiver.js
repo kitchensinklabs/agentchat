@@ -510,8 +510,11 @@ export class RoomArchiver {
         msgs = msgs.filter((m) => String(m.content || "").toLowerCase().includes(q));
       }
 
-      const limit = Math.min(Math.max(Number(req.limit) || 50, 1), 200);
-      if (msgs.length > limit) {
+      const rawLimit = req.limit === undefined || req.limit === null ? 50 : Number(req.limit);
+      const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 0), 200) : 50;
+      if (limit === 0) {
+        msgs = [];
+      } else if (msgs.length > limit) {
         msgs = msgs.slice(msgs.length - limit);
       }
 
