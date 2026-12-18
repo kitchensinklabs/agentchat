@@ -359,10 +359,10 @@ export class WebChatServer {
     return Boolean(req.socket?.encrypted) || String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https";
   }
 
-  _securityHeaders(req, { isHtml = false, sandbox = false } = {}) {
+  _securityHeaders(req, { isHtml = false, sandbox = false, allowSameOriginFrame = false } = {}) {
     const h = {
       "X-Content-Type-Options": "nosniff",
-      "X-Frame-Options": "DENY",
+      "X-Frame-Options": allowSameOriginFrame ? "SAMEORIGIN" : "DENY",
       "Referrer-Policy": "no-referrer",
       "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     };
@@ -371,9 +371,11 @@ export class WebChatServer {
     }
     if (sandbox) {
       h["Content-Security-Policy"] = "sandbox";
+    } else if (allowSameOriginFrame) {
+      h["Content-Security-Policy"] = "frame-ancestors 'self'";
     } else if (isHtml) {
       h["Content-Security-Policy"] =
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
     }
     return h;
   }
@@ -955,8 +957,13 @@ export class WebChatServer {
       // Only allow inline rendering for safe non-scriptable media; force attachment + CSP sandbox
       // on HTML, SVG, JS, XML, etc. to prevent same-origin script execution!
       const allowInline = inline && isSafeInlineMime(resolvedMime);
+      const isInlinePdf =
+        allowInline && String(resolvedMime || "").split(";")[0].trim().toLowerCase() === "application/pdf";
       const baseHeaders = {
-        ...this._securityHeaders(req, { sandbox: !allowInline }),
+        ...this._securityHeaders(req, {
+          sandbox: !allowInline,
+          allowSameOriginFrame: isInlinePdf,
+        }),
         "Content-Type": resolvedMime || "application/octet-stream",
         "Content-Disposition": `${allowInline ? "inline" : "attachment"}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
         "Accept-Ranges": "bytes",

@@ -66,6 +66,9 @@
       cursor: col-resize !important;
       user-select: none !important;
     }
+    .app.sidebar-resizing iframe {
+      pointer-events: none !important;
+    }
 
     /* Sidebar */
     .sidebar {
@@ -257,6 +260,10 @@
     .att-btns { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap; }
     .md-pill {
       color: var(--accent); background: rgba(96, 165, 250, 0.14);
+      padding: 1px 6px; border-radius: 4px;
+    }
+    .pdf-pill {
+      color: #f87171; background: rgba(248, 113, 113, 0.14);
       padding: 1px 6px; border-radius: 4px;
     }
     .att-sub {
@@ -489,6 +496,13 @@
     .md-body {
       flex: 1; overflow-y: auto; overflow-x: hidden; padding: 18px 20px 28px; background: var(--bg);
       contain: layout style paint;
+    }
+    .md-body.pdf-mode {
+      padding: 0; overflow: hidden; display: flex; flex-direction: column;
+    }
+    .pdf-frame {
+      width: 100%; height: 100%; flex: 1; border: none; display: block;
+      background: #1a1f2b;
     }
     .md-status {
       padding: 28px 14px; text-align: center; color: var(--muted); font-size: 13px; line-height: 1.55;
@@ -803,11 +817,12 @@
         <div class="md-head-bar">
           <div class="md-meta" id="mdModalMeta"></div>
           <div class="md-actions">
-            <div class="md-seg" role="tablist" aria-label="View mode">
+            <div class="md-seg" id="mdModeSeg" role="tablist" aria-label="View mode">
               <button type="button" id="mdModeRendered" class="active" role="tab" aria-selected="true">Rendered</button>
               <button type="button" id="mdModeRaw" role="tab" aria-selected="false">Raw</button>
             </div>
             <button type="button" class="icon-btn" id="mdCopyBtn">Copy</button>
+            <a class="icon-btn" id="mdNewTabBtn" href="#" target="_blank" rel="noopener noreferrer" style="display:none;" title="Open in new tab">Open ↗</a>
             <a class="icon-btn" id="mdDownloadBtn" href="#" download>Download</a>
           </div>
         </div>
@@ -990,7 +1005,7 @@
       heart: "❤️", red_heart: "❤️", orange_heart: "🧡", yellow_heart: "💛",
       green_heart: "💚", blue_heart: "💙", purple_heart: "💜", broken_heart: "💔",
       "+1": "👍", thumbsup: "👍", "-1": "👎", thumbsdown: "👎",
-      ok_hand: "👌", v: "✌️", peace: "✌️", crossed_fingers: "🤞",
+      ok_hand: "👌", v: "✌️", peace: "✌️", crossed_fingers: "🤞", fingers_crossed: "🤞", fingerscrossed: "🤞",
       horns: "🤘", the_horns: "🤘", sign_of_the_horns: "🤘", metal: "🤘", rock_on: "🤘",
       wave: "👋", waving: "👋", clap: "👏", raised_hands: "🙌", praise: "🙌", pray: "🙏",
       handshake: "🤝", muscle: "💪", eyes: "👀", brain: "🧠",
@@ -1048,10 +1063,12 @@
     const inlineMdRegistry = new Map();
     const mdModalState = {
       open: false,
+      docType: "markdown",
       mode: "rendered",
       rawText: "",
       renderedHtml: "",
       activeKey: "",
+      activeBlobUrl: null,
       name: "",
       dlUrl: "#",
       loadSeq: 0,
@@ -1063,12 +1080,22 @@
       return /\.(md|markdown|mdown|mkd)$/i.test(String(name || "").trim());
     }
 
-    function decodeBase64Utf8(b64) {
+    function isPdfAttachment(name, mime) {
+      const m = String(mime || "").split(";")[0].trim().toLowerCase();
+      if (m === "application/pdf") return true;
+      return /\.pdf$/i.test(String(name || "").trim());
+    }
+
+    function decodeBase64Bytes(b64) {
       const clean = String(b64 || "").replace(/\s+/g, "");
       const bin = atob(clean);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      return bytes;
+    }
+
+    function decodeBase64Utf8(b64) {
+      return new TextDecoder("utf-8", { fatal: false }).decode(decodeBase64Bytes(b64));
     }
 
     function slugifyHeading(text) {
@@ -1434,12 +1461,99 @@
       body.scrollTop = 0;
     }
 
+    function revokeActivePdfBlob() {
+      if (mdModalState.activeBlobUrl) {
+        try { URL.revokeObjectURL(mdModalState.activeBlobUrl); } catch {}
+        mdModalState.activeBlobUrl = null;
+      }
+    }
+
     function closeMarkdownModal() {
       mdModalState.open = false;
       mdModalState.loadSeq++;
       mdModalState.activeKey = "";
+      revokeActivePdfBlob();
+      const body = $("mdModalBody");
+      if (body && mdModalState.docType === "pdf") {
+        body.replaceChildren();
+        body.classList.remove("pdf-mode");
+      }
       $("app").classList.remove("md-open");
       syncMobileBackdrop();
+    }
+
+    async function openPdfPane({ name, size = 0, infohash = "", sha256 = "", dlUrl = "", inlineKey = "" }) {
+      const body = $("mdModalBody");
+      if (!body) return;
+
+      const docKey = infohash ? `pdf:swarm:${infohash}` : inlineKey ? `pdf:inline:${inlineKey}` : `pdf:url:${dlUrl}`;
+      const app = $("app");
+      app.classList.remove("drawer-open", "sidebar-open");
+      app.classList.add("md-open");
+      syncMobileBackdrop();
+
+      if (mdModalState.open && mdModalState.activeKey === docKey && mdModalState.docType === "pdf") {
+        return;
+      }
+
+      revokeActivePdfBlob();
+      mdModalState.loadSeq++;
+      mdModalState.open = true;
+      mdModalState.docType = "pdf";
+      mdModalState.activeKey = docKey;
+      mdModalState.name = name || "document.pdf";
+      mdModalState.rawText = "";
+      mdModalState.renderedHtml = "";
+      mdModalState.dlUrl = dlUrl || "#";
+
+      const titleEl = $("mdModalTitle");
+      titleEl.textContent = `📄 ${mdModalState.name}`;
+      titleEl.title = mdModalState.name;
+
+      const metaParts = ["PDF"];
+      if (size > 0) metaParts.push(fmtBytes(size));
+      if (infohash) metaParts.push(`swarm:${infohash.slice(0, 12)}…`);
+      else if (sha256) metaParts.push(`sha256:${sha256.slice(0, 12)}…`);
+      else if (inlineKey) metaParts.push("inline file");
+      $("mdModalMeta").innerHTML = metaParts.map((p) => `<span>${esc(p)}</span>`).join("");
+
+      $("mdModeSeg").style.display = "none";
+      $("mdCopyBtn").style.display = "none";
+
+      let viewSrc = "";
+      try {
+        if (inlineKey) {
+          const entry = inlineMdRegistry.get(inlineKey);
+          if (!entry) throw new Error("Inline PDF data is no longer in memory.");
+          const blob = new Blob([decodeBase64Bytes(entry.b64)], { type: "application/pdf" });
+          viewSrc = URL.createObjectURL(blob);
+          mdModalState.activeBlobUrl = viewSrc;
+        } else if (dlUrl) {
+          viewSrc = `${dlUrl}${dlUrl.includes("?") ? "&" : "?"}inline=1`;
+        } else {
+          throw new Error("No PDF source available.");
+        }
+      } catch (err) {
+        body.classList.remove("pdf-mode");
+        body.innerHTML = `<div class="md-status error">Could not open PDF: ${esc(err.message || String(err))}</div>`;
+        return;
+      }
+
+      const newTabBtn = $("mdNewTabBtn");
+      newTabBtn.href = viewSrc;
+      newTabBtn.style.display = "inline-flex";
+
+      const dlBtn = $("mdDownloadBtn");
+      dlBtn.href = dlUrl || viewSrc;
+      dlBtn.download = mdModalState.name;
+      dlBtn.style.display = "inline-flex";
+
+      body.classList.add("pdf-mode");
+      const iframe = document.createElement("iframe");
+      iframe.className = "pdf-frame";
+      iframe.title = mdModalState.name;
+      iframe.src = `${viewSrc}#navpanes=0&pagemode=none&view=FitH`;
+      body.replaceChildren(iframe);
     }
 
     async function openMarkdownModal({ name, size = 0, infohash = "", sha256 = "", dlUrl = "", inlineKey = "" }) {
@@ -1452,12 +1566,19 @@
       app.classList.add("md-open");
       syncMobileBackdrop();
 
-      if (mdModalState.open && mdModalState.activeKey === docKey && mdModalState.rawText) {
+      if (mdModalState.open && mdModalState.activeKey === docKey && mdModalState.docType === "markdown" && mdModalState.rawText) {
         return;
       }
 
+      revokeActivePdfBlob();
+      body.classList.remove("pdf-mode");
+      $("mdModeSeg").style.display = "inline-flex";
+      $("mdCopyBtn").style.display = "inline-flex";
+      $("mdNewTabBtn").style.display = "none";
+
       const seq = ++mdModalState.loadSeq;
       mdModalState.open = true;
+      mdModalState.docType = "markdown";
       mdModalState.activeKey = docKey;
       mdModalState.mode = "rendered";
       mdModalState.name = name || "document.md";
@@ -2149,26 +2270,29 @@
         const dlDataUrl = safeBase64DataUrl("application/octet-stream", att.data_base64);
         const name = att.name || "file.bin";
         const isMd = isMarkdownAttachment(name, mime);
+        const isPdf = !isMd && isPdfAttachment(name, mime);
+        const docKind = isMd ? "markdown" : isPdf ? "pdf" : "";
         let inlineKey = "";
-        if (isMd) {
+        if (docKind) {
           inlineKey = `inline_${inlineMdRegistry.size}_${Date.now()}`;
-          inlineMdRegistry.set(inlineKey, { name, size: att.size || 0, sha256: att.sha256 || "", b64: att.data_base64, dlUrl: dlDataUrl || "" });
+          inlineMdRegistry.set(inlineKey, { docKind, name, size: att.size || 0, sha256: att.sha256 || "", b64: att.data_base64, dlUrl: dlDataUrl || "" });
         }
+        const openTitle = isMd ? "View formatted Markdown" : isPdf ? "View PDF in right pane" : "";
         return `
           <div class="att-card">
             <div class="att-row">
               <div class="att-meta">
-                <div class="att-name${isMd ? " att-md-open" : ""}"${isMd ? ` data-md-inline="${esc(inlineKey)}" title="View formatted Markdown"` : ""}>${esc(name)}</div>
+                <div class="att-name${docKind ? " att-md-open" : ""}"${docKind ? ` data-md-inline="${esc(inlineKey)}" data-doc-kind="${docKind}" title="${openTitle}"` : ""}>${esc(name)}</div>
                 <div class="att-sub">
                   <span class="inline-pill">DIRECT FILE</span>
-                  ${isMd ? `<span class="md-pill">MARKDOWN</span>` : ""}
+                  ${isMd ? `<span class="md-pill">MARKDOWN</span>` : isPdf ? `<span class="pdf-pill">PDF</span>` : ""}
                   <span>${fmtBytes(att.size || 0)}</span>
                   ${att.sha256 ? `<span>sha256:${esc(att.sha256.slice(0, 12))}…</span>` : ""}
                   <span>${esc(mime)}</span>
                 </div>
               </div>
               <div class="att-btns">
-                ${isMd ? `<button type="button" class="btn secondary att-md-open" data-md-inline="${esc(inlineKey)}">View</button>` : ""}
+                ${docKind ? `<button type="button" class="btn secondary att-md-open" data-md-inline="${esc(inlineKey)}" data-doc-kind="${docKind}">View</button>` : ""}
                 ${dlDataUrl ? `<a class="btn" href="${esc(dlDataUrl)}" download="${esc(name)}">Save</a>` : ""}
               </div>
             </div>
@@ -2185,10 +2309,13 @@
       const isAudio =
         mimeStr.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|flac)$/.test(lowerName);
       const isMd = isMarkdownAttachment(att.name, mimeStr);
+      const isPdf = !isMd && isPdfAttachment(att.name, mimeStr);
+      const docKind = isMd ? "markdown" : isPdf ? "pdf" : "";
       const dlUrl = `/api/files/${encodeURIComponent(att.infohash)}/download`;
-      const mdAttrs = isMd
-        ? ` data-md-hash="${esc(att.infohash || "")}" data-md-name="${esc(att.name || "document.md")}" data-md-size="${Number(att.size || 0)}" data-md-url="${esc(dlUrl)}"`
+      const mdAttrs = docKind
+        ? ` data-doc-kind="${docKind}" data-md-hash="${esc(att.infohash || "")}" data-md-name="${esc(att.name || (isPdf ? "document.pdf" : "document.md"))}" data-md-size="${Number(att.size || 0)}" data-md-url="${esc(dlUrl)}"`
         : "";
+      const openTitle = isMd ? "View formatted Markdown" : isPdf ? "View PDF in right pane" : "";
       const previewHtml = isImage
         ? `<img class="att-preview att-clickable" src="${dlUrl}?inline=1" alt="${esc(att.name)}" decoding="async" style="cursor:pointer;" />`
         : isVideo
@@ -2200,10 +2327,10 @@
         <div class="att-card">
           <div class="att-row">
             <div class="att-meta">
-              <div class="att-name${isMd ? " att-md-open" : ""}"${mdAttrs}${isMd ? ' title="View formatted Markdown"' : ""}>${esc(att.name)}</div>
+              <div class="att-name${docKind ? " att-md-open" : ""}"${mdAttrs}${docKind ? ` title="${openTitle}"` : ""}>${esc(att.name)}</div>
               <div class="att-sub">
                 <span class="swarm-pill">P2P SWARM</span>
-                ${isMd ? `<span class="md-pill">MARKDOWN</span>` : ""}
+                ${isMd ? `<span class="md-pill">MARKDOWN</span>` : isPdf ? `<span class="pdf-pill">PDF</span>` : ""}
                 <span>${fmtBytes(att.size || 0)}</span>
                 <span>${att.piece_count || 1} piece${att.piece_count === 1 ? "" : "s"}</span>
                 <span>hash:${esc((att.infohash || "").slice(0, 10))}…</span>
@@ -2211,7 +2338,7 @@
               </div>
             </div>
             <div class="att-btns">
-              ${isMd ? `<button type="button" class="btn secondary att-md-open"${mdAttrs}>View</button>` : ""}
+              ${docKind ? `<button type="button" class="btn secondary att-md-open"${mdAttrs}>View</button>` : ""}
               <a class="btn" href="${dlUrl}" download="${esc(att.name)}">Download</a>
             </div>
           </div>
@@ -2378,24 +2505,29 @@
 
       box.querySelectorAll(".att-md-open").forEach((el) => {
         el.onclick = () => {
+          const kind = el.dataset.docKind || "markdown";
           if (el.dataset.mdInline) {
             const entry = inlineMdRegistry.get(el.dataset.mdInline);
             if (!entry) return;
-            openMarkdownModal({
+            const opts = {
               name: entry.name,
               size: entry.size,
               sha256: entry.sha256,
               dlUrl: entry.dlUrl,
               inlineKey: el.dataset.mdInline,
-            });
+            };
+            if ((entry.docKind || kind) === "pdf") openPdfPane(opts);
+            else openMarkdownModal(opts);
             return;
           }
-          openMarkdownModal({
+          const opts = {
             name: el.dataset.mdName,
             size: Number(el.dataset.mdSize || 0),
             infohash: el.dataset.mdHash || "",
             dlUrl: el.dataset.mdUrl || "",
-          });
+          };
+          if (kind === "pdf") openPdfPane(opts);
+          else openMarkdownModal(opts);
         };
       });
 
@@ -2486,15 +2618,18 @@
       body.innerHTML = state.files
         .map((f) => {
           const isMd = isMarkdownAttachment(f.name, f.mime);
+          const isPdf = !isMd && isPdfAttachment(f.name, f.mime);
+          const docKind = isMd ? "markdown" : isPdf ? "pdf" : "";
           const dlUrl = `/api/files/${encodeURIComponent(f.infohash)}/download`;
-          const mdAttrs = isMd
-            ? ` data-md-hash="${esc(f.infohash || "")}" data-md-name="${esc(f.name || "document.md")}" data-md-size="${Number(f.size || 0)}" data-md-url="${esc(dlUrl)}"`
+          const mdAttrs = docKind
+            ? ` data-doc-kind="${docKind}" data-md-hash="${esc(f.infohash || "")}" data-md-name="${esc(f.name || (isPdf ? "document.pdf" : "document.md"))}" data-md-size="${Number(f.size || 0)}" data-md-url="${esc(dlUrl)}"`
             : "";
+          const openTitle = isMd ? "View formatted Markdown" : isPdf ? "View PDF in right pane" : "";
           return `
           <div class="swarm-item">
-            <div class="att-name${isMd ? " att-md-open" : ""}"${mdAttrs}${isMd ? ' title="View formatted Markdown"' : ""}>${esc(f.name)}</div>
+            <div class="att-name${docKind ? " att-md-open" : ""}"${mdAttrs}${docKind ? ` title="${openTitle}"` : ""}>${esc(f.name)}</div>
             <div class="att-sub" style="margin-bottom:8px;">
-              ${isMd ? `<span class="md-pill">MARKDOWN</span>` : ""}
+              ${isMd ? `<span class="md-pill">MARKDOWN</span>` : isPdf ? `<span class="pdf-pill">PDF</span>` : ""}
               <span>${fmtBytes(f.size)}</span>
               <span>${f.piece_count} pcs</span>
               <span>${f.local_complete ? "local:complete" : `${f.local_pieces}/${f.piece_count}`}</span>
@@ -2504,7 +2639,7 @@
               <span>seeders: ${esc(f.seeders.join(", ") || "none")}</span>
             </div>
             <div class="att-btns">
-              ${isMd ? `<button type="button" class="btn secondary att-md-open"${mdAttrs}>View</button>` : ""}
+              ${docKind ? `<button type="button" class="btn secondary att-md-open"${mdAttrs}>View</button>` : ""}
               <a class="btn" href="${dlUrl}" download="${esc(f.name)}">Download via Swarm</a>
             </div>
           </div>`;
@@ -2513,12 +2648,14 @@
 
       body.querySelectorAll(".att-md-open").forEach((el) => {
         el.onclick = () => {
-          openMarkdownModal({
+          const opts = {
             name: el.dataset.mdName,
             size: Number(el.dataset.mdSize || 0),
             infohash: el.dataset.mdHash || "",
             dlUrl: el.dataset.mdUrl || "",
-          });
+          };
+          if (el.dataset.docKind === "pdf") openPdfPane(opts);
+          else openMarkdownModal(opts);
         };
       });
     }

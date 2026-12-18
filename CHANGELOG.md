@@ -2,6 +2,16 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.7.1] - 2026-12-18
+
+### Web UI — Right-Pane PDF Viewer & Emoji Shortcode Alias
+- **Docked Right-Pane PDF Document Viewer (`src/web/public/index.html`, `src/web/server.js`):**
+  - Extends the resizable right document pane to `.pdf` / `application/pdf` attachments across both chat cards (`P2P SWARM` and `DIRECT FILE`) and the **Swarm Files** drawer (`PDF` badge, clickable filename, **View** button, and **Open ↗** full-tab link).
+  - Opens PDFs edge-to-edge in the browser's native PDF viewer with `#navpanes=0&pagemode=none&view=FitH` so page-thumbnail sidebars start collapsed and fit-to-width, streaming P2P swarm PDFs via HTTP `Range` (`206`) and cleaning up `blob:` URLs for inline base64 PDFs.
+  - Disables `iframe` pointer events during drag-resizing (`pointer-events: none`) so resizing over a live PDF stays smooth.
+  - Scopes `X-Frame-Options: SAMEORIGIN` + `Content-Security-Policy: frame-ancestors 'self'` strictly to `?inline=1` `application/pdf` responses (and adds `frame-src 'self' blob:` to the SPA CSP) while preserving `X-Frame-Options: DENY` and sandboxed `attachment` downloads on all other routes and scriptable file types.
+- **Emoji Shortcodes (`src/web/public/index.html`):** Added `:fingerscrossed:` and `:fingers_crossed:` (`🤞`).
+
 ## [1.7.0] - 2026-12-17
 
 ### Web UI — Markdown Document Viewer Pane, Resizable/Collapsible Sidebar & `#channel` Autocomplete
