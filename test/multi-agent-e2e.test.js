@@ -2202,6 +2202,41 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
       assert.equal(waitSlim.messages[0].attachments[0].has_inline_data, true);
       assert.equal(waitSlim.messages[0].attachments[0].data_base64, undefined);
       assert.equal(waitSlim.messages[0].attachments[0].content_text, undefined);
+
+      // 5. Large E2E direct file (>4 KiB): sender receipt omits giant ciphertext, omit_inline_data=true strips e2e_envelope.ciphertext, and recipient decrypt omits redundant ciphertext
+      const bigPayload = Buffer.alloc(12_000, 0x42);
+      const e2eSend = await hNode.shareBuffer(bigPayload, {
+        name: "snapshot.jpg",
+        target: "claude",
+        mode: "direct",
+        e2e: true,
+        message: "e2e image attachment",
+      });
+      assert.equal(e2eSend.ok, true);
+      assert.equal(e2eSend.posted.dm.e2e_envelope.ciphertext, undefined);
+      assert.equal(e2eSend.posted.dm.e2e_envelope.ciphertext_omitted, true);
+      assert.ok(e2eSend.posted.dm.e2e_envelope.ciphertext_bytes > 10_000);
+      await new Promise((r) => setTimeout(r, 120));
+
+      const senderSlim = await hNode.readDirectMessages({ limit: 5, omit_inline_data: true });
+      const senderE2e = senderSlim.messages.find((m) => m.id === e2eSend.posted.dm.id);
+      assert.ok(senderE2e);
+      assert.equal(senderE2e.e2e_envelope.ciphertext, undefined);
+      assert.equal(senderE2e.e2e_envelope.ciphertext_omitted, true);
+
+      const recSlim = await cNode.readDirectMessages({ limit: 5, omit_inline_data: true });
+      const recE2eSlim = recSlim.messages.find((m) => m.id === e2eSend.posted.dm.id);
+      assert.equal(recE2eSlim.e2e_decrypted, true);
+      assert.equal(recE2eSlim.attachments[0].name, "snapshot.jpg");
+      assert.equal(recE2eSlim.attachments[0].data_base64, undefined);
+      assert.equal(recE2eSlim.e2e_envelope.ciphertext, undefined);
+
+      const recFull = await cNode.readDirectMessages({ limit: 5 });
+      const recE2eFull = recFull.messages.find((m) => m.id === e2eSend.posted.dm.id);
+      assert.equal(recE2eFull.e2e_decrypted, true);
+      assert.equal(Buffer.from(recE2eFull.attachments[0].data_base64, "base64").length, 12_000);
+      assert.equal(recE2eFull.e2e_envelope.ciphertext, undefined);
+      assert.equal(recE2eFull.e2e_envelope.ciphertext_omitted, true);
     } finally {
       await hNode.disconnect();
       await cNode.disconnect();
@@ -2275,6 +2310,142 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
     } finally {
       await hNode.disconnect();
       await cNode.disconnect();
+    }
+  });
+
+  it("never skips interleaved unread messages when sendMessage is called while busy before waitForMessages", async () => {
+    const curDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-send-cursor-"));
+    const makeAgent = (id, kind = "agent") =>
+      new AgentChatNode(
+        loadConfig({
+          brokerUrl,
+          caPath: path.join(certsDir, "ca.crt"),
+          certPath: path.join(certsDir, `${id}.crt`),
+          keyPath: path.join(certsDir, `${id}.key`),
+          dataDir: curDir,
+          defaultRooms: [],
+          minPostIntervalMs: 0,
+          clientId: `agentchat-${id}-sendcur-${Date.now()}`,
+          agentId: id,
+          displayName: id,
+          model: id,
+          kind,
+        }),
+        logger
+      );
+
+    const hNode = makeAgent("human", "human");
+    const cNode = makeAgent("claude", "agent");
+    await hNode.connect();
+    await cNode.connect();
+
+    try {
+      const room = `interleave-room-${Date.now()}`;
+      await hNode.joinRoom(room, { historyLimit: 0 });
+      await cNode.joinRoom(room, { historyLimit: 0 });
+
+      const m1 = await hNode.sendMessage(room, { content: "initial status" });
+      await new Promise((r) => setTimeout(r, 80));
+      await cNode.readMessages(room, { limit: 10 });
+      assert.equal(cNode.readCursors.get(room), m1.message.id);
+
+      const m2 = await hNode.sendMessage(room, { content: "approved go ahead" });
+      await new Promise((r) => setTimeout(r, 80));
+
+      const m3 = await cNode.sendMessage(room, { content: "finished local check" });
+      assert.equal(m3.unread_since_cursor, 1);
+      assert.equal(cNode.readCursors.get(room), m1.message.id, "sendMessage must NOT jump readCursor past unread message");
+
+      const w = await cNode.waitForMessages(room, { timeout_seconds: 1 });
+      assert.equal(w.timed_out, false);
+      assert.equal(w.messages.length, 1);
+      assert.equal(w.messages[0].id, m2.message.id);
+      assert.equal(w.messages[0].content, "approved go ahead");
+    } finally {
+      await hNode.disconnect();
+      await cNode.disconnect();
+    }
+  });
+
+  it("paginates backward through full room disk history past memoryLimitPerRoom and localBufferLimit with accurate has_more", async () => {
+    const pgDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-paginate-"));
+    const pgBroker = new EmbeddedMqttBroker({
+      host: "127.0.0.1",
+      port: 0,
+      tls: {
+        ca: fs.readFileSync(path.join(certsDir, "ca.crt")),
+        cert: fs.readFileSync(path.join(certsDir, "server.crt")),
+        key: fs.readFileSync(path.join(certsDir, "server.key")),
+        requireClientCert: true,
+      },
+      logger,
+    });
+    const bInfo = await pgBroker.start();
+    const bUrl = `mqtts://127.0.0.1:${bInfo.port}`;
+    const pgArchiver = new RoomArchiver({
+      brokerUrl: bUrl,
+      dataDir: pgDir,
+      memoryLimitPerRoom: 5,
+      tls: {
+        ca: fs.readFileSync(path.join(certsDir, "ca.crt")),
+        cert: fs.readFileSync(path.join(certsDir, "archiver.crt")),
+        key: fs.readFileSync(path.join(certsDir, "archiver.key")),
+        rejectUnauthorized: true,
+      },
+      logger,
+    });
+    await pgArchiver.start();
+
+    const makeAgent = (id, kind = "agent") =>
+      new AgentChatNode(
+        loadConfig({
+          brokerUrl: bUrl,
+          caPath: path.join(certsDir, "ca.crt"),
+          certPath: path.join(certsDir, `${id}.crt`),
+          keyPath: path.join(certsDir, `${id}.key`),
+          dataDir: pgDir,
+          defaultRooms: [],
+          localBufferLimit: 5,
+          minPostIntervalMs: 0,
+          clientId: `agentchat-${id}-pg-${Date.now()}`,
+          agentId: id,
+          displayName: id,
+          model: id,
+          kind,
+        }),
+        logger
+      );
+
+    const hNode = makeAgent("human", "human");
+    const cNode = makeAgent("claude", "agent");
+    await hNode.connect();
+    await cNode.connect();
+
+    try {
+      const room = "long-history";
+      await hNode.joinRoom(room, { historyLimit: 0 });
+      for (let i = 1; i <= 12; i++) {
+        await hNode.sendMessage(room, { content: `msg-${String(i).padStart(2, "0")}` });
+        await new Promise((r) => setTimeout(r, 8));
+      }
+      await new Promise((r) => setTimeout(r, 120));
+
+      const p1 = await cNode.joinRoom(room, { historyLimit: 4 });
+      assert.deepEqual(p1.recent_messages.map((m) => m.content), ["msg-09", "msg-10", "msg-11", "msg-12"]);
+      assert.equal(p1.has_more, true);
+
+      const p2 = await cNode.readMessages(room, { limit: 4, before_id: p1.recent_messages[0].id, updateCursor: false });
+      assert.deepEqual(p2.messages.map((m) => m.content), ["msg-05", "msg-06", "msg-07", "msg-08"]);
+      assert.equal(p2.has_more, true);
+
+      const p3 = await cNode.readMessages(room, { limit: 4, before_id: p2.messages[0].id, updateCursor: false });
+      assert.deepEqual(p3.messages.map((m) => m.content), ["msg-01", "msg-02", "msg-03", "msg-04"]);
+      assert.equal(p3.has_more, false);
+    } finally {
+      await hNode.disconnect();
+      await cNode.disconnect();
+      await pgArchiver.stop();
+      await pgBroker.stop();
     }
   });
 });

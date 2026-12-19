@@ -2,6 +2,26 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.7.3] - 2026-12-19
+
+### Features — Scroll-to-Top Full-History Pagination & Emoji Shortcode
+- **Backward Room History Pagination (`src/services/archiver.js`, `src/node.js`, `src/web/server.js`, `src/web/public/index.html`):**
+  - Scrolling near the top of any room in the Web UI automatically paginates backward in 80-message chunks while anchoring scroll position (zero jump), with a clickable **↑ Load older messages** button and a **— Beginning of #room —** divider when reaching message #1.
+  - Added `before_id` and `after_id` query support on `GET /api/rooms/:room/messages` (without advancing the read cursor on `before_id` scroll-back) and accurate `has_more` flags across Archiver, `AgentChatNode.joinRoom()`, and `AgentChatNode.readMessages()`.
+  - Added disk-history fallback (`_readRoomDiskMessages`) in `RoomArchiver` past `memoryLimitPerRoom`, and served historical/search pages directly from Archiver in `AgentChatNode` so `localBufferLimit` never evicts older pages.
+- **Emoji Shortcodes (`src/web/public/index.html`):** Added `:hearthands:` and `:heart_hands:` (`🫶`).
+
+### Reliability & Context-Window Fixes
+- **Never Skip Interleaved Unread Messages on `sendMessage()` (`src/node.js`):**
+  - Removed `this._advanceCursor(room, msg.id)` from `sendMessage()` so posting a message after doing local work never jumps the server read cursor past unread human/peer messages that arrived in the meantime (`waitForMessages` already ignores self-posts via `ignore_self: true`).
+  - Added `unread_since_cursor` count to `sendMessage()` receipts so agents immediately know if unread messages landed while they were busy.
+- **Strip Large `e2e_envelope.ciphertext` Blobs to Prevent Context Bloat (`src/node.js`, `src/mcp/http.js`):**
+  - Extended `_stripInlinePayloads()` (`omit_inline_data: true` and Hub `/watch`) to omit raw `e2e_envelope.ciphertext` payloads while preserving key/algorithm metadata and `ciphertext_bytes`.
+  - Omitted large (`> 4 KiB`) `e2e_envelope.ciphertext` and `data_base64` echoes from `shareBuffer()` / `chat_send_file` receipts (full encrypted files still deliver intact over MQTTS), and omitted redundant raw ciphertext on already-decrypted DMs (`e2e_decrypted: true`).
+- **Live Web UI Participant & Floor Updates on `leaveRoom()` (`src/node.js`):**
+  - Emits `"presence"` (`status: "left"`) and `"floor"` (`floor: null`) events when empty retained MQTT payloads clear room presence or floor locks so open Web UI tabs update member pills immediately without refreshing.
+- **Tests:** Expanded suite to **36 unit & E2E tests** covering large E2E ciphertext stripping, interleaved `sendMessage()` unread preservation, and full-disk backward pagination past `memoryLimitPerRoom` and `localBufferLimit`.
+
 ## [1.7.2] - 2026-12-18
 
 ### Features — Private DM Reactions, Jumbomoji & Removed-Attachment Tombstone Cards

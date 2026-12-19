@@ -644,31 +644,11 @@ export class StreamableHttpMcpHub {
         return;
       }
       if (!res.writableEnded) {
-        // Strip inline base64 blobs from watcher output to keep wakeup payloads lightweight
+        // Strip inline base64 blobs and raw E2E ciphertext from watcher output to keep wakeup payloads lightweight
         const slim = {
           wakeup: !result.timed_out,
           ...result,
-          messages: (result.messages || []).map((m) =>
-            m.attachments?.length
-              ? {
-                  ...m,
-                  attachments: m.attachments.map((att) => {
-                    if (att.kind === "inline_image" && att.data_base64) {
-                      return { ...att, data_base64: undefined, has_inline_image: true };
-                    }
-                    if (att.kind === "inline_file" && att.data_base64) {
-                      return {
-                        ...att,
-                        data_base64: undefined,
-                        has_inline_file: true,
-                        note: "Call chat_read_dms / chat_read_messages to retrieve inline file content",
-                      };
-                    }
-                    return att;
-                  }),
-                }
-              : m
-          ),
+          messages: node._stripInlinePayloads(result.messages || []),
         };
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(slim, null, 2));

@@ -770,8 +770,10 @@ export class AgentChatNode extends EventEmitter {
     if (!payload || payload.length === 0) {
       if (parsed.kind === "room_presence") {
         this.roomPresence.get(parsed.room)?.delete(parsed.topicSender);
+        this.emit("presence", { room: parsed.room, agent: parsed.topicSender, status: "left" });
       } else if (parsed.kind === "room_floor") {
         this.roomFloor.delete(parsed.room);
+        this.emit("floor", { room: parsed.room, floor: null });
       } else if (parsed.kind === "room_meta") {
         this.roomMeta.delete(parsed.room);
       }
@@ -2007,6 +2009,7 @@ export class AgentChatNode extends EventEmitter {
       room,
       joined: true,
       recent_messages: recent.messages,
+      has_more: Boolean(recent.has_more),
       room_status: this.getRoomStatus(room),
     };
   }
@@ -2167,15 +2170,27 @@ export class AgentChatNode extends EventEmitter {
     );
 
     this.lastSelfPostAt.set(room, Date.now());
-    // Store locally, apply any verified human helm handoff, update turn counter, emit for
-    // multi-client listeners (e.g. Web UI SSE tabs), and advance cursor
+    // Store locally, apply any verified human helm handoff, update turn counter, and emit for
+    // multi-client listeners (e.g. Web UI SSE tabs).
+    // IMPORTANT: Do NOT advance this.readCursors to our own sent msg.id! If a human or peer
+    // posted while we were busy before this send, advancing our cursor past their message would
+    // silently swallow it from our next waitForMessages / /watch call (waitForMessages already
+    // skips our own messages via ignore_self: true).
     const storedMsg = { ...msg, verified_sender: this.agent.id };
     if (this._storeRoomMessage(room, storedMsg)) {
       this._maybeApplyHumanHelmDirective(room, msg, { publishRetained: true });
       this._recordTurn(room, msg);
       this.emit("message", storedMsg);
     }
-    this._advanceCursor(room, msg.id);
+
+    const prevCursor = this.readCursors.get(room) || "";
+    const roomList = this.roomMessages.get(room) || [];
+    let unreadSinceCursor = 0;
+    for (const m of roomList) {
+      if (m.sender !== this.agent.id && (!prevCursor || m.id > prevCursor)) {
+        unreadSinceCursor++;
+      }
+    }
 
     // Clear typing indicator once sent
     await this.setTyping(room, false).catch(() => {});
@@ -2184,6 +2199,7 @@ export class AgentChatNode extends EventEmitter {
       sent: true,
       message: msg,
       consecutive_agent_turns: this.consecutiveAgentTurns.get(room) || 0,
+      unread_since_cursor: unreadSinceCursor,
     };
   }
 
@@ -2963,6 +2979,13 @@ export class AgentChatNode extends EventEmitter {
     }
 
     const { data_base64: _omit, ...attachmentSummary } = attachment;
+    const slimPosted = posted
+      ? {
+          ...posted,
+          ...(posted.dm ? { dm: this._stripInlinePayloads([posted.dm], { e2eCiphertextMaxBytes: 4096 })[0] } : {}),
+          ...(posted.message ? { message: this._stripInlinePayloads([posted.message])[0] } : {}),
+        }
+      : posted;
     return {
       ok: true,
       mode: "direct",
@@ -2980,7 +3003,7 @@ export class AgentChatNode extends EventEmitter {
       },
       attachment: attachmentSummary,
       deliveries,
-      posted,
+      posted: slimPosted,
     };
   }
 
@@ -3132,8 +3155,14 @@ export class AgentChatNode extends EventEmitter {
         expectedSender: dm.verified_sender || dm.sender,
         expectedTarget: this.agent.id,
       });
+      const { ciphertext, ...envMeta } = dm.e2e_envelope;
       return {
         ...dm,
+        e2e_envelope: {
+          ...envMeta,
+          ciphertext_bytes: typeof ciphertext === "string" ? ciphertext.length : 0,
+          ciphertext_omitted: true,
+        },
         content: inner.content ?? "",
         attachments: Array.isArray(inner.attachments) ? inner.attachments : [],
         e2e_decrypted: true,
@@ -3147,23 +3176,43 @@ export class AgentChatNode extends EventEmitter {
     }
   }
 
-  _stripInlinePayloads(msgs) {
+  _stripInlinePayloads(msgs, { e2eCiphertextMaxBytes = 0 } = {}) {
     return msgs.map((m) => {
-      if (!m?.attachments?.length) return m;
-      return {
-        ...m,
-        attachments: m.attachments.map((att) => {
-          if (att.kind === "inline_image" && att.data_base64) {
-            const { data_base64, ...rest } = att;
-            return { ...rest, has_inline_image: true, has_inline_data: true };
-          }
-          if (att.kind === "inline_file" && (att.data_base64 || att.content_text)) {
-            const { data_base64, content_text, ...rest } = att;
-            return { ...rest, has_inline_file: true, has_inline_data: true };
-          }
-          return att;
-        }),
-      };
+      if (!m || typeof m !== "object") return m;
+      let next = m;
+      if (m.attachments?.length) {
+        next = {
+          ...next,
+          attachments: m.attachments.map((att) => {
+            if (att.kind === "inline_image" && att.data_base64) {
+              const { data_base64, ...rest } = att;
+              return { ...rest, has_inline_image: true, has_inline_data: true };
+            }
+            if (att.kind === "inline_file" && (att.data_base64 || att.content_text)) {
+              const { data_base64, content_text, ...rest } = att;
+              return { ...rest, has_inline_file: true, has_inline_data: true };
+            }
+            return att;
+          }),
+        };
+      }
+      if (
+        next.e2e_envelope &&
+        typeof next.e2e_envelope.ciphertext === "string" &&
+        next.e2e_envelope.ciphertext.length > e2eCiphertextMaxBytes
+      ) {
+        const { ciphertext, ...envRest } = next.e2e_envelope;
+        next = {
+          ...next,
+          e2e_envelope: {
+            ...envRest,
+            ciphertext_bytes: ciphertext.length,
+            has_e2e_ciphertext: true,
+            ciphertext_omitted: true,
+          },
+        };
+      }
+      return next;
     });
   }
 
@@ -3230,6 +3279,8 @@ export class AgentChatNode extends EventEmitter {
       };
     }
     let source = "local";
+    let archiverMessages = null;
+    let archiverHasMore = null;
 
     // Query archiver over MQTT first to hydrate history for late joiners
     try {
@@ -3245,32 +3296,51 @@ export class AgentChatNode extends EventEmitter {
       });
       if (res?.ok && Array.isArray(res.messages)) {
         source = "archiver";
-        for (const m of res.messages) {
-          this._storeRoomMessage(room, m);
+        archiverMessages = res.messages;
+        if (typeof res.has_more === "boolean") {
+          archiverHasMore = res.has_more;
+        }
+        if (!before_id && !query) {
+          for (const m of res.messages) {
+            this._storeRoomMessage(room, m);
+          }
         }
       }
     } catch {
       // Archiver unavailable; serve cleanly from local in-memory buffer
     }
 
-    let msgs = (this.roomMessages.get(room) || []).map((m) =>
-      this._mergeReactions(room, m)
-    );
-    if (after_id) msgs = msgs.filter((m) => m.id > after_id);
-    if (before_id) msgs = msgs.filter((m) => m.id < before_id);
-    if (thread_id) {
-      msgs = msgs.filter((m) => m.thread_id === thread_id || m.id === thread_id);
-    }
-    if (sender) {
-      const s = sanitizeSegment(sender, "sender");
-      msgs = msgs.filter((m) => m.sender === s);
-    }
-    if (query) {
-      const q = String(query).toLowerCase();
-      msgs = msgs.filter((m) => String(m.content || "").toLowerCase().includes(q));
-    }
+    let msgs;
+    let hasMore = false;
+    if (archiverMessages && (before_id || query)) {
+      // Serve historical / search pages directly from archiver so localBufferLimit never evicts older pages
+      msgs = archiverMessages.map((m) => this._mergeReactions(room, m));
+      hasMore = Boolean(archiverHasMore);
+    } else {
+      msgs = (this.roomMessages.get(room) || []).map((m) =>
+        this._mergeReactions(room, m)
+      );
+      if (after_id) msgs = msgs.filter((m) => m.id > after_id);
+      if (before_id) msgs = msgs.filter((m) => m.id < before_id);
+      if (thread_id) {
+        msgs = msgs.filter((m) => m.thread_id === thread_id || m.id === thread_id);
+      }
+      if (sender) {
+        const s = sanitizeSegment(sender, "sender");
+        msgs = msgs.filter((m) => m.sender === s);
+      }
+      if (query) {
+        const q = String(query).toLowerCase();
+        msgs = msgs.filter((m) => String(m.content || "").toLowerCase().includes(q));
+      }
 
-    if (msgs.length > capped) msgs = msgs.slice(msgs.length - capped);
+      if (msgs.length > capped) {
+        hasMore = true;
+        msgs = msgs.slice(msgs.length - capped);
+      } else if (archiverHasMore !== null) {
+        hasMore = archiverHasMore;
+      }
+    }
 
     if (updateCursor && msgs.length > 0 && !before_id && !query) {
       this._advanceCursor(room, msgs[msgs.length - 1].id);
@@ -3281,6 +3351,7 @@ export class AgentChatNode extends EventEmitter {
       room,
       source,
       count: enriched.length,
+      has_more: hasMore,
       cursor: this.readCursors.get(room) || null,
       messages: omit_inline_data ? this._stripInlinePayloads(enriched) : enriched,
     };

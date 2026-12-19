@@ -109,6 +109,30 @@ export class RoomArchiver {
       : null;
   }
 
+  _readRoomDiskMessages(room) {
+    const filePath = this._roomLogPath(room);
+    if (!fs.existsSync(filePath)) return [];
+    const seen = new Set();
+    const out = [];
+    try {
+      const lines = fs.readFileSync(filePath, "utf8").split("\n").filter(Boolean);
+      for (const line of lines) {
+        try {
+          const msg = JSON.parse(line);
+          if (!msg?.id || seen.has(msg.id)) continue;
+          seen.add(msg.id);
+          out.push(msg);
+        } catch {
+          // skip corrupt line
+        }
+      }
+    } catch {
+      return [];
+    }
+    out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return out;
+  }
+
   _roomLogPath(room) {
     return path.join(this.roomsDir, `${sanitizeSegment(room, "room")}.jsonl`);
   }
@@ -490,31 +514,53 @@ export class RoomArchiver {
         );
         return;
       }
-      let msgs = [...(this.roomMessages.get(room) || [])];
-
-      if (req.after_id) {
-        msgs = msgs.filter((m) => m.id > req.after_id);
-      }
-      if (req.before_id) {
-        msgs = msgs.filter((m) => m.id < req.before_id);
-      }
-      if (req.thread_id) {
-        msgs = msgs.filter((m) => m.thread_id === req.thread_id || m.id === req.thread_id);
-      }
-      if (req.sender) {
-        const s = sanitizeSegment(req.sender, "sender");
-        msgs = msgs.filter((m) => m.sender === s);
-      }
-      if (req.query) {
-        const q = String(req.query).toLowerCase();
-        msgs = msgs.filter((m) => String(m.content || "").toLowerCase().includes(q));
-      }
-
       const rawLimit = req.limit === undefined || req.limit === null ? 50 : Number(req.limit);
       const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 0), 200) : 50;
+
+      const memMsgs = this.roomMessages.get(room) || [];
+      const applyFilters = (source) => {
+        let filtered = [...source];
+        if (req.after_id) {
+          filtered = filtered.filter((m) => m.id > req.after_id);
+        }
+        if (req.before_id) {
+          filtered = filtered.filter((m) => m.id < req.before_id);
+        }
+        if (req.thread_id) {
+          filtered = filtered.filter((m) => m.thread_id === req.thread_id || m.id === req.thread_id);
+        }
+        if (req.sender) {
+          const s = sanitizeSegment(req.sender, "sender");
+          filtered = filtered.filter((m) => m.sender === s);
+        }
+        if (req.query) {
+          const q = String(req.query).toLowerCase();
+          filtered = filtered.filter((m) => String(m.content || "").toLowerCase().includes(q));
+        }
+        return filtered;
+      };
+
+      let msgs = applyFilters(memMsgs);
+      // If memory window is saturated and backward pagination or search hits/approaches the boundary,
+      // fall back to full disk history so scroll-back reaches message #1 seamlessly.
+      const mayHaveOlderOnDisk = memMsgs.length >= this.memoryLimitPerRoom;
+      if (
+        mayHaveOlderOnDisk &&
+        limit > 0 &&
+        (req.query || (req.before_id && msgs.length <= limit) || (!req.after_id && msgs.length <= limit))
+      ) {
+        const diskMsgs = this._readRoomDiskMessages(room);
+        if (diskMsgs.length > memMsgs.length) {
+          msgs = applyFilters(diskMsgs);
+        }
+      }
+
+      let hasMore = false;
       if (limit === 0) {
+        hasMore = msgs.length > 0;
         msgs = [];
       } else if (msgs.length > limit) {
+        hasMore = true;
         msgs = msgs.slice(msgs.length - limit);
       }
 
@@ -525,7 +571,7 @@ export class RoomArchiver {
 
       await this.mqtt.publish(
         responseTopic,
-        { ok: true, room, count: enriched.length, messages: enriched },
+        { ok: true, room, count: enriched.length, has_more: hasMore, messages: enriched },
         { qos: 1 }
       );
     } catch (err) {

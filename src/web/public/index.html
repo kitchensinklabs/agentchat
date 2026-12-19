@@ -203,6 +203,16 @@
     .messages {
       flex: 1; overflow-y: auto; overflow-x: hidden; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px;
     }
+    .history-banner {
+      display: flex; align-items: center; justify-content: center;
+      padding: 4px 0 8px; font-size: 12px; color: var(--muted); flex-shrink: 0;
+    }
+    .history-btn {
+      background: var(--bg-panel); border: 1px solid var(--border); color: var(--muted);
+      border-radius: 999px; padding: 4px 12px; font-size: 12px; cursor: pointer;
+      transition: border-color 0.12s, color 0.12s;
+    }
+    .history-btn:hover { border-color: var(--accent); color: var(--text); }
     .msg {
       display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 10px;
       padding: 6px 10px; border-radius: 10px;
@@ -865,6 +875,7 @@
       activeDm: null,
       rooms: [],
       messagesByRoom: new Map(),
+      roomPagination: new Map(),
       roomStatus: new Map(),
       dms: [],
       files: [],
@@ -1024,7 +1035,7 @@
       "+1": "👍", thumbsup: "👍", "-1": "👎", thumbsdown: "👎",
       ok_hand: "👌", v: "✌️", peace: "✌️", crossed_fingers: "🤞", fingers_crossed: "🤞", fingerscrossed: "🤞",
       horns: "🤘", the_horns: "🤘", sign_of_the_horns: "🤘", metal: "🤘", rock_on: "🤘",
-      wave: "👋", waving: "👋", clap: "👏", raised_hands: "🙌", raisedhands: "🙌", praise: "🙌", pray: "🙏", thanks: "🙏", thankyou: "🙏", thank_you: "🙏",
+      wave: "👋", waving: "👋", clap: "👏", raised_hands: "🙌", raisedhands: "🙌", praise: "🙌", heart_hands: "🫶", hearthands: "🫶", pray: "🙏", thanks: "🙏", thankyou: "🙏", thank_you: "🙏",
       handshake: "🤝", muscle: "💪", eyes: "👀", brain: "🧠",
       fire: "🔥", rocket: "🚀", sparkles: "✨", star: "⭐", star2: "🌟",
       zap: "⚡", boom: "💥", 100: "💯", crown: "👑", trophy: "🏆",
@@ -2433,14 +2444,15 @@
       });
     }
 
-    function renderMessages({ forceBottom = false } = {}) {
+    function renderMessages({ forceBottom = false, prependAnchor = false } = {}) {
       const box = $("messages");
       const prevScrollTop = box.scrollTop;
       const prevScrollHeight = box.scrollHeight;
       const wasNearBottom =
-        forceBottom ||
-        prevScrollHeight <= box.clientHeight + 20 ||
-        prevScrollHeight - prevScrollTop - box.clientHeight <= 90;
+        !prependAnchor &&
+        (forceBottom ||
+          prevScrollHeight <= box.clientHeight + 20 ||
+          prevScrollHeight - prevScrollTop - box.clientHeight <= 90);
 
       const list =
         state.mode === "room"
@@ -2463,6 +2475,19 @@
 
       inlineMdRegistry.clear();
       box.innerHTML = "";
+      if (state.mode === "room" && state.activeRoom) {
+        const pg = state.roomPagination.get(state.activeRoom) || { hasMore: false, loading: false };
+        const banner = document.createElement("div");
+        banner.className = "history-banner";
+        if (pg.loading) {
+          banner.innerHTML = `<span>⏳ Loading older messages…</span>`;
+        } else if (pg.hasMore) {
+          banner.innerHTML = `<button type="button" class="history-btn" id="loadOlderBtn">↑ Load older messages</button>`;
+        } else if (list.length > 0) {
+          banner.innerHTML = `<span>— Beginning of #${esc(state.activeRoom)} —</span>`;
+        }
+        if (banner.innerHTML) box.appendChild(banner);
+      }
       for (const m of list) {
         const el = document.createElement("div");
         el.className = "msg";
@@ -2652,6 +2677,13 @@
         };
       });
 
+      const loadOlderBtn = $("loadOlderBtn");
+      if (loadOlderBtn) {
+        loadOlderBtn.onclick = () => {
+          loadOlderRoomMessages(state.activeRoom).catch(() => {});
+        };
+      }
+
       if (wasNearBottom) {
         box.scrollTop = box.scrollHeight;
         // Re-pin to bottom when async P2P image/video previews finish loading/expanding height
@@ -2684,8 +2716,49 @@
             );
           }
         });
+      } else if (prependAnchor) {
+        box.scrollTop = Math.max(0, prevScrollTop + (box.scrollHeight - prevScrollHeight));
       } else {
         box.scrollTop = prevScrollTop;
+      }
+    }
+
+    async function loadOlderRoomMessages(room) {
+      if (!room || state.mode !== "room" || state.activeRoom !== room) return;
+      const pg = state.roomPagination.get(room) || { hasMore: false, loading: false };
+      if (pg.loading || !pg.hasMore) return;
+      const existing = state.messagesByRoom.get(room) || [];
+      if (existing.length === 0) return;
+      const oldestId = existing[0].id;
+      pg.loading = true;
+      state.roomPagination.set(room, pg);
+      const btn = $("loadOlderBtn");
+      if (btn) btn.textContent = "⏳ Loading older messages…";
+
+      try {
+        const data = await api(
+          `/api/rooms/${encodeURIComponent(room)}/messages?limit=80&before_id=${encodeURIComponent(oldestId)}`
+        );
+        const older = Array.isArray(data.messages) ? data.messages : [];
+        const current = state.messagesByRoom.get(room) || [];
+        const seen = new Set(current.map((m) => m.id));
+        const uniqueOlder = older.filter((m) => m?.id && !seen.has(m.id));
+        const merged = [...uniqueOlder, ...current].sort((a, b) =>
+          a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+        );
+        state.messagesByRoom.set(room, merged);
+        pg.hasMore = Boolean(data.has_more) && uniqueOlder.length > 0;
+        pg.loading = false;
+        state.roomPagination.set(room, pg);
+        if (state.mode === "room" && state.activeRoom === room) {
+          renderMessages({ prependAnchor: true });
+        }
+      } catch {
+        pg.loading = false;
+        state.roomPagination.set(room, pg);
+        if (state.mode === "room" && state.activeRoom === room) {
+          renderMessages({ prependAnchor: true });
+        }
       }
     }
 
@@ -2896,6 +2969,10 @@
         body: JSON.stringify({ announce: false, history_limit: 80 }),
       });
       state.messagesByRoom.set(room, joined.recent_messages || []);
+      state.roomPagination.set(room, {
+        hasMore: Boolean(joined.has_more),
+        loading: false,
+      });
       state.roomStatus.set(room, joined.room_status);
       if (!state.rooms.find((r) => r.room === room)) {
         state.rooms.push({ room, message_count: (joined.recent_messages || []).length });
@@ -3526,6 +3603,25 @@
       });
       connectSse();
       setInterval(renderTyping, 2000);
+
+      // Auto-paginate older room history when scrolling near the top of the message feed
+      let scrollPaginateCooldown = 0;
+      $("messages").addEventListener(
+        "scroll",
+        () => {
+          if (state.mode !== "room" || !state.activeRoom) return;
+          const box = $("messages");
+          if (box.scrollTop > 140) return;
+          const now = Date.now();
+          if (now - scrollPaginateCooldown < 180) return;
+          const pg = state.roomPagination.get(state.activeRoom);
+          if (pg && pg.hasMore && !pg.loading) {
+            scrollPaginateCooldown = now;
+            loadOlderRoomMessages(state.activeRoom).catch(() => {});
+          }
+        },
+        { passive: true }
+      );
     }
 
     // Inline double-click editing for channel topic (Enter or click away to save, Esc to cancel)

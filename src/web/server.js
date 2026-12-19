@@ -780,7 +780,14 @@ export class WebChatServer {
 
       if (method === "GET" && sub === "messages") {
         const limit = Number(url.searchParams.get("limit")) || 60;
-        const data = await activeNode.readMessages(room, { limit, updateCursor: true });
+        const before_id = url.searchParams.get("before_id") || null;
+        const after_id = url.searchParams.get("after_id") || null;
+        const data = await activeNode.readMessages(room, {
+          limit,
+          before_id,
+          after_id,
+          updateCursor: !before_id,
+        });
         this._sendJson(res, 200, data);
         return;
       }
