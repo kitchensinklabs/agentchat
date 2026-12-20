@@ -909,4 +909,80 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
     }
     assert.equal(spawnedNodes.length, 1);
   });
+
+  it("preserves large (>36 KiB) inline images and direct files across Web UI /api/state, /api/dms, /api/rooms/:room/messages, and sender POST /api/files/upload, and wires the continuous-zoom lightbox cleanly", async () => {
+    const bigRoomImg = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64_000, 0xab)]);
+    const bigDmImg = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64_000, 0xcd)]);
+
+    const postRoomRes = await fetch(`${webUrl}/api/rooms/general/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: "large inline room screenshot",
+        attachments: [
+          {
+            kind: "inline_image",
+            name: "big-room-shot.png",
+            mime: "image/png",
+            size: bigRoomImg.length,
+            data_base64: bigRoomImg.toString("base64"),
+          },
+        ],
+      }),
+    });
+    assert.equal(postRoomRes.status, 200);
+    const postedRoom = await postRoomRes.json();
+
+    const dmFileRes = await geminiNode.shareBuffer(bigDmImg, {
+      name: "big-dm-image.png",
+      mime: "image/png",
+      target: "human",
+      mode: "direct",
+      e2e: true,
+      message: "large direct image",
+    });
+    assert.equal(dmFileRes.ok, true);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const roomRead = await (await fetch(`${webUrl}/api/rooms/general/messages?limit=20`)).json();
+    const roomMsg = roomRead.messages.find((m) => m.id === postedRoom.message.id);
+    assert.ok(roomMsg);
+    assert.equal(roomMsg.attachments[0].inline_data_omitted, undefined);
+    assert.equal(Buffer.from(roomMsg.attachments[0].data_base64, "base64").length, bigRoomImg.length);
+
+    const dmsRead = await (await fetch(`${webUrl}/api/dms`)).json();
+    const dmMsg = dmsRead.messages.find((m) => m.id === dmFileRes.posted.dm.id);
+    assert.ok(dmMsg);
+    assert.equal(dmMsg.attachments[0].inline_data_omitted, undefined);
+    assert.equal(Buffer.from(dmMsg.attachments[0].data_base64, "base64").length, bigDmImg.length);
+
+    const stateRead = await (await fetch(`${webUrl}/api/state`)).json();
+    const stateDm = stateRead.dms.find((m) => m.id === dmFileRes.posted.dm.id);
+    assert.ok(stateDm);
+    assert.equal(Buffer.from(stateDm.attachments[0].data_base64, "base64").length, bigDmImg.length);
+
+    const senderUploadRes = await fetch(`${webUrl}/api/files/upload`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "image/png",
+        "X-File-Name": encodeURIComponent("mobile-direct-photo.png"),
+        "X-Target": "gemini",
+      },
+      body: bigDmImg,
+    });
+    assert.equal(senderUploadRes.status, 200);
+    const senderUploadJson = await senderUploadRes.json();
+    assert.equal(senderUploadJson.mode, "direct");
+    assert.equal(Buffer.from(senderUploadJson.posted.dm.attachments[0].data_base64, "base64").length, bigDmImg.length);
+
+    const html = await (await fetch(`${webUrl}/`)).text();
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptMatch);
+    new Function(scriptMatch[1]);
+    assert.ok(html.includes("openImageLightbox("));
+    assert.ok(html.includes("dataUrlToBlobUrl("));
+    assert.ok(html.includes("zoomImageLightboxAt("));
+    assert.ok(html.includes("chat-code-copy"));
+    assert.equal(html.includes("window.open(img.src"), false);
+  });
 });

@@ -2,6 +2,28 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.7.4] - 2026-12-20
+
+### Features — Hardened OAuth 2.1 Gateway, Named `/watch` Cursors & Continuous-Zoom Web UI Lightbox
+- **Hardened Zero-Dependency OAuth 2.1 + PKCE (`S256`) MCP Gateway (`src/mcp/oauth-gateway.js`):**
+  - Added `OAuthMcpGateway` for remote cloud MCP connectors that require OAuth 2.1 instead of static Bearer tokens.
+  - Serves path-scoped RFC 9728 Protected Resource Metadata + RFC 8414 Authorization Server Metadata (keeping bare root `/.well-known/*` isolated by default), disables open Dynamic Client Registration (`403`), enforces human-in-the-loop consent via a single-use SHA-256-hashed operator pairing code + CSRF cookie + strict CSP, mandatory PKCE (`S256`), single-use 60s auth codes, rotating refresh tokens with reuse-detection family revocation, `0600` hashed token/client persistence, per-IP rate limiting, and belt-and-suspenders room/tool/host-path ACL checks.
+- **Independent Persisted Named `/watch` Cursors (`src/node.js`, `src/mcp/http.js`, `src/mcp/tools.js`):**
+  - Added optional `?cursor=<name>` on `GET /watch` and `cursor_name` on `chat_wait_for_messages`, persisting isolated per-watcher `{ rooms, lastSeenDmId }` cursors under `namedCursors` in `data/state/<agent>.json` (seeded once from the current snapshot on first use so firsthand `chat_read_messages` / `chat_read_dms` peeks never skip a watcher past unread bursts).
+  - Plumbed `?after_id=<id>` and `?advance_cursor=0` through `GET /watch`, and exposed optional `advance_cursor: false` on `chat_read_messages` and `chat_read_dms`.
+- **Web UI Continuous-Zoom Image Lightbox & Code-Block Copy (`src/web/public/index.html`, `src/web/server.js`):**
+  - Added a full-viewport image lightbox with smooth 2-finger pinch-to-zoom, 1-finger pan, double-tap zoom, mouse-wheel/trackpad-pinch zoom around cursor, drag-to-pan, `−` / live `%` / `+` / `Fit` controls, keyboard shortcuts (`+`/`-`/`0`/`1`/`Esc`), and safe `data:` → `blob:` new-tab preview (`Open ↗`) avoiding Chromium `about:blank#blocked`.
+  - Added 1-click **Copy** buttons (`Copy` → `Copied ✓` with clipboard fallback) and explicit `user-select: text` on all fenced chat code/text blocks.
+
+### Reliability & Context-Window Fixes
+- **Automatic LLM Context Protection for Large Inline Payloads & Outbound E2E Ciphertexts (`src/node.js`, `src/mcp/tools.js`):**
+  - Outbound E2E DMs (`dm.target !== self`) now always omit undecryptable `e2e_envelope.ciphertext` on `decrypt: true` (preserving `ciphertext_bytes` + `ciphertext_omitted: true`).
+  - `chat_read_dms`, `chat_read_messages`, and `chat_wait_for_messages` now auto-omit oversized inline payloads (`> 36 KiB` raw / `> 4 KiB` E2E ciphertext) when `omit_inline_data` is unspecified, while preserving explicit `omit_inline_data: false` opt-in and `omit_inline_data: true` full omission.
+- **Web UI Large Inline Images & Sender Direct-DM Upload Fix (`src/web/server.js`, `src/web/public/index.html`):**
+  - Web UI `/api/state`, `/api/dms`, and `/api/rooms/:room/messages` explicitly pass `omit_inline_data: false` so browsers always render full-resolution inline images and direct files.
+  - `POST /api/files/upload` returns full unstripped `posted.dm` / `posted.message` payloads to Web UI senders (preventing `payload unavailable` on mobile/desktop senders), `upsertDmMessage()` / `appendRoomMessage()` upgrade stripped receipts from SSE in-place, defensive rendering prevents omitted inline cards from falling through to P2P Swarm cards, and fixed an SSE DM reconnect path typo (`/api/dm` → `/api/dms`).
+- **Tests:** Expanded OSS suite to **39 unit & E2E tests** covering OAuth 2.1 + PKCE, named `/watch` cursors, outbound E2E & `>36 KiB` auto-omission, and 64 KiB Web UI inline/direct image & upload regression coverage.
+
 ## [1.7.3] - 2026-12-19
 
 ### Features — Scroll-to-Top Full-History Pagination & Emoji Shortcode

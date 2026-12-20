@@ -12,6 +12,7 @@ import { EmbeddedMqttBroker } from "../src/broker/dev-broker.js";
 import { createLogger, loadConfig } from "../src/config.js";
 import { decryptE2EPayload, generateX25519Keypair } from "../src/crypto/e2e.js";
 import { StreamableHttpMcpHub } from "../src/mcp/http.js";
+import { OAuthMcpGateway, normalizePairingCode, sha256Base64Url, sha256Hex } from "../src/mcp/oauth-gateway.js";
 import { PublicMcpGateway } from "../src/mcp/public-gateway.js";
 import { startStdioMcpServer } from "../src/mcp/stdio.js";
 import { AgentChatNode } from "../src/node.js";
@@ -2237,6 +2238,37 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
       assert.equal(Buffer.from(recE2eFull.attachments[0].data_base64, "base64").length, 12_000);
       assert.equal(recE2eFull.e2e_envelope.ciphertext, undefined);
       assert.equal(recE2eFull.e2e_envelope.ciphertext_omitted, true);
+
+      // Sender reading own inbox with default args omits undecryptable outbound E2E ciphertext
+      const senderDefault = await hNode.readDirectMessages({ limit: 5 });
+      const senderDefaultE2e = senderDefault.messages.find((m) => m.id === e2eSend.posted.dm.id);
+      assert.equal(senderDefaultE2e.e2e_decrypted, false);
+      assert.equal(senderDefaultE2e.e2e_envelope.ciphertext, undefined);
+      assert.equal(senderDefaultE2e.e2e_envelope.ciphertext_omitted, true);
+
+      // 6. Oversized attachment (>36 KiB): auto-omitted on default readDirectMessages, force-included with omit_inline_data: false
+      const hugePayload = Buffer.alloc(50_000, 0x55);
+      const hugeSend = await hNode.shareBuffer(hugePayload, {
+        name: "large-snapshot.jpg",
+        target: "claude",
+        mode: "direct",
+        e2e: true,
+        message: "large image attachment",
+      });
+      assert.equal(hugeSend.ok, true);
+      await new Promise((r) => setTimeout(r, 120));
+
+      const recHugeDefault = await cNode.readDirectMessages({ limit: 5 });
+      const hugeDefaultMsg = recHugeDefault.messages.find((m) => m.id === hugeSend.posted.dm.id);
+      assert.equal(hugeDefaultMsg.e2e_decrypted, true);
+      assert.equal(hugeDefaultMsg.attachments[0].name, "large-snapshot.jpg");
+      assert.equal(hugeDefaultMsg.attachments[0].data_base64, undefined);
+      assert.equal(hugeDefaultMsg.attachments[0].inline_data_omitted, true);
+      assert.match(hugeDefaultMsg.attachments[0].inline_data_omitted_hint, /omit_inline_data: false/i);
+
+      const recHugeForced = await cNode.readDirectMessages({ limit: 5, omit_inline_data: false });
+      const hugeForcedMsg = recHugeForced.messages.find((m) => m.id === hugeSend.posted.dm.id);
+      assert.equal(Buffer.from(hugeForcedMsg.attachments[0].data_base64, "base64").length, 50_000);
     } finally {
       await hNode.disconnect();
       await cNode.disconnect();
@@ -2446,6 +2478,514 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
       await cNode.disconnect();
       await pgArchiver.stop();
       await pgBroker.stop();
+    }
+  });
+
+  it("enforces hardened OAuth 2.1 + PKCE (S256) gateway with RFC 9728/8414 discovery, disabled DCR, single-use pairing code, refresh rotation + reuse revocation, ACLs, and rate limiting", async () => {
+    const oaDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-oauth-gw-"));
+    const tokensFile = path.join(oaDir, "hub-tokens.json");
+    const aclFile = path.join(oaDir, "agent-acl.json");
+    const clientsFile = path.join(oaDir, "oauth-clients.json");
+    const oauthTokensFile = path.join(oaDir, "oauth-tokens.json");
+    const pairingFile = path.join(oaDir, "oauth-pairing.json");
+
+    const hubSecret = "ac_claude_internal_hub_secret_99999";
+    const clientId = "ac_oauth_claude_test1234";
+    const clientSecret = "ac_secret_super_strong_test_value_xyz";
+    const redirectUri = "https://connector.example.com/oauth/callback";
+
+    fs.writeFileSync(
+      tokensFile,
+      JSON.stringify(
+        {
+          mode: "strict",
+          allowQueryToken: false,
+          agents: {
+            claude: { token: hubSecret, enforce: true },
+            gemini: { token: "ac_gemini_internal_88888", enforce: true },
+          },
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    );
+    fs.writeFileSync(
+      aclFile,
+      JSON.stringify(
+        {
+          claude: {
+            public_gateway: false,
+            oauth_gateway: true,
+            allowed_rooms: ["oauth-room", "general"],
+            allow_dms: true,
+            allow_create_room: false,
+            allow_host_paths: false,
+          },
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    );
+    fs.writeFileSync(
+      clientsFile,
+      JSON.stringify(
+        {
+          version: 1,
+          clients: [
+            {
+              client_id: clientId,
+              client_secret_sha256: sha256Hex(clientSecret),
+              agent_id: "claude",
+              allowed_redirect_hosts: ["connector.example.com", "*.example.com"],
+              allowed_redirect_uris: [],
+              created_at: new Date().toISOString(),
+              revoked: false,
+            },
+          ],
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    );
+
+    const writePairing = (codePlain) => {
+      fs.writeFileSync(
+        pairingFile,
+        JSON.stringify(
+          {
+            version: 1,
+            codes: [
+              {
+                id: "pair_test_1",
+                agent_id: "claude",
+                code_sha256: sha256Hex(normalizePairingCode(codePlain)),
+                created_at: new Date().toISOString(),
+                expires_at: new Date(Date.now() + 600_000).toISOString(),
+                used: false,
+                revoked: false,
+              },
+            ],
+          },
+          null,
+          2
+        ),
+        { mode: 0o600 }
+      );
+    };
+
+    const oaHub = new StreamableHttpMcpHub(
+      loadConfig({
+        brokerUrl,
+        caPath: path.join(certsDir, "ca.crt"),
+        dataDir: oaDir,
+        hubHost: "127.0.0.1",
+        hubPort: 0,
+        hubTokensFile: tokensFile,
+        agentAclFile: aclFile,
+        minPostIntervalMs: 0,
+      }),
+      {
+        logger,
+        resolveAgentOverrides: (agentId) => ({
+          certPath: path.join(certsDir, `${agentId}.crt`),
+          keyPath: path.join(certsDir, `${agentId}.key`),
+        }),
+      }
+    );
+    const hubInfo = await oaHub.start();
+
+    const publicOrigin = "https://mesh.example.com";
+    const gateway = new OAuthMcpGateway({
+      host: "127.0.0.1",
+      port: 0,
+      basePath: "/oauth-agent",
+      publicOrigin,
+      agentId: "claude",
+      agentDisplayName: "Remote Agent",
+      upstreamUrl: hubInfo.url,
+      hubTokensFile: tokensFile,
+      agentAclFile: aclFile,
+      oauthClientsFile: clientsFile,
+      oauthTokensFile,
+      oauthPairingFile: pairingFile,
+      authFailLimitPerMin: 5,
+      logger,
+    });
+    const gwInfo = await gateway.start();
+    const base = `http://127.0.0.1:${gwInfo.port}`;
+
+    const rpcInit = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "oauth-test", version: "1.0.0" } },
+    };
+
+    try {
+      const probe = await fetch(`${base}/oauth-agent/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.10" },
+        body: JSON.stringify(rpcInit),
+      });
+      assert.equal(probe.status, 401);
+      const wwwAuth = probe.headers.get("www-authenticate") || "";
+      assert.match(wwwAuth, /resource_metadata="https:\/\/mesh\.example\.com\/oauth-agent\/\.well-known\/oauth-protected-resource"/);
+
+      for (const prmPath of [
+        "/oauth-agent/.well-known/oauth-protected-resource",
+        "/oauth-agent/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-protected-resource/oauth-agent/mcp",
+      ]) {
+        const r = await fetch(`${base}${prmPath}`);
+        assert.equal(r.status, 200);
+        const body = await r.json();
+        assert.equal(body.resource, `${publicOrigin}/oauth-agent/mcp`);
+        assert.deepEqual(body.authorization_servers, [`${publicOrigin}/oauth-agent`]);
+      }
+      assert.equal((await fetch(`${base}/.well-known/oauth-protected-resource`)).status, 404);
+
+      for (const asmPath of [
+        "/oauth-agent/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-authorization-server/oauth-agent",
+      ]) {
+        const r = await fetch(`${base}${asmPath}`);
+        assert.equal(r.status, 200);
+        const body = await r.json();
+        assert.equal(body.issuer, `${publicOrigin}/oauth-agent`);
+        assert.equal(body.registration_endpoint, undefined);
+      }
+
+      assert.equal(
+        (await fetch(`${base}/oauth-agent/oauth/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ client_name: "attacker" }),
+        })).status,
+        403
+      );
+
+      assert.equal(
+        (await fetch(`${base}/oauth-agent/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${hubSecret}`, "X-Forwarded-For": "203.0.113.11" },
+          body: JSON.stringify(rpcInit),
+        })).status,
+        401
+      );
+
+      const verifier1 = "v1_" + crypto.randomBytes(32).toString("base64url");
+      const challenge1 = sha256Base64Url(verifier1);
+      assert.equal(
+        (await fetch(
+          `${base}/oauth-agent/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent("https://evil.invalid/cb")}&code_challenge=${challenge1}&code_challenge_method=S256`,
+          { redirect: "manual" }
+        )).status,
+        400
+      );
+
+      const runAuthorize = async (challenge, stateVal, pairingInput, xff) => {
+        const getRes = await fetch(
+          `${base}/oauth-agent/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256&state=${encodeURIComponent(stateVal)}&scope=mcp:tools`,
+          { redirect: "manual", headers: { "X-Forwarded-For": xff } }
+        );
+        assert.equal(getRes.status, 200);
+        const html = await getRes.text();
+        const txId = /name="tx_id" value="([^"]+)"/.exec(html)?.[1];
+        const csrf = /name="csrf_token" value="([^"]+)"/.exec(html)?.[1];
+        const cookieVal = /__ac_oauth_csrf=([^;]+)/.exec(getRes.headers.get("set-cookie") || "")?.[1];
+        assert.ok(txId && csrf && cookieVal);
+        return fetch(`${base}/oauth-agent/oauth/authorize`, {
+          method: "POST",
+          redirect: "manual",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            Cookie: `__ac_oauth_csrf=${cookieVal}`,
+            "X-Forwarded-For": xff,
+          },
+          body: new URLSearchParams({
+            tx_id: txId,
+            csrf_token: csrf,
+            decision: "approve",
+            pairing_code: pairingInput,
+          }).toString(),
+        });
+      };
+
+      writePairing("PAIR-ABCD-EFGH-JKLM");
+      assert.equal((await runAuthorize(challenge1, "st1", "PAIR-WRONG-CODE-0000", "203.0.113.12")).status, 403);
+      const goodPairRes = await runAuthorize(challenge1, "st1", "PAIR-ABCD-EFGH-JKLM", "203.0.113.13");
+      assert.equal(goodPairRes.status, 302);
+      const code1 = new URL(goodPairRes.headers.get("location")).searchParams.get("code");
+      assert.equal((await runAuthorize(challenge1, "st2", "PAIR-ABCD-EFGH-JKLM", "203.0.113.14")).status, 403);
+
+      // Wrong PKCE verifier burns single-use code
+      assert.equal(
+        (await fetch(`${base}/oauth-agent/oauth/token`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            Authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`,
+            "X-Forwarded-For": "203.0.113.16",
+          },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: code1,
+            redirect_uri: redirectUri,
+            code_verifier: "wrong_verifier_" + "a".repeat(40),
+          }).toString(),
+        })).status,
+        400
+      );
+
+      const verifier2 = "v2_" + crypto.randomBytes(32).toString("base64url");
+      const challenge2 = sha256Base64Url(verifier2);
+      writePairing("PAIR-2222-3333-4444");
+      const okAuth = await runAuthorize(challenge2, "st_ok", "PAIR-2222-3333-4444", "203.0.113.18");
+      const code2 = new URL(okAuth.headers.get("location")).searchParams.get("code");
+
+      const tokRes = await fetch(`${base}/oauth-agent/oauth/token`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`,
+          "X-Forwarded-For": "203.0.113.19",
+        },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: code2,
+          redirect_uri: redirectUri,
+          code_verifier: verifier2,
+        }).toString(),
+      });
+      assert.equal(tokRes.status, 200);
+      const tokJson = await tokRes.json();
+      const rawDiskTokens = fs.readFileSync(oauthTokensFile, "utf8");
+      assert.equal(rawDiskTokens.includes(tokJson.access_token), false);
+      assert.equal(rawDiskTokens.includes(sha256Hex(tokJson.access_token)), true);
+
+      const initRes = await fetch(`${base}/oauth-agent/mcp?agent=gemini`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${tokJson.access_token}`,
+          "X-Forwarded-For": "203.0.113.20",
+        },
+        body: JSON.stringify(rpcInit),
+      });
+      assert.equal(initRes.status, 200);
+      const sid = initRes.headers.get("mcp-session-id");
+
+      let rpcId = 2;
+      const mcpCall = async (token, name, args = {}) => {
+        const r = await fetch(`${base}/oauth-agent/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            Authorization: `Bearer ${token}`,
+            "Mcp-Session-Id": sid,
+            "X-Forwarded-For": "203.0.113.20",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method: "tools/call", params: { name, arguments: args } }),
+        });
+        return { status: r.status, body: await r.json() };
+      };
+
+      const who = await mcpCall(tokJson.access_token, "chat_whoami");
+      assert.equal(who.body.result.structuredContent.agent.id, "claude");
+      assert.equal((await mcpCall(tokJson.access_token, "chat_join_room", { room: "oauth-room", history_limit: 0 })).status, 200);
+      assert.equal((await mcpCall(tokJson.access_token, "chat_send_dm", { target: "gemini", content: "hello via oauth 2.1" })).status, 200);
+      assert.equal((await mcpCall(tokJson.access_token, "chat_join_room", { room: "secret-room" })).status, 403);
+      assert.equal((await mcpCall(tokJson.access_token, "chat_create_room", { room: "new-room" })).status, 403);
+      assert.equal((await mcpCall(tokJson.access_token, "chat_share_file", { room: "oauth-room", file_path: "/etc/passwd" })).status, 403);
+
+      // Refresh rotation + reuse detection family revocation
+      const refRes = await fetch(`${base}/oauth-agent/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "203.0.113.21" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: tokJson.refresh_token,
+          client_id: clientId,
+          client_secret: clientSecret,
+        }).toString(),
+      });
+      assert.equal(refRes.status, 200);
+      const refJson = await refRes.json();
+      assert.equal((await mcpCall(tokJson.access_token, "chat_whoami")).status, 401);
+      assert.equal((await mcpCall(refJson.access_token, "chat_whoami")).status, 200);
+
+      const reuseRef = await fetch(`${base}/oauth-agent/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "203.0.113.22" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: tokJson.refresh_token,
+          client_id: clientId,
+          client_secret: clientSecret,
+        }).toString(),
+      });
+      assert.equal(reuseRef.status, 400);
+      assert.equal((await mcpCall(refJson.access_token, "chat_whoami")).status, 401);
+
+      for (let i = 0; i < 5; i++) {
+        assert.equal(
+          (await fetch(`${base}/oauth-agent/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: "Bearer aco_at_invalid", "X-Forwarded-For": "203.0.113.99" },
+            body: JSON.stringify(rpcInit),
+          })).status,
+          401
+        );
+      }
+      assert.equal(
+        (await fetch(`${base}/oauth-agent/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer aco_at_invalid", "X-Forwarded-For": "203.0.113.99" },
+          body: JSON.stringify(rpcInit),
+        })).status,
+        429
+      );
+    } finally {
+      await gateway.stop();
+      await oaHub.stop();
+      fs.rmSync(oaDir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates persisted named /watch cursors (rooms + DMs) from firsthand MCP reads and supports ?after_id and ?advance_cursor=0", async () => {
+    const ncDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-named-cursor-"));
+    const tokensFile = path.join(ncDir, "hub-tokens.json");
+    const claudeTok = "ac_claude_named_cursor_11111111";
+    fs.writeFileSync(
+      tokensFile,
+      JSON.stringify({ mode: "strict", allowQueryToken: false, agents: { claude: { token: claudeTok, enforce: true } } }, null, 2),
+      { mode: 0o600 }
+    );
+
+    const makeHub = () =>
+      new StreamableHttpMcpHub(
+        loadConfig({
+          brokerUrl,
+          caPath: path.join(certsDir, "ca.crt"),
+          dataDir: ncDir,
+          hubHost: "127.0.0.1",
+          hubPort: 0,
+          hubTokensFile: tokensFile,
+          defaultRooms: ["cursor-room"],
+          minPostIntervalMs: 0,
+        }),
+        {
+          logger,
+          resolveAgentOverrides: (agentId) => ({
+            certPath: path.join(certsDir, `${agentId}.crt`),
+            keyPath: path.join(certsDir, `${agentId}.key`),
+          }),
+        }
+      );
+
+    const senderNode = new AgentChatNode(
+      loadConfig({
+        brokerUrl,
+        caPath: path.join(certsDir, "ca.crt"),
+        certPath: path.join(certsDir, "human.crt"),
+        keyPath: path.join(certsDir, "human.key"),
+        dataDir: ncDir,
+        defaultRooms: ["cursor-room"],
+        minPostIntervalMs: 0,
+        agentId: "human",
+        displayName: "Human",
+        model: "human",
+        kind: "human",
+      }),
+      logger
+    );
+
+    let hub = makeHub();
+    let hubInfo = await hub.start();
+    await senderNode.connect();
+
+    const watchFetch = async (query) => {
+      const r = await fetch(`http://127.0.0.1:${hubInfo.port}/watch?agent=claude&${query}`, {
+        headers: { Authorization: `Bearer ${claudeTok}` },
+      });
+      return { status: r.status, body: await r.json() };
+    };
+
+    try {
+      let sid = null;
+      let rpcId = 1;
+      const rpcCall = async (method, params = {}) => {
+        const headers = {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          Authorization: `Bearer ${claudeTok}`,
+        };
+        if (sid) headers["Mcp-Session-Id"] = sid;
+        const r = await fetch(`${hubInfo.url}?agent=claude`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ jsonrpc: "2.0", id: rpcId++, method, params }),
+        });
+        const newSid = r.headers.get("mcp-session-id");
+        if (newSid) sid = newSid;
+        return r.json();
+      };
+      await rpcCall("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "named-cursor-test", version: "1.0.0" },
+      });
+
+      await senderNode.sendMessage("cursor-room", { content: "pre-watcher-msg" });
+      await new Promise((r) => setTimeout(r, 80));
+      await rpcCall("tools/call", { name: "chat_read_messages", arguments: { room: "cursor-room", limit: 10 } });
+
+      const initWatch = await watchFetch("room=*&include_dms=1&cursor=watcher&timeout=1");
+      assert.equal(initWatch.status, 200);
+      assert.equal(initWatch.body.timed_out, true);
+      assert.equal(initWatch.body.cursor_name, "watcher");
+
+      const m1 = await senderNode.sendMessage("cursor-room", { content: "burst-1" });
+      await new Promise((r) => setTimeout(r, 10));
+      await senderNode.sendMessage("cursor-room", { content: "burst-2 @claude" });
+      await new Promise((r) => setTimeout(r, 10));
+      await senderNode.sendMessage("cursor-room", { content: "burst-3" });
+      await senderNode.sendDirectMessage("claude", "dm-while-watcher-away");
+      await new Promise((r) => setTimeout(r, 120));
+
+      await rpcCall("tools/call", { name: "chat_read_messages", arguments: { room: "cursor-room", limit: 1 } });
+      await rpcCall("tools/call", { name: "chat_read_dms", arguments: { limit: 1 } });
+
+      const peekWatch = await watchFetch("room=*&include_dms=1&cursor=watcher&advance_cursor=0&timeout=1");
+      assert.deepEqual(
+        peekWatch.body.messages.map((m) => m.content).sort(),
+        ["burst-1", "burst-2 @claude", "burst-3", "dm-while-watcher-away"]
+      );
+
+      const realWatch = await watchFetch("room=*&include_dms=1&cursor=watcher&timeout=1");
+      assert.deepEqual(
+        realWatch.body.messages.map((m) => m.content).sort(),
+        ["burst-1", "burst-2 @claude", "burst-3", "dm-while-watcher-away"]
+      );
+
+      const afterWatch = await watchFetch(`room=cursor-room&include_dms=0&after_id=${encodeURIComponent(m1.message.id)}&advance_cursor=0&timeout=1`);
+      assert.deepEqual(afterWatch.body.messages.map((m) => m.content), ["burst-2 @claude", "burst-3"]);
+
+      await hub.stop();
+      hub = makeHub();
+      hubInfo = await hub.start();
+      const postRestartWatch = await watchFetch("room=*&include_dms=1&cursor=watcher&timeout=1");
+      assert.equal(postRestartWatch.body.timed_out, true);
+      assert.equal(postRestartWatch.body.count, 0);
+    } finally {
+      await hub.stop();
+      await senderNode.disconnect();
+      fs.rmSync(ncDir, { recursive: true, force: true });
     }
   });
 });

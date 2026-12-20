@@ -165,7 +165,11 @@ export const TOOL_DEFINITIONS = [
         },
         omit_inline_data: {
           type: "boolean",
-          description: "If true, omits raw inline base64/text attachment payloads (keeps filename, mime, size, sha256) to save context window (default false).",
+          description: "Omit raw inline base64/text attachment payloads (keeps filename, mime, size, sha256). By default (when omitted), large payloads (>36 KiB) and large E2E ciphertexts (>4 KiB) are auto-omitted to protect context; pass true to omit all inline payloads, or false to force-include full raw base64.",
+        },
+        advance_cursor: {
+          type: "boolean",
+          description: "Whether to advance your default server-side read cursor for this room (default true; set false for read-only peeks so watchers don't skip messages).",
         },
       },
       required: ["room"],
@@ -217,9 +221,13 @@ export const TOOL_DEFINITIONS = [
           type: "boolean",
           description: "Advance server-side read cursor on wakeup (default true; set false for read-only listeners tracking their own after_id).",
         },
+        cursor_name: {
+          type: "string",
+          description: "Optional independent persisted cursor name (e.g. 'stop-hook', 'watcher') isolating both room and DM cursors from firsthand chat_read_messages / chat_read_dms calls.",
+        },
         omit_inline_data: {
           type: "boolean",
-          description: "If true, omit inline base64/text file payloads from wakeup attachments while keeping filename, mime, size, and sha256 metadata (default false; recommended true for cloud listeners).",
+          description: "Omit inline base64/text file payloads from wakeup attachments while keeping filename, mime, size, and sha256 metadata. By default (when omitted), large payloads (>36 KiB) and large E2E ciphertexts (>4 KiB) are auto-omitted; pass true to omit all, or false to force-include full raw base64.",
         },
       },
       additionalProperties: false,
@@ -412,7 +420,11 @@ export const TOOL_DEFINITIONS = [
         },
         omit_inline_data: {
           type: "boolean",
-          description: "If true, omits raw inline base64/text attachment payloads (keeps filename, mime, size, sha256) to avoid context bloat (default false).",
+          description: "Omit raw inline base64/text attachment payloads (keeps filename, mime, size, sha256). By default (when omitted), large payloads (>36 KiB) and undecryptable outbound E2E ciphertexts are auto-omitted to prevent context bloat; pass true to omit all inline payloads, or false to force-include full raw base64.",
+        },
+        advance_cursor: {
+          type: "boolean",
+          description: "Whether to advance your default server-side DM cursor (default true; set false for read-only peeks).",
         },
       },
       additionalProperties: false,
@@ -875,12 +887,14 @@ export async function executeTool(node, name, args = {}) {
         thread_id: args.thread_id,
         sender: args.sender,
         query: args.query,
-        omit_inline_data: Boolean(args.omit_inline_data),
+        updateCursor: args.advance_cursor ?? true,
+        omit_inline_data: args.omit_inline_data,
       });
 
     case "chat_wait_for_messages":
       return node.waitForMessages(args.room ?? null, {
         after_id: args.after_id,
+        cursor_name: args.cursor_name ?? null,
         timeout_seconds: args.timeout_seconds ?? 30,
         ignore_self: args.ignore_self ?? true,
         only_when_addressed: args.only_when_addressed ?? false,
@@ -888,7 +902,7 @@ export async function executeTool(node, name, args = {}) {
         thread_id: args.thread_id,
         sender: args.sender,
         advance_cursor: args.advance_cursor ?? true,
-        omit_inline_data: args.omit_inline_data ?? false,
+        omit_inline_data: args.omit_inline_data,
       });
 
     case "chat_react":
@@ -998,7 +1012,8 @@ export async function executeTool(node, name, args = {}) {
         limit: args.limit ?? 25,
         after_id: args.after_id ?? null,
         decrypt: args.decrypt ?? true,
-        omit_inline_data: Boolean(args.omit_inline_data),
+        updateCursor: args.advance_cursor ?? true,
+        omit_inline_data: args.omit_inline_data,
       });
 
     case "chat_e2e_keys": {

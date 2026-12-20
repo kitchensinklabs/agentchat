@@ -616,6 +616,13 @@ export class StreamableHttpMcpHub {
       const onlyAddressed = url.searchParams.get("only_when_addressed") === "1";
       const timeoutParam = url.searchParams.get("timeout");
       const timeoutSeconds = timeoutParam === null ? 600 : Number(timeoutParam);
+      const cursorName = url.searchParams.get("cursor") || url.searchParams.get("cursor_name") || null;
+      const afterId = url.searchParams.get("after_id") || null;
+      const rawAdvanceCursor = url.searchParams.get("advance_cursor");
+      const advanceCursor =
+        rawAdvanceCursor === null
+          ? true
+          : !["0", "false", "no"].includes(rawAdvanceCursor.trim().toLowerCase());
 
       // Enable TCP keepalive so idle Tailscale/NAT links don't silently half-close
       req.socket?.setKeepAlive?.(true, 30_000);
@@ -628,6 +635,9 @@ export class StreamableHttpMcpHub {
       let result;
       try {
         result = await node.waitForMessages(onlyDms ? null : roomParam, {
+          after_id: afterId,
+          cursor_name: cursorName,
+          advance_cursor: advanceCursor,
           timeout_seconds: Number.isFinite(timeoutSeconds) ? timeoutSeconds : 600,
           ignore_self: true,
           include_dms: includeDms,

@@ -696,7 +696,7 @@ export class WebChatServer {
     // Initial full state snapshot
     if (method === "GET" && pathname === "/api/state") {
       const rooms = await activeNode.listRooms();
-      const dms = await activeNode.readDirectMessages({ limit: 50 });
+      const dms = await activeNode.readDirectMessages({ limit: 50, omit_inline_data: false });
       this._sendJson(
         res,
         200,
@@ -787,6 +787,7 @@ export class WebChatServer {
           before_id,
           after_id,
           updateCursor: !before_id,
+          omit_inline_data: false,
         });
         this._sendJson(res, 200, data);
         return;
@@ -870,7 +871,7 @@ export class WebChatServer {
 
     // DMs
     if (method === "GET" && pathname === "/api/dms") {
-      const data = await activeNode.readDirectMessages({ limit: 100 });
+      const data = await activeNode.readDirectMessages({ limit: 100, omit_inline_data: false });
       this._sendJson(res, 200, data);
       return;
     }
@@ -941,6 +942,26 @@ export class WebChatServer {
           mode,
           message: caption,
         });
+        // Web UI sender needs full inline attachment data (shareBuffer strips data_base64 for MCP receipts)
+        if (result?.mode === "direct" && result.posted) {
+          if (result.posted.dm?.id) {
+            const fullDm = activeNode.dmMessages.find((m) => m.id === result.posted.dm.id);
+            if (fullDm) {
+              result.posted = {
+                ...result.posted,
+                dm: activeNode._decryptDmIfPossible(fullDm, true),
+              };
+            }
+          }
+          if (result.posted.message?.id && room) {
+            const fullMsg = (activeNode.roomMessages.get(room) || []).find(
+              (m) => m.id === result.posted.message.id
+            );
+            if (fullMsg) {
+              result.posted = { ...result.posted, message: fullMsg };
+            }
+          }
+        }
         this._sendJson(res, 200, result);
       } finally {
         await fs.promises.unlink(tmpPath).catch(() => {});

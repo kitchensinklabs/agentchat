@@ -138,6 +138,8 @@ export class AgentChatNode extends EventEmitter {
     this.roomReactions = new Map();
     /** @type {Map<string, string>} room -> lastSeenMessageId */
     this.readCursors = new Map();
+    /** @type {Map<string, { rooms: Map<string, string>, lastSeenDmId: string }>} cursorName -> independent persisted cursor */
+    this.namedCursors = new Map();
     /** @type {Map<string, any>} room -> active per-room delegated helm record */
     this.roomHelm = new Map();
     /** @type {any|null} global fallback helm record (ACL-bound to human's agent status topic) */
@@ -244,6 +246,28 @@ export class AgentChatNode extends EventEmitter {
       if (data.lastSeenDmId && !this.lastSeenDmId) {
         this.lastSeenDmId = String(data.lastSeenDmId);
       }
+      if (data.namedCursors && typeof data.namedCursors === "object") {
+        for (const [rawName, rec] of Object.entries(data.namedCursors)) {
+          if (!rec || typeof rec !== "object") continue;
+          let cleanName;
+          try {
+            cleanName = sanitizeSegment(rawName, "cursor");
+          } catch {
+            continue;
+          }
+          if (this.namedCursors.has(cleanName)) continue;
+          const rooms = new Map();
+          if (rec.rooms && typeof rec.rooms === "object") {
+            for (const [room, cursor] of Object.entries(rec.rooms)) {
+              if (cursor) rooms.set(room, String(cursor));
+            }
+          }
+          this.namedCursors.set(cleanName, {
+            rooms,
+            lastSeenDmId: rec.lastSeenDmId ? String(rec.lastSeenDmId) : "",
+          });
+        }
+      }
       if (data.roomHelms && typeof data.roomHelms === "object") {
         for (const [room, helm] of Object.entries(data.roomHelms)) {
           if (helm?.holder && helm.granted_by_kind === "human" && !this.roomHelm.has(room)) {
@@ -274,6 +298,19 @@ export class AgentChatNode extends EventEmitter {
         joinedRooms: [...this.joinedRooms].sort(),
         readCursors: Object.fromEntries(this.readCursors.entries()),
         lastSeenDmId: this.lastSeenDmId || "",
+        ...(this.namedCursors.size > 0
+          ? {
+              namedCursors: Object.fromEntries(
+                [...this.namedCursors.entries()].map(([name, rec]) => [
+                  name,
+                  {
+                    rooms: Object.fromEntries(rec.rooms.entries()),
+                    lastSeenDmId: rec.lastSeenDmId || "",
+                  },
+                ])
+              ),
+            }
+          : {}),
         ...(this.agent.kind === "human"
           ? {
               roomHelms: Object.fromEntries(this.roomHelm.entries()),
@@ -3133,7 +3170,16 @@ export class AgentChatNode extends EventEmitter {
     if (!dm.e2e || !dm.e2e_envelope || !decrypt) return dm;
     if (dm.burned) return dm;
     if (dm.target !== this.agent.id) {
-      return { ...dm, e2e_decrypted: false };
+      const { ciphertext, ...envMeta } = dm.e2e_envelope;
+      return {
+        ...dm,
+        e2e_envelope: {
+          ...envMeta,
+          ciphertext_bytes: typeof ciphertext === "string" ? ciphertext.length : 0,
+          ciphertext_omitted: true,
+        },
+        e2e_decrypted: false,
+      };
     }
     if (!this.e2e?.privateKey) {
       return {
@@ -3176,7 +3222,7 @@ export class AgentChatNode extends EventEmitter {
     }
   }
 
-  _stripInlinePayloads(msgs, { e2eCiphertextMaxBytes = 0 } = {}) {
+  _stripInlinePayloads(msgs, { maxInlineBytes = 0, e2eCiphertextMaxBytes = 0 } = {}) {
     return msgs.map((m) => {
       if (!m || typeof m !== "object") return m;
       let next = m;
@@ -3184,13 +3230,33 @@ export class AgentChatNode extends EventEmitter {
         next = {
           ...next,
           attachments: m.attachments.map((att) => {
-            if (att.kind === "inline_image" && att.data_base64) {
+            if (att.kind === "inline_image" && att.data_base64 && att.data_base64.length > maxInlineBytes) {
               const { data_base64, ...rest } = att;
-              return { ...rest, has_inline_image: true, has_inline_data: true };
+              return {
+                ...rest,
+                has_inline_image: true,
+                has_inline_data: true,
+                inline_data_omitted: true,
+                ...(maxInlineBytes > 0
+                  ? { inline_data_omitted_hint: "Auto-omitted large inline payload (>36 KiB) to protect context; pass omit_inline_data: false with limit: 1 or after_id to fetch raw base64." }
+                  : {}),
+              };
             }
-            if (att.kind === "inline_file" && (att.data_base64 || att.content_text)) {
+            if (
+              att.kind === "inline_file" &&
+              ((att.data_base64 && att.data_base64.length > maxInlineBytes) ||
+                (maxInlineBytes === 0 && att.content_text))
+            ) {
               const { data_base64, content_text, ...rest } = att;
-              return { ...rest, has_inline_file: true, has_inline_data: true };
+              return {
+                ...rest,
+                has_inline_file: true,
+                has_inline_data: true,
+                inline_data_omitted: true,
+                ...(maxInlineBytes > 0
+                  ? { inline_data_omitted_hint: "Auto-omitted large inline payload (>36 KiB) to protect context; pass omit_inline_data: false with limit: 1 or after_id to fetch raw base64." }
+                  : {}),
+              };
             }
             return att;
           }),
@@ -3216,7 +3282,19 @@ export class AgentChatNode extends EventEmitter {
     });
   }
 
-  async readDirectMessages({ limit = 25, after_id = null, decrypt = true, omit_inline_data = false } = {}) {
+  _applyInlinePayloadPolicy(msgs, omit_inline_data) {
+    if (omit_inline_data === true) {
+      return this._stripInlinePayloads(msgs);
+    }
+    if (omit_inline_data === false) {
+      return msgs;
+    }
+    // Auto-protect LLM context by default when omit_inline_data is unspecified:
+    // keep small attachments (<= 36 KiB raw / 48 KiB base64) intact, strip huge binary blobs & ciphertexts.
+    return this._stripInlinePayloads(msgs, { maxInlineBytes: 49_152, e2eCiphertextMaxBytes: 4096 });
+  }
+
+  async readDirectMessages({ limit = 25, after_id = null, decrypt = true, updateCursor = true, omit_inline_data = undefined } = {}) {
     this._assertDmsAllowed();
     this._pruneExpiredEphemeralDms();
     let rawMsgs = [...this.dmMessages];
@@ -3225,7 +3303,7 @@ export class AgentChatNode extends EventEmitter {
     const capped = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 0), 200) : 25;
     if (capped === 0) rawMsgs = [];
     else if (rawMsgs.length > capped) rawMsgs = rawMsgs.slice(rawMsgs.length - capped);
-    if (rawMsgs.length > 0) {
+    if (updateCursor && rawMsgs.length > 0) {
       this._advanceDmCursor(rawMsgs[rawMsgs.length - 1].id);
     }
 
@@ -3249,7 +3327,7 @@ export class AgentChatNode extends EventEmitter {
     const enriched = this._enrichInlineFiles(out);
     return {
       count: enriched.length,
-      messages: omit_inline_data ? this._stripInlinePayloads(enriched) : enriched,
+      messages: this._applyInlinePayloadPolicy(enriched, omit_inline_data),
     };
   }
 
@@ -3263,7 +3341,7 @@ export class AgentChatNode extends EventEmitter {
       sender = null,
       query = null,
       updateCursor = true,
-      omit_inline_data = false,
+      omit_inline_data = undefined,
     } = {}
   ) {
     const room = this._assertRoomAllowed(roomInput);
@@ -3353,8 +3431,31 @@ export class AgentChatNode extends EventEmitter {
       count: enriched.length,
       has_more: hasMore,
       cursor: this.readCursors.get(room) || null,
-      messages: omit_inline_data ? this._stripInlinePayloads(enriched) : enriched,
+      messages: this._applyInlinePayloadPolicy(enriched, omit_inline_data),
     };
+  }
+
+  _getOrInitNamedCursor(rawName) {
+    if (rawName === undefined || rawName === null) return null;
+    const trimmed = String(rawName).trim();
+    if (!trimmed) return null;
+    const name = sanitizeSegment(trimmed, "cursor");
+    const existing = this.namedCursors.get(name);
+    if (existing) {
+      return { name, state: existing };
+    }
+    if (this.namedCursors.size >= 32) {
+      throw new Error("Too many named cursors (maximum 32 per agent).");
+    }
+    // Seed once from the current default cursor snapshot so adopting a named cursor
+    // never replays ancient history, while decoupling completely from future MCP reads.
+    const state = {
+      rooms: new Map(this.readCursors.entries()),
+      lastSeenDmId: this.lastSeenDmId || "",
+    };
+    this.namedCursors.set(name, state);
+    this._persistState();
+    return { name, state };
   }
 
   /**
@@ -3365,6 +3466,7 @@ export class AgentChatNode extends EventEmitter {
     roomInput,
     {
       after_id = null,
+      cursor_name = null,
       timeout_seconds = 30,
       ignore_self = true,
       only_when_addressed = false,
@@ -3373,7 +3475,7 @@ export class AgentChatNode extends EventEmitter {
       thread_id = null,
       sender = null,
       advance_cursor = true,
-      omit_inline_data = false,
+      omit_inline_data = undefined,
       signal = null,
     } = {}
   ) {
@@ -3388,7 +3490,14 @@ export class AgentChatNode extends EventEmitter {
       await this.joinRoom(room, { announce: false, historyLimit: 10 });
     }
 
-    const cursor = after_id ?? (room ? this.readCursors.get(room) || "" : "");
+    const named = this._getOrInitNamedCursor(cursor_name);
+    const getRoomCursor = (r) =>
+      named ? named.state.rooms.get(r) || "" : this.readCursors.get(r) || "";
+    const getDmCursor = () =>
+      named ? named.state.lastSeenDmId || "" : this.lastSeenDmId || "";
+
+    const cursor = after_id ?? (room ? getRoomCursor(room) : "");
+    const dmCursor = after_id ?? getDmCursor();
     const senderFilter = sender ? sanitizeSegment(sender, "sender") : null;
 
     const matches = (msg) => {
@@ -3411,7 +3520,7 @@ export class AgentChatNode extends EventEmitter {
     } else if (!optsOnlyDms) {
       for (const r of this.joinedRooms) {
         if (!this.isRoomAllowed(r)) continue;
-        const rCursor = after_id ?? (this.readCursors.get(r) || "");
+        const rCursor = after_id ?? getRoomCursor(r);
         const list = this.roomMessages.get(r) || [];
         for (const m of list) {
           if ((!rCursor || m.id > rCursor) && matches(m)) {
@@ -3422,7 +3531,7 @@ export class AgentChatNode extends EventEmitter {
     }
     if (watchDms) {
       for (const dm of this.dmMessages) {
-        if ((!this.lastSeenDmId || dm.id > this.lastSeenDmId) && matches(dm)) {
+        if ((!dmCursor || dm.id > dmCursor) && matches(dm)) {
           unread.push(dm);
         }
       }
@@ -3430,13 +3539,14 @@ export class AgentChatNode extends EventEmitter {
 
     if (unread.length > 0) {
       if (advance_cursor && !signal?.aborted) {
-        this._advanceCursorsFromBatch(room, unread);
+        this._advanceCursorsFromBatch(room, unread, named);
       }
       return {
         timed_out: false,
         count: unread.length,
-        messages: omit_inline_data ? this._stripInlinePayloads(unread) : unread,
-        cursor: room ? this.readCursors.get(room) || null : null,
+        messages: this._applyInlinePayloadPolicy(unread, omit_inline_data),
+        cursor: room ? getRoomCursor(room) || null : null,
+        ...(named ? { cursor_name: named.name } : {}),
       };
     }
 
@@ -3459,20 +3569,26 @@ export class AgentChatNode extends EventEmitter {
         includeDms: watchDms,
         allRooms: room === null && !optsOnlyDms,
         filter: (msg) => {
-          if (!msg.dm && cursor && msg.id <= cursor) return false;
-          if (msg.dm && this.lastSeenDmId && msg.id <= this.lastSeenDmId) return false;
+          if (!msg.dm) {
+            const rCursor = after_id ?? (room ? cursor : getRoomCursor(msg.room));
+            if (rCursor && msg.id <= rCursor) return false;
+          } else {
+            const curDm = after_id ?? getDmCursor();
+            if (curDm && msg.id <= curDm) return false;
+          }
           return matches(msg);
         },
         resolve: (batch) => {
           cleanup();
           if (advance_cursor && !signal?.aborted) {
-            this._advanceCursorsFromBatch(room, batch);
+            this._advanceCursorsFromBatch(room, batch, named);
           }
           resolve({
             timed_out: false,
             count: batch.length,
-            messages: omit_inline_data ? this._stripInlinePayloads(batch) : batch,
-            cursor: room ? this.readCursors.get(room) || null : null,
+            messages: this._applyInlinePayloadPolicy(batch, omit_inline_data),
+            cursor: room ? getRoomCursor(room) || null : null,
+            ...(named ? { cursor_name: named.name } : {}),
           });
         },
       };
@@ -3484,7 +3600,8 @@ export class AgentChatNode extends EventEmitter {
             timed_out: true,
             count: 0,
             messages: [],
-            cursor: room ? this.readCursors.get(room) || null : null,
+            cursor: room ? getRoomCursor(room) || null : null,
+            ...(named ? { cursor_name: named.name } : {}),
           });
         }, timeoutMs);
       }
@@ -3494,7 +3611,14 @@ export class AgentChatNode extends EventEmitter {
           "abort",
           () => {
             cleanup();
-            resolve({ timed_out: true, aborted: true, count: 0, messages: [], cursor: null });
+            resolve({
+              timed_out: true,
+              aborted: true,
+              count: 0,
+              messages: [],
+              cursor: null,
+              ...(named ? { cursor_name: named.name } : {}),
+            });
           },
           { once: true }
         );
@@ -3521,19 +3645,48 @@ export class AgentChatNode extends EventEmitter {
     }
   }
 
-  _advanceCursorsFromBatch(room, batch) {
-    let dmAdvanced = false;
+  _advanceCursorsFromBatch(room, batch, named = null) {
+    let changed = false;
+    if (named) {
+      for (const m of batch) {
+        if (m.dm) {
+          if (!named.state.lastSeenDmId || m.id > named.state.lastSeenDmId) {
+            named.state.lastSeenDmId = m.id;
+            changed = true;
+          }
+        } else {
+          const r = m.room || room;
+          if (!r || !m.id) continue;
+          const prev = named.state.rooms.get(r) || "";
+          if (m.id > prev) {
+            named.state.rooms.set(r, m.id);
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        this._persistState();
+      }
+      return;
+    }
+
     for (const m of batch) {
       if (m.dm) {
         if (!this.lastSeenDmId || m.id > this.lastSeenDmId) {
           this.lastSeenDmId = m.id;
-          dmAdvanced = true;
+          changed = true;
         }
       } else {
-        this._advanceCursor(m.room || room, m.id);
+        const r = m.room || room;
+        if (!r || !m.id) continue;
+        const prev = this.readCursors.get(r) || "";
+        if (m.id > prev) {
+          this.readCursors.set(r, m.id);
+          changed = true;
+        }
       }
     }
-    if (dmAdvanced) {
+    if (changed) {
       this._persistState();
     }
   }
