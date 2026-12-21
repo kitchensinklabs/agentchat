@@ -308,6 +308,51 @@
       vertical-align: middle;
       padding: 1px 0;
     }
+    .customoji {
+      display: inline-block;
+      height: 1.7em;
+      width: auto;
+      max-width: 3.2em;
+      vertical-align: -0.38em;
+      object-fit: contain;
+      margin: 0 1px;
+      user-select: all;
+      transition: transform 0.12s ease;
+    }
+    .customoji:hover {
+      transform: scale(1.16);
+    }
+    .emoji-line .customoji {
+      height: 52px;
+      max-width: 112px;
+      vertical-align: middle;
+      margin: 2px 4px;
+    }
+    .rxn .customoji {
+      height: 18px;
+      max-width: 24px;
+      vertical-align: -3px;
+      margin: 0;
+    }
+    .rxn .customoji:hover {
+      transform: none;
+    }
+    .ac-customoji {
+      height: 20px;
+      width: 20px;
+      object-fit: contain;
+      vertical-align: middle;
+      flex-shrink: 0;
+    }
+    .ac-emoji-glyph {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 20px;
+      font-size: 15px;
+      line-height: 1;
+      flex-shrink: 0;
+    }
     .mention {
       background: rgba(96, 165, 250, 0.18); color: #93c5fd;
       border: 1px solid rgba(96, 165, 250, 0.24);
@@ -902,13 +947,35 @@
       cursor: grab;
     }
     .img-lightbox-stage.dragging { cursor: grabbing; }
-    .img-lightbox-stage img {
+    .img-lightbox-stage img,
+    .img-lightbox-stage video {
       position: absolute; top: 0; left: 0;
       max-width: none; max-height: none;
       transform-origin: 0 0; will-change: transform;
       border-radius: 4px; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
       user-select: none; -webkit-user-select: none; -webkit-user-drag: none;
       pointer-events: none;
+    }
+    .vid-lightbox-bar {
+      display: none; align-items: center; gap: 8px; flex-wrap: wrap;
+      padding: 10px 16px; background: rgba(15, 20, 30, 0.96);
+      border-top: 1px solid var(--border); flex-shrink: 0;
+    }
+    .vid-lightbox-bar.show { display: flex; }
+    .vid-lightbox-bar .icon-btn.active {
+      background: rgba(96, 165, 250, 0.22); border-color: rgba(96, 165, 250, 0.65); color: #bfdbfe;
+    }
+    .vid-lb-seek {
+      flex: 1 1 180px; min-width: 120px; accent-color: var(--accent); cursor: pointer;
+    }
+    .vid-lb-time {
+      font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+      white-space: nowrap; min-width: 96px; text-align: center;
+    }
+    .vid-lb-speed {
+      background: var(--bg-card); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 3px 7px; font-size: 11.5px; font-family: var(--mono);
+      cursor: pointer; outline: none;
     }
 
     /* Multi-way Group DM picker modal */
@@ -1267,6 +1334,23 @@
     </div>
     <div class="img-lightbox-stage" id="imgLightboxStage">
       <img id="imgLightboxImg" alt="" draggable="false" />
+      <video id="imgLightboxVideo" playsinline preload="auto" draggable="false" style="display:none;"></video>
+    </div>
+    <div class="vid-lightbox-bar" id="vidLightboxBar" aria-label="Video playback controls">
+      <button type="button" class="icon-btn" id="vidLbPlayBtn" title="Play / Pause (Space)">▶ Play</button>
+      <button type="button" class="icon-btn" id="vidLbBackBtn" title="Step back 1 frame (,)">-1f</button>
+      <button type="button" class="icon-btn" id="vidLbFwdBtn" title="Step forward 1 frame (.)">+1f</button>
+      <input type="range" class="vid-lb-seek" id="vidLbSeek" min="0" max="1000" step="1" value="0" aria-label="Seek video" />
+      <span class="vid-lb-time" id="vidLbTime">0:00.0 / 0:00.0</span>
+      <select class="vid-lb-speed" id="vidLbSpeed" title="Playback speed" aria-label="Playback speed">
+        <option value="0.25">0.25×</option>
+        <option value="0.5">0.5×</option>
+        <option value="1" selected>1×</option>
+        <option value="1.5">1.5×</option>
+        <option value="2">2×</option>
+      </select>
+      <button type="button" class="icon-btn" id="vidLbLoopBtn" aria-pressed="true" title="Loop playback (L)">🔁 Loop</button>
+      <button type="button" class="icon-btn" id="vidLbMuteBtn" aria-pressed="false" title="Mute / Unmute (M)">🔊</button>
     </div>
   </div>
 
@@ -1280,8 +1364,8 @@
 
     const state = {
       whoami: null,
-      configuredAgents: [],
       globalHelm: null,
+      configuredAgents: [],
       mode: "room",
       activeRoom: "general",
       activeDm: null,
@@ -1291,6 +1375,8 @@
       roomStatus: new Map(),
       dms: [],
       files: [],
+      customoji: new Map(),
+      customojiCompact: new Map(),
       onlineAgents: new Map(),
       e2ePeers: new Map(),
       typingByRoom: new Map(),
@@ -1583,7 +1669,7 @@
       yum: "😋", stuck_out_tongue: "😛", stuck_out_tongue_winking_eye: "😜", zany_face: "🤪",
       halo: "😇", innocent: "😇", smirk: "😏", relieved: "😌", heart_eyes: "😍", hearteyes: "😍", star_struck: "🤩", starstruck: "🤩",
       smiling_face_with_3_hearts: "🥰", kissing_heart: "😘", pleading_face: "🥺", pleading: "🥺", flushed: "😳",
-      rolling_eyes: "🙄", rollingeyes: "🙄", eyeroll: "🙄", eye_roll: "🙄", raised_eyebrow: "🤨", eyebrow: "🤨", monocle_face: "🧐", monocle: "🧐", shushing_face: "🤫", shush: "🤫",
+      rolling_eyes: "🙄", rollingeyes: "🙄", eye_roll: "🙄", eyeroll: "🙄", raised_eyebrow: "🤨", eyebrow: "🤨", monocle_face: "🧐", monocle: "🧐", shushing_face: "🤫", shush: "🤫",
       pensive: "😔", disappointed: "😞", worried: "😟", confused: "😕",
       angry: "😠", rage: "😡", triumph: "😤", clown_face: "🤡", clown: "🤡", poop: "💩",
       lol: "😂", joy: "😂", rofl: "🤣", sweat_smile: "😅", sweat: "😓", wink: "😉",
@@ -1597,7 +1683,7 @@
       "+1": "👍", thumbsup: "👍", "-1": "👎", thumbsdown: "👎",
       ok_hand: "👌", v: "✌️", peace: "✌️", crossed_fingers: "🤞", fingers_crossed: "🤞", fingerscrossed: "🤞",
       horns: "🤘", the_horns: "🤘", sign_of_the_horns: "🤘", metal: "🤘", rock_on: "🤘",
-      wave: "👋", waving: "👋", clap: "👏", raised_hands: "🙌", raisedhands: "🙌", praise: "🙌", heart_hands: "🫶", hearthands: "🫶", pray: "🙏", thanks: "🙏", thankyou: "🙏", thank_you: "🙏",
+      wave: "👋", waving: "👋", clap: "👏", raised_hands: "🙌", raisedhands: "🙌", praise: "🙌", heart_hands: "🫶", hearthands: "🫶", pray: "🙏", thanks: "🙏", thank_you: "🙏", thankyou: "🙏",
       handshake: "🤝", muscle: "💪", eyes: "👀", brain: "🧠",
       fire: "🔥", rocket: "🚀", sparkles: "✨", star: "⭐", star2: "🌟",
       zap: "⚡", boom: "💥", 100: "💯", crown: "👑", trophy: "🏆",
@@ -1613,17 +1699,74 @@
       robot: "🤖", ghost: "👻", skull: "💀", alien: "👽",
       sloth: "🦥", cat: "🐱", dog: "🐶", crab: "🦀", penguin: "🐧", octopus: "🐙", unicorn: "🦄",
       tophat: "🎩", hat: "🎩", coffee: "☕", pizza: "🍕", taco: "🌮", beer: "🍺",
-      crescent_moon: "🌙", moon: "🌙", full_moon: "🌕", new_moon: "🌑", sun: "☀️", sunny: "☀️", zzz: "💤",
+      crescent_moon: "🌙", moon: "🌕", full_moon: "🌕", new_moon: "🌑", sun: "☀️", sunny: "☀️", zzz: "💤",
       anchor: "⚓", compass: "🧭", owl: "🦉", eagle: "🦅", feather: "🪶",
       sailboat: "⛵", boat: "⛵", ferry: "⛴️", speedboat: "🚤", canoe: "🛶", ocean: "🌊", waves: "🌊", water_wave: "🌊", ocean_wave: "🌊", pirate: "🏴‍☠️", pirate_flag: "🏴‍☠️", black_flag: "🏴", white_flag: "🏳️", checkered_flag: "🏁", red_flag: "🚩", helm: "☸️",
       hug: "🤗", hugging: "🤗",
     };
 
+    function compactShortcodeKey(code) {
+      return String(code || "").toLowerCase().replace(/[_-]+/g, "");
+    }
+
+    const EMOJI_SHORTCODES_COMPACT = new Map();
+    for (const [code, glyph] of Object.entries(EMOJI_SHORTCODES)) {
+      const ck = compactShortcodeKey(code);
+      if (ck && !EMOJI_SHORTCODES_COMPACT.has(ck)) {
+        EMOJI_SHORTCODES_COMPACT.set(ck, glyph);
+      }
+    }
+
     function expandShortcodes(text) {
       return text.replace(/:([a-z0-9_+-]{1,32}):/gi, (full, code) => {
-        const hit = EMOJI_SHORTCODES[code.toLowerCase()];
+        const lower = code.toLowerCase();
+        const hit = EMOJI_SHORTCODES[lower] || EMOJI_SHORTCODES_COMPACT.get(compactShortcodeKey(lower));
         return hit || full;
       });
+    }
+
+    function setCustomojiCatalog(items) {
+      state.customoji.clear();
+      state.customojiCompact.clear();
+      if (!Array.isArray(items)) return;
+      for (const item of items) {
+        const code = String(item?.code || "").trim().toLowerCase();
+        if (!code || !item?.url) continue;
+        const entry = {
+          code,
+          url: String(item.url),
+          mime: String(item.mime || "image/png"),
+          animated: Boolean(item.animated),
+          custom: Boolean(item.custom),
+        };
+        state.customoji.set(code, entry);
+        const ck = compactShortcodeKey(code);
+        if (ck && !state.customojiCompact.has(ck)) {
+          state.customojiCompact.set(ck, entry);
+        }
+      }
+    }
+
+    function getCustomoji(rawCode) {
+      const code = String(rawCode || "").replace(/^:|:$/g, "").trim().toLowerCase();
+      if (!code) return null;
+      return state.customoji.get(code) || state.customojiCompact.get(compactShortcodeKey(code)) || null;
+    }
+
+    function renderCustomojiImg(item, extraClass = "") {
+      const cls = extraClass ? `customoji ${extraClass}` : "customoji";
+      const tag = `:${item.code}:`;
+      return `<img class="${cls}" src="${esc(item.url)}" alt="${esc(tag)}" title="${esc(tag)}" draggable="false" loading="lazy" decoding="async">`;
+    }
+
+    function renderReactionToken(rawEmoji) {
+      const s = String(rawEmoji || "").trim();
+      const m = /^:([a-z0-9][a-z0-9_-]{0,31}):$/i.exec(s);
+      if (m) {
+        const item = getCustomoji(m[1]);
+        if (item) return renderCustomojiImg(item);
+      }
+      return esc(expandShortcodes(s));
     }
 
     const EMOJI_GRAPHEME_RE =
@@ -1635,12 +1778,20 @@
 
     function isEmojiOnlyLine(str, maxCount = 8) {
       const trimmed = String(str || "").trim();
-      if (!trimmed || trimmed.length > 96) return false;
-      if (/[<>@#&]/.test(trimmed) && !/^[#*0-9]\uFE0F?\u20E3/.test(trimmed)) return false;
-      const parts = emojiSegmenter
-        ? [...emojiSegmenter.segment(trimmed)].map((s) => s.segment)
-        : [...trimmed];
+      if (!trimmed || trimmed.length > 240) return false;
       let count = 0;
+      const withoutCustomoji = trimmed
+        .replace(/@@CUSTOMOJI_\d+@@/g, () => {
+          count++;
+          return " ";
+        })
+        .trim();
+      if (count > maxCount) return false;
+      if (!withoutCustomoji) return count >= 1;
+      if (/[<>@#&]/.test(withoutCustomoji) && !/^[#*0-9]\uFE0F?\u20E3/.test(withoutCustomoji)) return false;
+      const parts = emojiSegmenter
+        ? [...emojiSegmenter.segment(withoutCustomoji)].map((s) => s.segment)
+        : [...withoutCustomoji];
       for (const g of parts) {
         if (/^\s+$/.test(g)) continue;
         if (!EMOJI_GRAPHEME_RE.test(g)) return false;
@@ -1772,6 +1923,16 @@
           return `${prefix}@@PRESERVED_${idx}@@${trailing}`;
         });
       }
+      const customojiTokens = [];
+      if (typeof state !== "undefined" && state?.customoji?.size > 0) {
+        html = html.replace(/:([a-z0-9][a-z0-9_-]{0,31}):/gi, (full, rawCode) => {
+          const item = getCustomoji(rawCode);
+          if (!item) return full;
+          const idx = customojiTokens.length;
+          customojiTokens.push(renderCustomojiImg(item));
+          return `@@CUSTOMOJI_${idx}@@`;
+        });
+      }
       html = expandShortcodes(html);
       html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
       html = html.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?]|$)/g, "$1<em>$2</em>");
@@ -1786,6 +1947,9 @@
           .split("\n")
           .map((line) => (isEmojiOnlyLine(line) ? `<span class="emoji-line">${line.trim()}</span>` : line))
           .join("\n");
+      }
+      if (customojiTokens.length > 0) {
+        html = html.replace(/@@CUSTOMOJI_(\d+)@@/g, (_, i) => customojiTokens[Number(i)]);
       }
       html = html.replace(/@@PRESERVED_(\d+)@@/g, (_, i) => preserved[Number(i)]);
       return html;
@@ -3613,15 +3777,72 @@
     function findMentionQuery(text, cursorPos) {
       const before = text.slice(0, cursorPos);
       const m = /(?:^|[\s([{"'—-])([@#])([a-z0-9._-]*)$/i.exec(before);
-      if (!m) return null;
-      const trigger = m[1];
-      const query = m[2].toLowerCase();
-      const start = cursorPos - query.length - 1; // index of '@' or '#'
-      return { start, end: cursorPos, trigger, query };
+      if (m) {
+        const trigger = m[1];
+        const query = m[2].toLowerCase();
+        const start = cursorPos - query.length - 1; // index of '@' or '#'
+        return { start, end: cursorPos, trigger, query };
+      }
+      const tail = before.length > 200 ? before.slice(-200) : before;
+      const sc =
+        /(?:^|[\s([{"'—-]|\p{Extended_Pictographic}\uFE0F?)(?::[a-z0-9_+-]{1,32}:)*(:)([a-z0-9_+-]{2,32})$/iu.exec(
+          tail
+        );
+      if (sc) {
+        const query = sc[2].toLowerCase();
+        const start = cursorPos - query.length - 1; // index of ':'
+        return { start, end: cursorPos, trigger: ":", query };
+      }
+      return null;
+    }
+
+    function formatAcCompletion(trigger, id) {
+      return trigger === ":" ? `:${id}:` : `${trigger}${id} `;
     }
 
     function matchMentionCandidates(query, trigger = "@") {
       const q = String(query || "").toLowerCase();
+      if (trigger === ":") {
+        const qCompact = compactShortcodeKey(q);
+        const scored = [];
+        for (const item of state.customoji.values()) {
+          const idL = item.code.toLowerCase();
+          const idCompact = compactShortcodeKey(idL);
+          const matched = !q || idL.includes(q) || (qCompact && idCompact.includes(qCompact));
+          if (!matched) continue;
+          const isPrefix = !q || idL.startsWith(q) || (qCompact && idCompact.startsWith(qCompact));
+          const rank = isPrefix ? 0 : 1;
+          scored.push({
+            id: item.code,
+            trigger: ":",
+            isCustomoji: true,
+            url: item.url,
+            displayName: item.custom ? "customoji · custom" : "customoji",
+            rank,
+          });
+        }
+        const seenStdCompact = new Set();
+        for (const [code, glyph] of Object.entries(EMOJI_SHORTCODES)) {
+          const idL = code.toLowerCase();
+          const idCompact = compactShortcodeKey(idL);
+          if (state.customoji.has(idL) || state.customojiCompact.has(idCompact) || seenStdCompact.has(idCompact)) continue;
+          const matched = !q || idL.includes(q) || (qCompact && idCompact.includes(qCompact));
+          if (!matched) continue;
+          seenStdCompact.add(idCompact);
+          const isPrefix = !q || idL.startsWith(q) || (qCompact && idCompact.startsWith(qCompact));
+          const rank = 2 + (isPrefix ? 0 : 1);
+          scored.push({
+            id: idL,
+            trigger: ":",
+            isEmoji: true,
+            glyph,
+            displayName: "emoji",
+            rank,
+          });
+        }
+        scored.sort((a, b) => a.rank - b.rank || a.id.localeCompare(b.id));
+        return scored.slice(0, 12);
+      }
       if (trigger === "#") {
         const all = getChannelCandidates();
         const scored = [];
@@ -3673,32 +3894,35 @@
         box.classList.remove("show");
         return;
       }
-      // Preserve live <video>/<audio> DOM nodes across re-renders so incoming messages
-      // never interrupt inline playback or reset scrubbing position.
-      const preservedMedia = new Map();
-      box.querySelectorAll("video[data-media-key], audio[data-media-key]").forEach((mediaEl) => {
-        const key = mediaEl.dataset.mediaKey;
-        if (!key || preservedMedia.has(key)) return;
-        const wasPlaying = !mediaEl.paused && !mediaEl.ended;
-        preservedMedia.set(key, { el: mediaEl, wasPlaying });
-      });
-
       box.innerHTML = "";
       state.mentionAc.matches.forEach((m, idx) => {
         const row = document.createElement("div");
         row.className = "mention-ac-item" + (idx === state.mentionAc.index ? " active" : "");
         row.setAttribute("role", "option");
         row.setAttribute("aria-selected", idx === state.mentionAc.index ? "true" : "false");
-        const isChannel = Boolean(m.isChannel || state.mentionAc.trigger === "#");
-        const prefix = isChannel ? "#" : "@";
-        const dotHtml = isChannel || m.isAll
-          ? ""
-          : `<span class="dot ${m.online ? "online" : "offline"}" style="width:7px;height:7px;"></span>`;
-        const handleColor = isChannel || m.isAll ? "var(--accent)" : colorFor(m.agentId);
+        const isShortcode = Boolean(m.isCustomoji || m.isEmoji || state.mentionAc.trigger === ":");
+        const isChannel = !isShortcode && Boolean(m.isChannel || state.mentionAc.trigger === "#");
+        let iconHtml = "";
+        let handleText = "";
+        let handleColor = "var(--accent)";
+        if (isShortcode) {
+          iconHtml = m.isCustomoji
+            ? `<img class="ac-customoji" src="${esc(m.url)}" alt=":${esc(m.id)}:" draggable="false">`
+            : `<span class="ac-emoji-glyph">${esc(m.glyph || "")}</span>`;
+          handleText = `:${esc(m.id)}:`;
+          handleColor = m.isCustomoji ? "var(--gemini)" : "var(--text)";
+        } else {
+          const prefix = isChannel ? "#" : "@";
+          iconHtml = isChannel || m.isAll
+            ? ""
+            : `<span class="dot ${m.online ? "online" : "offline"}" style="width:7px;height:7px;"></span>`;
+          handleText = `${prefix}${esc(m.id)}`;
+          handleColor = isChannel || m.isAll ? "var(--accent)" : colorFor(m.agentId);
+        }
         row.innerHTML = `
           <span class="mention-ac-left">
-            ${dotHtml}
-            <span class="mention-ac-handle" style="color:${handleColor}">${prefix}${esc(m.id)}</span>
+            ${iconHtml}
+            <span class="mention-ac-handle" style="color:${handleColor}">${handleText}</span>
           </span>
           <span class="mention-ac-name">${esc(m.displayName)}</span>
         `;
@@ -3710,7 +3934,7 @@
       });
       const hint = document.createElement("div");
       hint.className = "mention-ac-hint";
-      hint.textContent = "Tab / Enter to complete · Tab again to cycle · ↑↓ to pick";
+      hint.textContent = "Tab / Enter to complete · Tab / Shift+Tab to cycle · ↑↓ to pick";
       box.appendChild(hint);
       box.classList.add("show");
       const activeEl = box.querySelector(".mention-ac-item.active");
@@ -3748,10 +3972,10 @@
       const picked = ac.matches[idx];
       if (!input || !picked) return;
       const trigger = picked.trigger || ac.trigger || "@";
-      const inserted = `${trigger}${picked.id} `;
+      const inserted = formatAcCompletion(trigger, picked.id);
       const before = input.value.slice(0, ac.start);
       const after = input.value.slice(ac.end);
-      const needsTrimSpace = after.startsWith(" ") ? after.slice(1) : after;
+      const needsTrimSpace = inserted.endsWith(" ") && after.startsWith(" ") ? after.slice(1) : after;
       input.value = before + inserted + needsTrimSpace;
       const nextPos = ac.start + inserted.length;
       input.setSelectionRange(nextPos, nextPos);
@@ -4272,6 +4496,125 @@
       "image/webp",
     ]);
 
+    const inlineMediaBlobCache = new Map();
+    const inlineRemuxUrlCache = new Map();
+
+    function getInlineMediaBlob(cacheKey, b64, mime) {
+      if (inlineMediaBlobCache.has(cacheKey)) return inlineMediaBlobCache.get(cacheKey);
+      const cleanB64 = String(b64 || "").replace(/\s+/g, "");
+      if (!cleanB64) return null;
+      const bin = atob(cleanB64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const rawMime = String(mime || "application/octet-stream").split(";")[0].trim().toLowerCase();
+      // Chromium plays H.264/VP9/AV1 inside Matroska (.mkv) via its WebM/Matroska demuxer when typed video/webm
+      const playMime = rawMime === "video/x-matroska" || rawMime === "video/matroska" ? "video/webm" : rawMime;
+      const playBlob = new Blob([bytes], { type: playMime });
+      const rawBlob = new Blob([bytes], { type: rawMime || "application/octet-stream" });
+      const entry = {
+        bytes,
+        rawBlob,
+        url: URL.createObjectURL(playBlob),
+        dlUrl: URL.createObjectURL(rawBlob),
+        mime: rawMime,
+      };
+      inlineMediaBlobCache.set(cacheKey, entry);
+      return entry;
+    }
+
+    async function triggerVideoCompatRemux(videoEl, { forceH264 = false } = {}) {
+      if (!videoEl || videoEl.dataset.remuxState === "done" || videoEl.dataset.remuxState === "loading") return;
+      if (videoEl.dataset.remuxTried === "h264") return;
+      const nextForceH264 = forceH264 || videoEl.dataset.remuxTried === "copy";
+      videoEl.dataset.remuxState = "loading";
+      videoEl.dataset.remuxTried = nextForceH264 ? "h264" : "copy";
+
+      const card = videoEl.closest(".att-card");
+      const statusEl = card?.querySelector(".media-compat-status");
+      if (statusEl) {
+        statusEl.textContent = "Converting video for browser playback…";
+        statusEl.style.display = "block";
+      }
+
+      try {
+        const inlineKey = videoEl.dataset.inlineMediaKey;
+        const swarmDlUrl = videoEl.dataset.swarmDlUrl;
+        if (inlineKey) {
+          const cacheKey = `${inlineKey}:${nextForceH264 ? "h264" : "auto"}`;
+          let remuxUrl = inlineRemuxUrlCache.get(cacheKey);
+          if (!remuxUrl) {
+            const entry = inlineMediaBlobCache.get(inlineKey);
+            if (!entry?.rawBlob) throw new Error("Media payload unavailable");
+            const res = await fetch(`/api/media/remux${nextForceH264 ? "?force_h264=1" : ""}`, {
+              method: "POST",
+              headers: {
+                "Content-Type": entry.mime || "application/octet-stream",
+                "X-AgentChat-CSRF": "1",
+              },
+              body: entry.rawBlob,
+            });
+            if (!res.ok) {
+              const errData = await res.json().catch(() => ({}));
+              throw new Error(errData.error || `HTTP ${res.status}`);
+            }
+            const mp4Blob = await res.blob();
+            remuxUrl = URL.createObjectURL(mp4Blob);
+            inlineRemuxUrlCache.set(cacheKey, remuxUrl);
+          }
+          videoEl.dataset.remuxState = "done";
+          videoEl.src = remuxUrl;
+          videoEl.load();
+          if (statusEl) statusEl.style.display = "none";
+          return;
+        }
+        if (swarmDlUrl) {
+          const remuxUrl = `${swarmDlUrl}?inline=1&remux=mp4${nextForceH264 ? "&force_h264=1" : ""}`;
+          videoEl.dataset.remuxState = nextForceH264 ? "done" : "idle";
+          videoEl.src = remuxUrl;
+          videoEl.load();
+          if (statusEl) statusEl.style.display = "none";
+        }
+      } catch (err) {
+        videoEl.dataset.remuxState = "failed";
+        if (statusEl) {
+          statusEl.textContent = `Browser could not play this codec inline (${err.message}) — use Save/Download to open locally.`;
+          statusEl.style.display = "block";
+        }
+      }
+    }
+
+    function wireVideoCompatFallback(videoEl) {
+      if (!videoEl || videoEl.dataset.compatWired === "1") return;
+      videoEl.dataset.compatWired = "1";
+      const name = String(videoEl.dataset.videoName || "").toLowerCase();
+      const mime = String(videoEl.dataset.videoMime || "").toLowerCase();
+      const isMkvLike = /\.(mkv|mov|avi)$/.test(name) || mime.includes("matroska") || mime.includes("quicktime") || mime.includes("msvideo");
+
+      const handleDecodeFailure = (forceH264) => {
+        if (videoEl.dataset.remuxState === "done" || videoEl.dataset.remuxState === "loading") return;
+        triggerVideoCompatRemux(videoEl, { forceH264 });
+      };
+
+      videoEl.addEventListener("error", () => {
+        handleDecodeFailure(isMkvLike);
+      });
+      videoEl.addEventListener("loadedmetadata", () => {
+        // Classic Linux Chromium HEVC-in-MKV black-screen signature: audio loads but videoWidth === 0
+        if (videoEl.videoWidth === 0) {
+          handleDecodeFailure(true);
+        } else {
+          const statusEl = videoEl.closest(".att-card")?.querySelector(".media-compat-status");
+          if (statusEl) statusEl.style.display = "none";
+        }
+      });
+      // If browser already fired error or decoded 0x0 before listener attached
+      if (videoEl.error) {
+        handleDecodeFailure(isMkvLike);
+      } else if (videoEl.readyState >= 1 && videoEl.videoWidth === 0) {
+        handleDecodeFailure(true);
+      }
+    }
+
     function safeBase64DataUrl(mime, b64, { imagesOnly = false } = {}) {
       const cleanMime = String(mime || "").split(";")[0].trim().toLowerCase();
       if (imagesOnly && !SAFE_INLINE_IMAGE_MIMES.has(cleanMime)) return null;
@@ -4301,7 +4644,7 @@
                 </div>
               </div>
               <div class="att-btns">
-                ${safeImgUrl ? `<button type="button" class="btn secondary att-img-preview-btn">Preview</button>` : ""}
+                ${safeImgUrl ? `<button type="button" class="btn secondary att-img-preview-btn">View</button>` : ""}
                 ${dlDataUrl ? `<a class="btn secondary" href="${esc(dlDataUrl)}" download="${esc(name)}">Save</a>` : ""}
               </div>
             </div>
@@ -4311,16 +4654,36 @@
       if (att.kind === "inline_file" && att.data_base64) {
         const mime = String(att.mime || "application/octet-stream").split(";")[0].trim().toLowerCase();
         const safeImgUrl = safeBase64DataUrl(mime, att.data_base64, { imagesOnly: true });
-        const dlDataUrl = safeBase64DataUrl("application/octet-stream", att.data_base64);
         const name = att.name || "file.bin";
-        const docSpec = !safeImgUrl ? detectViewableAttachment(name, mime) : null;
+        const lowerName = String(name).toLowerCase();
+        const isVideo =
+          !safeImgUrl && (mime.startsWith("video/") || /\.(mp4|m4v|mov|webm|mkv|avi)$/.test(lowerName));
+        const isAudio =
+          !safeImgUrl && !isVideo && (mime.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|flac|aac)$/.test(lowerName));
+        const mediaCacheKey =
+          isVideo || isAudio
+            ? `${att.sha256 || `${name}:${att.size || 0}:${String(att.data_base64).slice(0, 24)}`}`
+            : "";
+        const mediaEntry = isVideo || isAudio ? getInlineMediaBlob(mediaCacheKey, att.data_base64, mime) : null;
+        const dlHref = mediaEntry ? mediaEntry.dlUrl : safeBase64DataUrl("application/octet-stream", att.data_base64);
+        const docSpec = !safeImgUrl && !isVideo && !isAudio ? detectViewableAttachment(name, mime) : null;
         const docKind = docSpec ? docSpec.kind : "";
         let inlineKey = "";
         if (docSpec) {
           inlineKey = `inline_${inlineMdRegistry.size}_${Date.now()}`;
-          inlineMdRegistry.set(inlineKey, { docKind, name, mime, size: att.size || 0, sha256: att.sha256 || "", b64: att.data_base64, dlUrl: dlDataUrl || "" });
+          inlineMdRegistry.set(inlineKey, { docKind, name, mime, size: att.size || 0, sha256: att.sha256 || "", b64: att.data_base64, dlUrl: dlHref || "" });
         }
         const openTitle = docSpec ? docSpec.title : "";
+        const remuxedUrl = isVideo
+          ? inlineRemuxUrlCache.get(`${mediaCacheKey}:h264`) || inlineRemuxUrlCache.get(`${mediaCacheKey}:auto`) || ""
+          : "";
+        const mediaPreviewHtml = safeImgUrl
+          ? `<img class="att-preview att-clickable" src="${esc(safeImgUrl)}" alt="${esc(name)}" style="cursor:pointer;" />`
+          : isVideo && mediaEntry
+            ? `<video class="att-preview" data-media-key="video-inline:${esc(mediaCacheKey)}" data-inline-media-key="${esc(mediaCacheKey)}" data-video-name="${esc(name)}" data-video-mime="${esc(mime)}"${remuxedUrl ? ' data-remux-state="done"' : ""} controls preload="metadata" playsinline src="${esc(remuxedUrl || mediaEntry.url)}"></video><div class="media-compat-status" style="display:none;margin-top:6px;font-size:11.5px;color:var(--muted);font-family:var(--mono);"></div>`
+            : isAudio && mediaEntry
+              ? `<audio data-media-key="audio-inline:${esc(mediaCacheKey)}" controls preload="metadata" src="${esc(mediaEntry.url)}" style="margin-top:8px; width:100%;"></audio>`
+              : "";
         return `
           <div class="att-card">
             <div class="att-row">
@@ -4336,11 +4699,12 @@
               </div>
               <div class="att-btns">
                 ${docKind ? `<button type="button" class="btn secondary att-md-open" data-md-inline="${esc(inlineKey)}" data-doc-kind="${esc(docKind)}">View</button>` : ""}
-                ${safeImgUrl ? `<button type="button" class="btn secondary att-img-preview-btn">Preview</button>` : ""}
-                ${dlDataUrl ? `<a class="btn" href="${esc(dlDataUrl)}" download="${esc(name)}">Save</a>` : ""}
+                ${safeImgUrl ? `<button type="button" class="btn secondary att-img-preview-btn">View</button>` : ""}
+                ${isVideo && mediaEntry ? `<button type="button" class="btn secondary att-vid-zoom-btn" title="Open video in continuous zoom &amp; pan viewer">View</button>` : ""}
+                ${dlHref ? `<a class="btn" href="${esc(dlHref)}" download="${esc(name)}">Save</a>` : ""}
               </div>
             </div>
-            ${safeImgUrl ? `<img class="att-preview att-clickable" src="${esc(safeImgUrl)}" alt="${esc(name)}" style="cursor:pointer;" />` : ""}
+            ${mediaPreviewHtml}
           </div>`;
       }
       if (att.kind === "inline_image" || att.kind === "inline_file") {
@@ -4367,9 +4731,9 @@
       const lowerName = String(att.name || "").toLowerCase();
       const isImage = SAFE_INLINE_IMAGE_MIMES.has(mimeStr);
       const isVideo =
-        mimeStr.startsWith("video/") || /\.(mp4|m4v|mov|webm|mkv)$/.test(lowerName);
+        mimeStr.startsWith("video/") || /\.(mp4|m4v|mov|webm|mkv|avi)$/.test(lowerName);
       const isAudio =
-        mimeStr.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|flac)$/.test(lowerName);
+        mimeStr.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|flac|aac)$/.test(lowerName);
       const docSpec = !isImage && !isVideo && !isAudio ? detectViewableAttachment(att.name, mimeStr) : null;
       const docKind = docSpec ? docSpec.kind : "";
       const dlUrl = `/api/files/${encodeURIComponent(att.infohash)}/download`;
@@ -4380,7 +4744,7 @@
       const previewHtml = isImage
         ? `<img class="att-preview att-clickable" src="${dlUrl}?inline=1" alt="${esc(att.name)}" decoding="async" style="cursor:pointer;" />`
         : isVideo
-          ? `<video class="att-preview" data-media-key="video:${esc(att.infohash || "")}" controls preload="metadata" playsinline src="${dlUrl}?inline=1"></video>`
+          ? `<video class="att-preview" data-media-key="video:${esc(att.infohash || "")}" data-swarm-dl-url="${esc(dlUrl)}" data-video-name="${esc(att.name || "")}" data-video-mime="${esc(mimeStr)}" controls preload="metadata" playsinline src="${dlUrl}?inline=1"></video><div class="media-compat-status" style="display:none;margin-top:6px;font-size:11.5px;color:var(--muted);font-family:var(--mono);"></div>`
           : isAudio
             ? `<audio data-media-key="audio:${esc(att.infohash || "")}" controls preload="metadata" src="${dlUrl}?inline=1" style="margin-top:8px; width:100%;"></audio>`
             : "";
@@ -4400,6 +4764,7 @@
             </div>
             <div class="att-btns">
               ${docKind ? `<button type="button" class="btn secondary att-md-open"${mdAttrs}>View</button>` : ""}
+              ${isVideo ? `<button type="button" class="btn secondary att-vid-zoom-btn" title="Open video in continuous zoom &amp; pan viewer">View</button>` : ""}
               <a class="btn" href="${dlUrl}" download="${esc(att.name)}">Download</a>
             </div>
           </div>
@@ -4546,7 +4911,7 @@
             const isMine = Boolean(myId && users.includes(myId));
             const names = users.map((u) => (u === myId ? `${resolveDisplayName({ sender: u })} (you)` : resolveDisplayName({ sender: u })));
             const tip = `${names.join(", ")} — ${isMine ? "click to remove" : "click to react"}`;
-            return `<button class="rxn${isMine ? " mine" : ""}" data-msg="${esc(m.id)}" data-emoji="${esc(emoji)}" aria-pressed="${isMine ? "true" : "false"}" title="${esc(tip)}"><span>${esc(expandShortcodes(emoji))}</span><span class="rxn-count">${users.length}</span></button>`;
+            return `<button class="rxn${isMine ? " mine" : ""}" data-msg="${esc(m.id)}" data-emoji="${esc(emoji)}" aria-pressed="${isMine ? "true" : "false"}" title="${esc(tip)}"><span>${renderReactionToken(emoji)}</span><span class="rxn-count">${users.length}</span></button>`;
           })
           .join("");
 
@@ -4642,6 +5007,10 @@
         });
       }
 
+      box.querySelectorAll("video[data-media-key]").forEach((videoEl) => {
+        wireVideoCompatFallback(videoEl);
+      });
+
       box.querySelectorAll("img.att-clickable").forEach((img) => {
         img.onclick = () => {
           openImageLightbox(img.src, img.alt || "image");
@@ -4653,6 +5022,28 @@
           const card = btn.closest(".att-card");
           const img = card?.querySelector("img.att-clickable");
           if (img) openImageLightbox(img.src, img.alt || "image");
+        };
+      });
+
+      box.querySelectorAll(".att-vid-zoom-btn").forEach((btn) => {
+        btn.onclick = () => {
+          const card = btn.closest(".att-card");
+          const vid = card?.querySelector("video[data-media-key]");
+          if (!vid) return;
+          const dlLink = card?.querySelector("a[download]");
+          const startTime = Number.isFinite(vid.currentTime) ? vid.currentTime : 0;
+          const wasPlaying = !vid.paused && !vid.ended;
+          try { vid.pause(); } catch {}
+          openVideoLightbox({
+            src: vid.currentSrc || vid.src,
+            name: vid.dataset.videoName || dlLink?.getAttribute("download") || "video",
+            mime: vid.dataset.videoMime || "",
+            dlHref: dlLink?.getAttribute("href") || vid.currentSrc || vid.src,
+            inlineMediaKey: vid.dataset.inlineMediaKey || "",
+            swarmDlUrl: vid.dataset.swarmDlUrl || "",
+            startTime,
+            autoplay: wasPlaying,
+          });
         };
       });
 
@@ -4721,9 +5112,11 @@
 
       box.querySelectorAll(".custom-rxn").forEach((b) => {
         b.onclick = async () => {
-          const raw = prompt("Enter emoji or :shortcode: (e.g. 🔥, :tada:, :sloth:, :rocket:):");
+          const raw = prompt("Enter emoji or :shortcode: (e.g. 🔥, :tada:, :allthethings:, :shipit:):");
           if (!raw || !raw.trim()) return;
-          const emoji = expandShortcodes(raw.trim());
+          const trimmed = raw.trim();
+          const bareCode = trimmed.replace(/^:|:$/g, "").toLowerCase();
+          const emoji = getCustomoji(bareCode) ? `:${bareCode}:` : expandShortcodes(trimmed);
           if (state.mode === "room") {
             await api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/reactions`, {
               method: "POST",
@@ -4867,7 +5260,7 @@
             </div>
             <div class="att-btns">
               ${docKind ? `<button type="button" class="btn secondary att-md-open"${mdAttrs}>View</button>` : ""}
-              ${isImg ? `<button type="button" class="btn secondary swarm-img-preview-btn" data-img-src="${dlUrl}?inline=1" data-img-name="${esc(f.name)}">Preview</button>` : ""}
+              ${isImg ? `<button type="button" class="btn secondary swarm-img-preview-btn" data-img-src="${dlUrl}?inline=1" data-img-name="${esc(f.name)}">View</button>` : ""}
               <a class="btn" href="${dlUrl}" download="${esc(f.name)}">Download via Swarm</a>
             </div>
           </div>`;
@@ -5743,8 +6136,9 @@
     async function bootstrap() {
       const snap = await api("/api/state");
       state.whoami = snap.whoami;
-      state.configuredAgents = Array.isArray(snap.configured_agents) ? snap.configured_agents : [];
       state.globalHelm = snap.global_helm || null;
+      state.configuredAgents = Array.isArray(snap.configured_agents) ? snap.configured_agents : [];
+      setCustomojiCatalog(snap.customoji || []);
       if (snap.auth?.enabled) {
         const authBar = $("authBar");
         if (authBar) authBar.style.display = "flex";
@@ -6018,16 +6412,18 @@
     });
     $("msgInput").addEventListener("keydown", (e) => {
       const input = $("msgInput");
-      // Repeated-Tab cycling right after a Tab completion
-      if (e.key === "Tab" && !e.shiftKey && state.mentionCycle && !state.mentionAc.open) {
+      // Repeated Tab / Shift+Tab cycling right after a Tab completion
+      if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && state.mentionCycle && !state.mentionAc.open) {
         const cyc = state.mentionCycle;
         const pos = input.selectionStart ?? input.value.length;
-        if (pos === cyc.end && cyc.matches.length > 1) {
+        const selEnd = input.selectionEnd ?? pos;
+        if (pos === cyc.end && selEnd === cyc.end && cyc.matches.length > 1) {
           e.preventDefault();
-          const nextIdx = (cyc.index + 1) % cyc.matches.length;
+          const delta = e.shiftKey ? -1 : 1;
+          const nextIdx = (cyc.index + delta + cyc.matches.length) % cyc.matches.length;
           const picked = cyc.matches[nextIdx];
           const trigger = picked.trigger || cyc.trigger || "@";
-          const inserted = `${trigger}${picked.id} `;
+          const inserted = formatAcCompletion(trigger, picked.id);
           input.value = input.value.slice(0, cyc.start) + inserted + input.value.slice(cyc.end);
           const nextPos = cyc.start + inserted.length;
           input.setSelectionRange(nextPos, nextPos);
@@ -6053,9 +6449,12 @@
           renderMentionAc();
           return;
         }
-        if (e.key === "Tab" && !e.shiftKey) {
+        if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
           e.preventDefault();
-          applyMentionCompletion(state.mentionAc.index, true);
+          const pickIdx = e.shiftKey
+            ? (state.mentionAc.index - 1 + state.mentionAc.matches.length) % state.mentionAc.matches.length
+            : state.mentionAc.index;
+          applyMentionCompletion(pickIdx, true);
           return;
         }
         if (e.key === "Enter" && !e.shiftKey) {
@@ -6068,15 +6467,16 @@
           hideMentionAc();
           return;
         }
-      } else if (e.key === "Tab" && !e.shiftKey) {
+      } else if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         const pos = input.selectionStart ?? input.value.length;
         const found = findMentionQuery(input.value, pos);
         if (found) {
           const matches = matchMentionCandidates(found.query, found.trigger);
           if (matches.length > 0) {
             e.preventDefault();
-            state.mentionAc = { open: true, trigger: found.trigger, matches, index: 0, start: found.start, end: found.end };
-            applyMentionCompletion(0, true);
+            const startIdx = e.shiftKey ? matches.length - 1 : 0;
+            state.mentionAc = { open: true, trigger: found.trigger, matches, index: startIdx, start: found.start, end: found.end };
+            applyMentionCompletion(startIdx, true);
             return;
           }
         }
@@ -6357,7 +6757,9 @@
     });
     const imgLightboxState = {
       open: false,
+      mediaKind: "image",
       src: "",
+      dlHref: "",
       name: "",
       natW: 0,
       natH: 0,
@@ -6373,6 +6775,43 @@
       lastTapX: 0,
       lastTapY: 0,
     };
+
+    function activeLightboxMediaEl() {
+      return imgLightboxState.mediaKind === "video" ? $("imgLightboxVideo") : $("imgLightboxImg");
+    }
+
+    function fmtMediaTime(sec) {
+      if (!Number.isFinite(sec) || sec < 0) return "0:00.0";
+      const mins = Math.floor(sec / 60);
+      const rem = sec - mins * 60;
+      const whole = Math.floor(rem);
+      const tenths = Math.floor((rem - whole) * 10);
+      return `${mins}:${String(whole).padStart(2, "0")}.${tenths}`;
+    }
+
+    function syncVideoLightboxUi() {
+      const vid = $("imgLightboxVideo");
+      const playBtn = $("vidLbPlayBtn");
+      const seekEl = $("vidLbSeek");
+      const timeEl = $("vidLbTime");
+      const loopBtn = $("vidLbLoopBtn");
+      const muteBtn = $("vidLbMuteBtn");
+      if (!vid) return;
+      const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
+      const cur = Number.isFinite(vid.currentTime) ? vid.currentTime : 0;
+      if (playBtn) playBtn.textContent = vid.paused || vid.ended ? "▶ Play" : "⏸ Pause";
+      if (seekEl && dur > 0) seekEl.value = String(Math.round((cur / dur) * 1000));
+      if (timeEl) timeEl.textContent = `${fmtMediaTime(cur)} / ${fmtMediaTime(dur)}`;
+      if (loopBtn) {
+        loopBtn.classList.toggle("active", Boolean(vid.loop));
+        loopBtn.setAttribute("aria-pressed", String(Boolean(vid.loop)));
+      }
+      if (muteBtn) {
+        muteBtn.textContent = vid.muted ? "🔇" : "🔊";
+        muteBtn.classList.toggle("active", Boolean(vid.muted));
+        muteBtn.setAttribute("aria-pressed", String(Boolean(vid.muted)));
+      }
+    }
 
     function dataUrlToBlobUrl(dataUrl) {
       const m = /^data:([^;,]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ""));
@@ -6393,7 +6832,7 @@
 
     function applyLightboxTransform() {
       const stage = $("imgLightboxStage");
-      const img = $("imgLightboxImg");
+      const mediaEl = activeLightboxMediaEl();
       const st = imgLightboxState;
       const sw = stage.clientWidth || window.innerWidth;
       const sh = stage.clientHeight || window.innerHeight;
@@ -6411,7 +6850,7 @@
         const margin = 40;
         st.ty = Math.min(margin, Math.max(sh - h - margin, st.ty));
       }
-      img.style.transform = `translate3d(${st.tx}px, ${st.ty}px, 0) scale(${st.scale})`;
+      mediaEl.style.transform = `translate3d(${st.tx}px, ${st.ty}px, 0) scale(${st.scale})`;
       const pct = Math.max(1, Math.round(st.scale * 100));
       $("imgLightboxZoomBtn").textContent = `${pct}%`;
     }
@@ -6465,7 +6904,9 @@
       if (!src) return;
       const st = imgLightboxState;
       st.open = true;
+      st.mediaKind = "image";
       st.src = src;
+      st.dlHref = src;
       st.name = name || "image";
       st.natW = 0;
       st.natH = 0;
@@ -6476,11 +6917,20 @@
       const saveBtn = $("imgLightboxSaveBtn");
       saveBtn.href = src;
       saveBtn.setAttribute("download", st.name);
+      const vid = $("imgLightboxVideo");
+      if (vid) {
+        try { vid.pause(); } catch {}
+        vid.style.display = "none";
+        vid.removeAttribute("src");
+        vid.load();
+      }
+      $("vidLightboxBar")?.classList.remove("show");
       $("imgLightbox").classList.add("open");
       const img = $("imgLightboxImg");
+      img.style.display = "block";
       img.style.visibility = "hidden";
       img.onload = () => {
-        if (!st.open) return;
+        if (!st.open || st.mediaKind !== "image") return;
         st.natW = img.naturalWidth || img.width || 1;
         st.natH = img.naturalHeight || img.height || 1;
         img.style.width = `${st.natW}px`;
@@ -6495,6 +6945,69 @@
       }
     }
 
+    function openVideoLightbox({ src, name, mime = "", dlHref = "", inlineMediaKey = "", swarmDlUrl = "", startTime = 0, autoplay = false } = {}) {
+      if (!src) return;
+      const st = imgLightboxState;
+      st.open = true;
+      st.mediaKind = "video";
+      st.src = src;
+      st.dlHref = dlHref || src;
+      st.name = name || "video";
+      st.natW = 0;
+      st.natH = 0;
+      st.isFit = true;
+      st.drag = null;
+      st.pinch = null;
+      $("imgLightboxTitle").textContent = st.name;
+      const saveBtn = $("imgLightboxSaveBtn");
+      saveBtn.href = st.dlHref;
+      saveBtn.setAttribute("download", st.name);
+      const img = $("imgLightboxImg");
+      if (img) {
+        img.style.display = "none";
+        img.src = "";
+      }
+      $("vidLightboxBar")?.classList.add("show");
+      $("imgLightbox").classList.add("open");
+      const vid = $("imgLightboxVideo");
+      vid.style.display = "block";
+      vid.style.visibility = "hidden";
+      vid.loop = true;
+      vid.playbackRate = Number($("vidLbSpeed")?.value || 1) || 1;
+      vid.dataset.videoName = st.name;
+      vid.dataset.videoMime = mime;
+      vid.dataset.inlineMediaKey = inlineMediaKey;
+      vid.dataset.swarmDlUrl = swarmDlUrl;
+      delete vid.dataset.remuxState;
+      delete vid.dataset.remuxTried;
+      delete vid.dataset.compatWired;
+
+      const onMeta = () => {
+        if (!st.open || st.mediaKind !== "video") return;
+        if (!vid.videoWidth || !vid.videoHeight) return;
+        st.natW = vid.videoWidth;
+        st.natH = vid.videoHeight;
+        vid.style.width = `${st.natW}px`;
+        vid.style.height = `${st.natH}px`;
+        if (startTime > 0 && Number.isFinite(vid.duration) && startTime < vid.duration) {
+          try { vid.currentTime = startTime; } catch {}
+        }
+        fitImageLightbox();
+        vid.style.visibility = "visible";
+        syncVideoLightboxUi();
+        if (autoplay) vid.play().catch(() => {});
+      };
+      vid.onloadedmetadata = onMeta;
+      vid.ontimeupdate = syncVideoLightboxUi;
+      vid.onplay = syncVideoLightboxUi;
+      vid.onpause = syncVideoLightboxUi;
+      vid.onended = syncVideoLightboxUi;
+      vid.src = src;
+      vid.load();
+      wireVideoCompatFallback(vid);
+      syncVideoLightboxUi();
+    }
+
     function closeImageLightbox() {
       if (!imgLightboxState.open) return;
       imgLightboxState.open = false;
@@ -6502,8 +7015,67 @@
       imgLightboxState.pinch = null;
       $("imgLightbox").classList.remove("open");
       $("imgLightboxStage").classList.remove("dragging");
-      $("imgLightboxImg").src = "";
+      $("vidLightboxBar")?.classList.remove("show");
+      const img = $("imgLightboxImg");
+      if (img) img.src = "";
+      const vid = $("imgLightboxVideo");
+      if (vid) {
+        try { vid.pause(); } catch {}
+        vid.onloadedmetadata = null;
+        vid.removeAttribute("src");
+        vid.load();
+        vid.style.display = "none";
+      }
     }
+
+    $("vidLbPlayBtn").onclick = () => {
+      const vid = $("imgLightboxVideo");
+      if (!vid || imgLightboxState.mediaKind !== "video") return;
+      if (vid.paused || vid.ended) vid.play().catch(() => {});
+      else vid.pause();
+    };
+    $("vidLbBackBtn").onclick = () => {
+      const vid = $("imgLightboxVideo");
+      if (!vid || imgLightboxState.mediaKind !== "video") return;
+      vid.pause();
+      vid.currentTime = Math.max(0, (vid.currentTime || 0) - 1 / 30);
+      syncVideoLightboxUi();
+    };
+    $("vidLbFwdBtn").onclick = () => {
+      const vid = $("imgLightboxVideo");
+      if (!vid || imgLightboxState.mediaKind !== "video") return;
+      vid.pause();
+      const dur = Number.isFinite(vid.duration) ? vid.duration : Infinity;
+      vid.currentTime = Math.min(dur, (vid.currentTime || 0) + 1 / 30);
+      syncVideoLightboxUi();
+    };
+    $("vidLbSeek").oninput = (e) => {
+      const vid = $("imgLightboxVideo");
+      if (!vid || imgLightboxState.mediaKind !== "video") return;
+      const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
+      if (dur > 0) {
+        vid.currentTime = (Number(e.target.value) / 1000) * dur;
+        syncVideoLightboxUi();
+      }
+    };
+    $("vidLbSpeed").onchange = (e) => {
+      const vid = $("imgLightboxVideo");
+      if (!vid) return;
+      const r = Number(e.target.value);
+      vid.playbackRate = Number.isFinite(r) && r > 0 ? r : 1;
+    };
+    $("vidLbLoopBtn").onclick = () => {
+      const vid = $("imgLightboxVideo");
+      if (!vid) return;
+      vid.loop = !vid.loop;
+      syncVideoLightboxUi();
+    };
+    $("vidLbMuteBtn").onclick = () => {
+      const vid = $("imgLightboxVideo");
+      if (!vid) return;
+      vid.muted = !vid.muted;
+      syncVideoLightboxUi();
+    };
 
     $("imgLightboxCloseBtn").onclick = closeImageLightbox;
     $("imgLightboxFitBtn").onclick = fitImageLightbox;
@@ -6722,6 +7294,8 @@
           // Omit noopener on same-origin blob: URL so Chromium allows top-level blob navigation
           window.open(blobUrl, "_blank");
         }
+      } else if (src.startsWith("blob:")) {
+        window.open(src, "_blank");
       } else {
         window.open(src, "_blank", "noopener,noreferrer");
       }
@@ -6753,6 +7327,47 @@
           e.preventDefault();
           zoomImageLightboxAt(1);
           return;
+        }
+        if (imgLightboxState.mediaKind === "video") {
+          const vid = $("imgLightboxVideo");
+          if (e.key === " ") {
+            e.preventDefault();
+            $("vidLbPlayBtn").click();
+            return;
+          }
+          if (e.key === "," || e.key === "<") {
+            e.preventDefault();
+            $("vidLbBackBtn").click();
+            return;
+          }
+          if (e.key === "." || e.key === ">") {
+            e.preventDefault();
+            $("vidLbFwdBtn").click();
+            return;
+          }
+          if (e.key === "ArrowLeft" && vid) {
+            e.preventDefault();
+            vid.currentTime = Math.max(0, (vid.currentTime || 0) - 1);
+            syncVideoLightboxUi();
+            return;
+          }
+          if (e.key === "ArrowRight" && vid) {
+            e.preventDefault();
+            const dur = Number.isFinite(vid.duration) ? vid.duration : Infinity;
+            vid.currentTime = Math.min(dur, (vid.currentTime || 0) + 1);
+            syncVideoLightboxUi();
+            return;
+          }
+          if (e.key.toLowerCase() === "l") {
+            e.preventDefault();
+            $("vidLbLoopBtn").click();
+            return;
+          }
+          if (e.key.toLowerCase() === "m") {
+            e.preventDefault();
+            $("vidLbMuteBtn").click();
+            return;
+          }
         }
       }
       if (e.key === "Escape" && mdModalState.open) {

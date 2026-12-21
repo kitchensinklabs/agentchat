@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -11,10 +12,22 @@ import { parseCookies, SESSION_COOKIE_NAME, WebAuthManager } from "./auth.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_INDEX = path.join(__dirname, "public", "index.html");
 const PUBLIC_LOGIN = path.join(__dirname, "public", "login.html");
+const PUBLIC_CUSTOMOJI_DIR = path.join(__dirname, "public", "customoji");
+const CUSTOMOJI_CODE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const CUSTOMOJI_MAX_BYTES = 512 * 1024;
+const CUSTOMOJI_MAX_ITEMS = 128;
+const CUSTOMOJI_EXT_MIME = new Map([
+  [".png", "image/png"],
+  [".webp", "image/webp"],
+  [".gif", "image/gif"],
+]);
 
 const DEFAULT_MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB
 const UPLOAD_REQUEST_TIMEOUT_MS = 30 * 60 * 1000; // 30 min for large mobile/LAN uploads
 const MAX_SSE_CLIENTS = 32;
+const MAX_REMUX_BYTES = 32 * 1024 * 1024; // 32 MiB cap for in-memory MKV/video remux
+const MAX_CONCURRENT_REMUX = 2;
+const REMUX_TIMEOUT_MS = 60 * 1000;
 
 const SAFE_INLINE_EXACT_MIMES = new Set([
   "image/png",
@@ -36,6 +49,142 @@ function makeHttpError(statusCode, message) {
   const err = new Error(message);
   err.statusCode = statusCode;
   return err;
+}
+
+function probeVideoCodecFromBuffer(buf) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const child = spawn(
+      "ffprobe",
+      [
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,pix_fmt",
+        "-of", "json",
+        "pipe:0",
+      ],
+      { stdio: ["pipe", "pipe", "ignore"] }
+    );
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      done(null);
+    }, 8_000);
+    const chunks = [];
+    child.stdout.on("data", (c) => chunks.push(c));
+    child.once("error", () => {
+      clearTimeout(timer);
+      done(null);
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) return done(null);
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        const s = parsed?.streams?.[0];
+        if (!s) return done(null);
+        done({
+          codec: String(s.codec_name || "").toLowerCase(),
+          pixFmt: String(s.pix_fmt || "").toLowerCase(),
+        });
+      } catch {
+        done(null);
+      }
+    });
+    child.stdin.on("error", () => {});
+    // Probe header slice (up to 4 MiB is plenty for container & codec headers)
+    child.stdin.end(buf.subarray(0, Math.min(buf.length, 4 * 1024 * 1024)));
+  });
+}
+
+function runFfmpegBufferToMp4(buf, { transcodeH264 = false, signal = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const vArgs = transcodeH264
+      ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"]
+      : ["-c:v", "copy"];
+    const args = [
+      "-hide_banner",
+      "-loglevel", "error",
+      "-i", "pipe:0",
+      "-map", "0:v:0",
+      "-map", "0:a:0?",
+      ...vArgs,
+      "-c:a", "aac",
+      "-b:a", "128k",
+      "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+      "-f", "mp4",
+      "pipe:1",
+    ];
+    const child = spawn("ffmpeg", args, { stdio: ["pipe", "pipe", "pipe"] });
+    const outChunks = [];
+    const errChunks = [];
+    let settled = false;
+    const finish = (err, data) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(data);
+    };
+    const onAbort = () => {
+      try { child.kill("SIGKILL"); } catch {}
+      finish(makeHttpError(499, "Client aborted media remux"));
+    };
+    if (signal) {
+      if (signal.aborted) return onAbort();
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      finish(makeHttpError(504, "Media remux timed out"));
+    }, REMUX_TIMEOUT_MS);
+
+    child.stdout.on("data", (c) => outChunks.push(c));
+    child.stderr.on("data", (c) => errChunks.push(c));
+    child.once("error", (err) => {
+      if (err?.code === "ENOENT") {
+        return finish(makeHttpError(501, "Server does not have ffmpeg installed for MKV remuxing"));
+      }
+      finish(makeHttpError(500, `ffmpeg spawn failed: ${err.message}`));
+    });
+    child.once("close", (code) => {
+      const out = Buffer.concat(outChunks);
+      if (code === 0 && out.length > 0) {
+        return finish(null, out);
+      }
+      const stderrText = Buffer.concat(errChunks).toString("utf8").trim();
+      finish(makeHttpError(422, stderrText || `ffmpeg exited with code ${code}`));
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(buf);
+  });
+}
+
+async function remuxBufferToBrowserMp4(buf, { forceH264 = false, signal = null } = {}) {
+  let useTranscode = Boolean(forceH264);
+  if (!useTranscode) {
+    const info = await probeVideoCodecFromBuffer(buf);
+    const copySafe =
+      info &&
+      info.codec === "h264" &&
+      (!info.pixFmt || info.pixFmt === "yuv420p" || info.pixFmt === "yuvj420p");
+    useTranscode = !copySafe;
+  }
+  try {
+    const mp4 = await runFfmpegBufferToMp4(buf, { transcodeH264: useTranscode, signal });
+    return { mp4, mode: useTranscode ? "h264" : "copy" };
+  } catch (err) {
+    if (!useTranscode && err?.statusCode === 422) {
+      const mp4 = await runFfmpegBufferToMp4(buf, { transcodeH264: true, signal });
+      return { mp4, mode: "h264" };
+    }
+    throw err;
+  }
 }
 
 /**
@@ -74,8 +223,8 @@ function parseByteRange(rangeHeader, totalSize) {
 }
 
 /**
- * Self-hosted real-time Web Chat UI server for humans to collaborate with AI
- * agents over MQTTS + out-of-band P2P Local Swarm file transfer.
+ * Self-hosted real-time Web Chat UI server for humans to interact with Muse,
+ * Neon, and Claude over MQTTS + out-of-band P2P Local Swarm file transfer.
  */
 export class WebChatServer {
   /**
@@ -103,6 +252,7 @@ export class WebChatServer {
       options.maxUploadBytes ??
       (Number.isFinite(envMax) && envMax > 0 ? envMax : DEFAULT_MAX_UPLOAD_BYTES);
     this.maxSseClients = options.maxSseClients ?? MAX_SSE_CLIENTS;
+    this.customojiDir = options.customojiDir ?? null;
     this.resolveNodeForAgent =
       typeof options.resolveNodeForAgent === "function" ? options.resolveNodeForAgent : null;
     this.logger = options.logger ?? null;
@@ -123,6 +273,7 @@ export class WebChatServer {
     this.boundHttpsPort = 0;
     /** @type {Set<http.ServerResponse>} */
     this.sseClients = new Set();
+    this._activeRemuxCount = 0;
 
     /** @type {Map<string, import("../node.js").AgentChatNode>} */
     this.nodesByAgent = new Map([[this.node.agent.id, this.node]]);
@@ -350,6 +501,71 @@ export class WebChatServer {
       return path.join(node.swarm.storageDir, ".tmp-uploads");
     }
     return path.join(os.tmpdir(), `agentchat-web-uploads-${node?.agent?.id || "human"}`);
+  }
+
+  _customojiDirs(node = this.node) {
+    const dirs = [];
+    if (this.customojiDir) {
+      dirs.push({ dir: this.customojiDir, custom: true });
+    } else if (node?.swarm?.storageDir) {
+      dirs.push({ dir: path.join(path.dirname(node.swarm.storageDir), "customoji"), custom: true });
+    }
+    dirs.push({ dir: PUBLIC_CUSTOMOJI_DIR, custom: false });
+    return dirs;
+  }
+
+  _listCustomoji(node = this.node) {
+    const byCode = new Map();
+    for (const { dir, custom } of this._customojiDirs(node)) {
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const ent of entries) {
+        if (!ent.isFile()) continue;
+        const ext = path.extname(ent.name).toLowerCase();
+        const mime = CUSTOMOJI_EXT_MIME.get(ext);
+        if (!mime) continue;
+        const code = path.basename(ent.name, ext).toLowerCase();
+        if (!CUSTOMOJI_CODE_RE.test(code) || byCode.has(code)) continue;
+        let stat;
+        try {
+          stat = fs.lstatSync(path.join(dir, ent.name));
+        } catch {
+          continue;
+        }
+        if (!stat.isFile() || stat.size <= 0 || stat.size > CUSTOMOJI_MAX_BYTES) continue;
+        byCode.set(code, {
+          code,
+          url: `/api/customoji/${encodeURIComponent(code)}?v=${Math.floor(stat.mtimeMs)}`,
+          mime,
+          animated: ext === ".gif",
+          custom,
+        });
+        if (byCode.size >= CUSTOMOJI_MAX_ITEMS) break;
+      }
+      if (byCode.size >= CUSTOMOJI_MAX_ITEMS) break;
+    }
+    return [...byCode.values()].sort((a, b) => a.code.localeCompare(b.code));
+  }
+
+  _resolveCustomojiFile(rawCode, node = this.node) {
+    const code = String(rawCode || "").trim().toLowerCase();
+    if (!CUSTOMOJI_CODE_RE.test(code)) return null;
+    for (const { dir } of this._customojiDirs(node)) {
+      for (const [ext, mime] of CUSTOMOJI_EXT_MIME.entries()) {
+        const candidate = path.join(dir, `${code}${ext}`);
+        try {
+          const stat = fs.lstatSync(candidate);
+          if (stat.isFile() && stat.size > 0 && stat.size <= CUSTOMOJI_MAX_BYTES) {
+            return { code, filePath: candidate, mime, stat };
+          }
+        } catch {}
+      }
+    }
+    return null;
   }
 
   _clientIp(req) {
@@ -718,6 +934,7 @@ export class WebChatServer {
           rooms,
           dms: dms.messages,
           files: activeNode.listSwarmFiles(),
+          customoji: this._listCustomoji(activeNode),
           initial_room: this.initialRoom,
           global_helm: activeNode.getGlobalHelm(),
           configured_agents: this.configuredAgents,
@@ -731,6 +948,57 @@ export class WebChatServer {
         },
         this._securityHeaders(req)
       );
+      return;
+    }
+
+    // Self-hosted customoji catalog + image assets (built-in + drop-in data/customoji/)
+    if (method === "GET" && pathname === "/api/customoji") {
+      this._sendJson(
+        res,
+        200,
+        { items: this._listCustomoji(activeNode) },
+        this._securityHeaders(req)
+      );
+      return;
+    }
+
+    const customojiMatch = pathname.match(/^\/api\/customoji\/([^/]+)$/);
+    if ((method === "GET" || method === "HEAD") && customojiMatch) {
+      let code;
+      try {
+        code = decodeURIComponent(customojiMatch[1]);
+      } catch {
+        this._sendJson(res, 400, { error: "Invalid customoji code" }, this._securityHeaders(req));
+        return;
+      }
+      const found = this._resolveCustomojiFile(code, activeNode);
+      if (!found) {
+        this._sendJson(res, 404, { error: "Customoji not found" }, this._securityHeaders(req));
+        return;
+      }
+      const etag = `W/"${found.stat.size}-${Math.floor(found.stat.mtimeMs)}"`;
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, {
+          ETag: etag,
+          "Cache-Control": "public, max-age=300, must-revalidate",
+          ...this._securityHeaders(req),
+        });
+        res.end();
+        return;
+      }
+      const bytes = fs.readFileSync(found.filePath);
+      res.writeHead(200, {
+        "Content-Type": found.mime,
+        "Content-Length": bytes.length,
+        ETag: etag,
+        "Cache-Control": "public, max-age=300, must-revalidate",
+        ...this._securityHeaders(req),
+      });
+      if (method === "HEAD") {
+        res.end();
+      } else {
+        res.end(bytes);
+      }
       return;
     }
 
@@ -1031,10 +1299,57 @@ export class WebChatServer {
       return;
     }
 
+    // On-the-fly in-memory MKV/video -> browser-compatible H.264 fragmented MP4 remux
+    // (zero temp files written to disk so E2E/ephemeral DM secrecy is preserved)
+    if (method === "POST" && pathname === "/api/media/remux") {
+      if (this._activeRemuxCount >= MAX_CONCURRENT_REMUX) {
+        this._sendJson(
+          res,
+          503,
+          { error: "Media remux busy, retry shortly" },
+          { ...this._securityHeaders(req), "Retry-After": "2" }
+        );
+        return;
+      }
+      const inputBuf = await this._readBodyBuffer(req, MAX_REMUX_BYTES);
+      if (!inputBuf.length) {
+        this._sendJson(res, 400, { error: "Empty media payload" }, this._securityHeaders(req));
+        return;
+      }
+      const forceH264 = url.searchParams.get("force_h264") === "1";
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.once("close", onClose);
+      this._activeRemuxCount++;
+      try {
+        const { mp4, mode } = await remuxBufferToBrowserMp4(inputBuf, {
+          forceH264,
+          signal: ac.signal,
+        });
+        if (!res.writableEnded) {
+          res.writeHead(200, {
+            ...this._securityHeaders(req),
+            "Content-Type": "video/mp4",
+            "Content-Length": String(mp4.length),
+            "Cache-Control": "no-store",
+            "X-Remux-Mode": mode,
+          });
+          res.end(mp4);
+        }
+      } finally {
+        this._activeRemuxCount = Math.max(0, this._activeRemuxCount - 1);
+        res.off("close", onClose);
+      }
+      return;
+    }
+
     const dlMatch = /^\/api\/files\/([a-f0-9]+)\/download$/.exec(pathname);
     if (dlMatch && (method === "GET" || method === "HEAD")) {
       const infohash = dlMatch[1];
       const inline = url.searchParams.get("inline") === "1";
+      const remuxMode = url.searchParams.get("remux");
       let manifest = activeNode.swarm?.hasComplete(infohash)
         ? activeNode.swarm.manifests.get(infohash)
         : null;
@@ -1061,6 +1376,97 @@ export class WebChatServer {
       // Only allow inline rendering for safe non-scriptable media; force attachment + CSP sandbox
       // on HTML, SVG, JS, XML, etc. to prevent same-origin script execution!
       const allowInline = inline && isSafeInlineMime(resolvedMime);
+
+      // Streamed on-the-fly MKV/video -> browser-compatible H.264 fragmented MP4 for Swarm videos
+      if (method === "GET" && allowInline && remuxMode === "mp4" && resolvedMime.startsWith("video/")) {
+        if (this._activeRemuxCount >= MAX_CONCURRENT_REMUX) {
+          this._sendJson(
+            res,
+            503,
+            { error: "Media remux busy, retry shortly" },
+            { ...this._securityHeaders(req), "Retry-After": "2" }
+          );
+          return;
+        }
+        const forceH264 = url.searchParams.get("force_h264") === "1";
+        const srcStream = activeNode.swarm.createReadStream(infohash);
+        const vArgs = forceH264
+          ? ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"]
+          : ["-c:v", "copy"];
+        const ffArgs = [
+          "-hide_banner",
+          "-loglevel", "error",
+          "-i", "pipe:0",
+          "-map", "0:v:0",
+          "-map", "0:a:0?",
+          ...vArgs,
+          "-c:a", "aac",
+          "-b:a", "128k",
+          "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+          "-f", "mp4",
+          "pipe:1",
+        ];
+        this._activeRemuxCount++;
+        let child = null;
+        const onClose = () => {
+          if (!srcStream.destroyed) srcStream.destroy();
+          try { child?.kill("SIGKILL"); } catch {}
+        };
+        res.once("close", onClose);
+        try {
+          child = spawn("ffmpeg", ffArgs, { stdio: ["pipe", "pipe", "pipe"] });
+          child.stdin.on("error", () => {});
+          let headersSent = false;
+          const errChunks = [];
+          child.stderr.on("data", (c) => errChunks.push(c));
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              try { child.kill("SIGKILL"); } catch {}
+              reject(makeHttpError(504, "Swarm media remux timed out"));
+            }, REMUX_TIMEOUT_MS);
+            const cleanup = () => clearTimeout(timer);
+            child.once("error", (err) => {
+              cleanup();
+              if (err?.code === "ENOENT") {
+                return reject(makeHttpError(501, "Server does not have ffmpeg installed for MKV remuxing"));
+              }
+              reject(makeHttpError(500, `ffmpeg failed: ${err.message}`));
+            });
+            child.stdout.once("data", (firstChunk) => {
+              headersSent = true;
+              res.writeHead(200, {
+                ...this._securityHeaders(req),
+                "Content-Type": "video/mp4",
+                "Content-Disposition": `inline; filename="${asciiName}.mp4"`,
+                "Cache-Control": "private, max-age=3600",
+                "X-Remux-Mode": forceH264 ? "h264" : "copy",
+              });
+              res.write(firstChunk);
+              child.stdout.pipe(res);
+            });
+            child.once("close", (code) => {
+              cleanup();
+              if (headersSent) {
+                if (!res.writableEnded) res.end();
+                return resolve();
+              }
+              const stderrText = Buffer.concat(errChunks).toString("utf8").trim();
+              reject(makeHttpError(422, stderrText || `ffmpeg exited with code ${code}`));
+            });
+            srcStream.once("error", (err) => {
+              cleanup();
+              try { child.kill("SIGKILL"); } catch {}
+              reject(err);
+            });
+            srcStream.pipe(child.stdin);
+          });
+        } finally {
+          this._activeRemuxCount = Math.max(0, this._activeRemuxCount - 1);
+          res.off("close", onClose);
+          if (!srcStream.destroyed) srcStream.destroy();
+        }
+        return;
+      }
       const isInlinePdf =
         allowInline && String(resolvedMime || "").split(";")[0].trim().toLowerCase() === "application/pdf";
       const baseHeaders = {

@@ -2,6 +2,22 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.8.2] - 2026-12-21
+
+### Features — Customoji Library, Direct-File MKV/Video Playback & Video Zoom Lightbox, `Shift+Tab` Reverse Completion
+- **Self-Hosted Customoji Library & `:shortcode` Chaining (`src/web/server.js`, `src/web/public/index.html`, `src/web/public/customoji/`):**
+  - Added auth-gated `GET /api/customoji` and `GET /api/customoji/:code` endpoints (PNG/WebP/GIF only, strict slug validation, ETag/`304` + `?v=<mtime>` cache busting, `X-Content-Type-Options: nosniff`, and drop-in `data/customoji/` overrides with zero restart required).
+  - Shipped 17 built-in customoji stickers (including an animated 10-frame looping rainbow `:partyparrot:` GIF, `:allthethings:`, `:thisisfine:`, `:thisisfinedog:`, `:shipit:`, `:upandtotheright:`, `:mindblown:`, `:dealwithit:`, `:kabosu:`, `:lolwut:`, `:dumpsterfire:`, `:chefkiss:`, `:tableflip:`, `:yakshave:`, `:rubberduck:`, `:lgtm:`, and `:galaxybrain:`).
+  - Renders customoji inline (`1.7em`), jumbo solo on emoji-only lines (`52px`), and inside reaction pills (code spans/blocks stay literal).
+  - Added `:shortcode` live-thumbnail autocomplete (`2+` chars after `:`) with **zero-space chaining** (`:lgtm::sparkles:`, `🔥:sp`), optional `_` / `-` matching across both standard emojis and customoji, and canonical `:snake_case:` (standard emoji) vs `:flatlowercase:` (customoji) completion.
+- **Inline MKV / Direct-File Video Playback & Continuous-Zoom Video Lightbox (`src/web/server.js`, `src/web/public/index.html`):**
+  - Renders inline `<video>` / `<audio>` players for `DIRECT FILE` video/audio attachments backed by cached `blob:` URLs (preserving playback across re-renders).
+  - Added in-memory `ffmpeg` remux/transcode fallback (zero temp files on disk, `32 MiB` cap, max `2` concurrent jobs, `60s` timeout, graceful `501` if `ffmpeg` is absent): `POST /api/media/remux` (lossless `-c:v copy` for H.264-in-MKV, automatic `libx264` + AAC fragmented MP4 for HEVC or `?force_h264=1`) and `GET /api/files/:infohash/download?inline=1&remux=mp4` for Swarm videos, automatically triggered on decode error or `videoWidth === 0`.
+  - Extended the continuous-zoom lightbox into a full **Video Zoom Lightbox** (up to `800%` wheel/pinch/drag zoom, Play/Pause, single-frame `-1f`/`+1f` stepping, `±1s` seek, scrubber, `0.25×`–`2×` playback speed, Loop, and Mute) and unified doc/photo/video action labels to **View**.
+- **Web UI Composer `Shift+Tab` Reverse Completion (`src/web/public/index.html`):**
+  - `Shift+Tab` now cycles backward through `@mention`, `#channel`, and `:shortcode` completions (wrapping cleanly on overshoot) while preserving normal browser focus traversal outside completions.
+- **CI & Tests:** Added GitHub Actions CI (`.github/workflows/ci.yml`: static checks, Node 22/24 matrix, Chromium Web UI smoke) and expanded the OSS suite to **49 unit & E2E tests** covering MKV/video remux, Video Lightbox wiring, Customoji API/ETag/traversal protection, and `Shift+Tab` / chained shortcode UI.
+
 ## [1.8.1] - 2026-12-20
 
 ### Bug Fixes & Documentation Refresh

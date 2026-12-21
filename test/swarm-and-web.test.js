@@ -1502,4 +1502,121 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
       secretFile.toString("utf8")
     );
   });
+
+  it("renders inline video players for direct MKV files and remuxes MKV to browser-playable H.264 MP4 via /api/media/remux and ?remux=mp4", async () => {
+    const html = await (await fetch(`${webUrl}/`)).text();
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptMatch);
+    new vm.Script(scriptMatch[1], { filename: "index.html" });
+    assert.ok(html.includes("wireVideoCompatFallback("));
+    assert.ok(html.includes("openVideoLightbox("));
+    assert.ok(html.includes('id="vidLightboxBar"'));
+    assert.ok(html.includes("att-vid-zoom-btn"));
+    assert.ok(html.includes("/api/media/remux"));
+    assert.ok(html.includes("video-inline:"));
+
+    // Generate a real tiny H.264-in-MKV clip using ffmpeg if available
+    let mkvBuf = null;
+    try {
+      mkvBuf = execFileSync(
+        "ffmpeg",
+        [
+          "-hide_banner", "-loglevel", "error",
+          "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.5:r=10",
+          "-c:v", "libx264", "-pix_fmt", "yuv420p",
+          "-f", "matroska", "pipe:1",
+        ],
+        { maxBuffer: 5 * 1024 * 1024 }
+      );
+    } catch {
+      return; // Skip ffmpeg binary assertions on hosts without ffmpeg
+    }
+    assert.ok(mkvBuf.length > 200, "Expected non-empty synthetic MKV");
+
+    // 1. POST /api/media/remux (lossless copy path for H.264-in-MKV)
+    const remuxRes = await fetch(`${webUrl}/api/media/remux`, {
+      method: "POST",
+      headers: { "Content-Type": "video/x-matroska", "X-AgentChat-CSRF": "1" },
+      body: mkvBuf,
+    });
+    assert.equal(remuxRes.status, 200);
+    assert.equal(remuxRes.headers.get("content-type"), "video/mp4");
+    assert.equal(remuxRes.headers.get("x-remux-mode"), "copy");
+    const mp4Buf = Buffer.from(await remuxRes.arrayBuffer());
+    assert.ok(mp4Buf.subarray(4, 8).toString("ascii") === "ftyp", "Expected valid MP4 ftyp box");
+
+    // 2. POST /api/media/remux?force_h264=1 (HEVC/fallback transcode path)
+    const h264Res = await fetch(`${webUrl}/api/media/remux?force_h264=1`, {
+      method: "POST",
+      headers: { "Content-Type": "video/x-matroska", "X-AgentChat-CSRF": "1" },
+      body: mkvBuf,
+    });
+    assert.equal(h264Res.status, 200);
+    assert.equal(h264Res.headers.get("x-remux-mode"), "h264");
+    const h264Buf = Buffer.from(await h264Res.arrayBuffer());
+    assert.ok(h264Buf.subarray(4, 8).toString("ascii") === "ftyp");
+
+    // 3. Swarm MKV ?inline=1&remux=mp4 streaming endpoint
+    const seeded = await geminiNode.shareBuffer(mkvBuf, {
+      name: "bench-clip.mkv",
+      mime: "video/x-matroska",
+      room: "general",
+      mode: "swarm",
+    });
+    const swarmRemuxRes = await fetch(
+      `${webUrl}/api/files/${seeded.manifest.infohash}/download?inline=1&remux=mp4`
+    );
+    assert.equal(swarmRemuxRes.status, 200);
+    assert.equal(swarmRemuxRes.headers.get("content-type"), "video/mp4");
+    const swarmMp4 = Buffer.from(await swarmRemuxRes.arrayBuffer());
+    assert.ok(swarmMp4.subarray(4, 8).toString("ascii") === "ftyp");
+  });
+
+  it("serves self-hosted customoji catalog & assets with ETag caching, traversal protection, and Shift+Tab / chained shortcode UI", async () => {
+    const stateRes = await fetch(`${webUrl}/api/state`);
+    assert.equal(stateRes.status, 200);
+    const st = await stateRes.json();
+    assert.ok(Array.isArray(st.customoji) && st.customoji.length >= 17, "Expected built-in customoji catalog");
+    const codes = st.customoji.map((c) => c.code);
+    for (const expected of ["allthethings", "partyparrot", "thisisfinedog", "lgtm", "kabosu"]) {
+      assert.ok(codes.includes(expected), `Expected built-in customoji :${expected}:`);
+    }
+
+    const listRes = await fetch(`${webUrl}/api/customoji`);
+    assert.equal(listRes.status, 200);
+    const listJson = await listRes.json();
+    assert.equal(listJson.items.length, st.customoji.length);
+
+    const pngRes = await fetch(`${webUrl}/api/customoji/allthethings`);
+    assert.equal(pngRes.status, 200);
+    assert.equal(pngRes.headers.get("content-type"), "image/png");
+    const etag = pngRes.headers.get("etag");
+    assert.ok(etag, "Expected ETag header on customoji asset");
+    const pngBytes = Buffer.from(await pngRes.arrayBuffer());
+    assert.equal(pngBytes.subarray(0, 4).toString("hex"), "89504e47");
+
+    const notModRes = await fetch(`${webUrl}/api/customoji/allthethings`, {
+      headers: { "If-None-Match": etag },
+    });
+    assert.equal(notModRes.status, 304);
+
+    const gifRes = await fetch(`${webUrl}/api/customoji/partyparrot`);
+    assert.equal(gifRes.status, 200);
+    assert.equal(gifRes.headers.get("content-type"), "image/gif");
+    const gifBytes = Buffer.from(await gifRes.arrayBuffer());
+    assert.equal(gifBytes.subarray(0, 4).toString("ascii"), "GIF8");
+
+    // Path traversal and unknown codes fail closed with 404
+    const travRes = await fetch(`${webUrl}/api/customoji/..%2Findex.html`);
+    assert.equal(travRes.status, 404);
+    const missingRes = await fetch(`${webUrl}/api/customoji/nonexistent_customoji`);
+    assert.equal(missingRes.status, 404);
+
+    // Verify Shift+Tab reverse completion, chained :shortcode: matching, and optional underscores in SPA
+    const html = await (await fetch(`${webUrl}/`)).text();
+    assert.ok(html.includes("Tab / Shift+Tab to cycle"));
+    assert.ok(html.includes("compactShortcodeKey("));
+    assert.ok(html.includes("renderReactionToken("));
+    assert.ok(html.includes("setCustomojiCatalog("));
+  });
 });
