@@ -702,6 +702,19 @@ export class WebChatServer {
         200,
         {
           whoami: activeNode.getWhoAmI(),
+          e2e_peers: Object.fromEntries(
+            [...activeNode.globalAgents.entries()]
+              .filter(([, a]) => a && (a.e2e_pubkey || a.e2e_key_fp))
+              .map(([id, a]) => [
+                id,
+                {
+                  agent: id,
+                  e2e_key_fp: a.e2e_key_fp || null,
+                  e2e_external: Boolean(a.e2e_external),
+                  has_pubkey: Boolean(a.e2e_pubkey),
+                },
+              ])
+          ),
           rooms,
           dms: dms.messages,
           files: activeNode.listSwarmFiles(),
@@ -913,11 +926,22 @@ export class WebChatServer {
       const dmOpts = {
         reply_to: body.reply_to || null,
         attachments: body.attachments || [],
+        e2e: Boolean(body.e2e),
+        encrypt_to_self: body.encrypt_to_self !== false,
+        ephemeral: Boolean(body.ephemeral),
+        burn_after_read: Boolean(body.burn_after_read),
+        ...(body.ttl_seconds !== undefined && body.ttl_seconds !== null && body.ttl_seconds !== ""
+          ? { ttl_seconds: Number(body.ttl_seconds) }
+          : {}),
       };
       const result =
         Array.isArray(body.targets) && body.targets.length > 0
           ? await activeNode.sendDirectMessages(body.targets, body.content || "", dmOpts)
           : await activeNode.sendDirectMessage(target, body.content || "", dmOpts);
+      if (result?.dm?.e2e && result.dm.sender_e2e_envelope && !result.dm.burn_after_read) {
+        const [enriched] = activeNode._enrichInlineFiles([activeNode._decryptDmIfPossible(result.dm, true)]);
+        result.dm = enriched;
+      }
       this._sendJson(res, 200, result);
       return;
     }
@@ -951,6 +975,18 @@ export class WebChatServer {
       const mime = String(req.headers["content-type"] || "application/octet-stream")
         .split(";")[0]
         .trim();
+      const parseBoolHeader = (v) => v === "1" || v === "true";
+      const isPrivateDmUpload = !room && Boolean(target || targets);
+      const e2e = isPrivateDmUpload && parseBoolHeader(String(req.headers["x-e2e"] || "").toLowerCase());
+      const rawEncryptToSelf = String(req.headers["x-encrypt-to-self"] ?? "").toLowerCase();
+      const encryptToSelf = rawEncryptToSelf !== "0" && rawEncryptToSelf !== "false";
+      const ephemeral = isPrivateDmUpload && parseBoolHeader(String(req.headers["x-ephemeral"] || "").toLowerCase());
+      const burnAfterRead = isPrivateDmUpload && parseBoolHeader(String(req.headers["x-burn-after-read"] || "").toLowerCase());
+      const rawTtl = req.headers["x-ttl-seconds"];
+      const ttlSeconds =
+        isPrivateDmUpload && rawTtl !== undefined && String(rawTtl).trim() !== ""
+          ? Number(rawTtl)
+          : null;
 
       const { tmpPath } = await this._streamBodyToTempFile(req, this.maxUploadBytes, activeNode);
       try {
@@ -961,6 +997,11 @@ export class WebChatServer {
           target,
           targets,
           mode,
+          e2e,
+          encrypt_to_self: encryptToSelf,
+          ephemeral,
+          burn_after_read: burnAfterRead,
+          ttl_seconds: ttlSeconds,
           message: caption,
         });
         // Web UI sender needs full inline attachment data (shareBuffer strips data_base64 for MCP receipts)

@@ -48,6 +48,7 @@ const dataDir = path.resolve(flags["data-dir"] || DEFAULT_DATA_DIR);
 const roomsDir = path.join(dataDir, "rooms");
 const dmsDir = path.join(dataDir, "dms");
 const dmFile = path.join(dmsDir, `${agentId}.jsonl`);
+const ephemeralWakeFile = path.join(dmsDir, `.${agentId}.ephemeral-wake`);
 const cursorsDir = path.join(dataDir, "cursors");
 const cursorFile = path.join(cursorsDir, `${agentId}.json`);
 const allRooms = Boolean(flags["all-rooms"]);
@@ -410,6 +411,24 @@ function checkNow() {
         updated = true;
       }
     }
+  }
+
+  if (includeDms && fs.existsSync(ephemeralWakeFile)) {
+    try {
+      const raw = fs.readFileSync(ephemeralWakeFile, "utf8").trim();
+      if (raw) {
+        const wake = JSON.parse(raw);
+        const ephKey = `__ephemeral_dm:${agentId}`;
+        const prevEph = cursors[ephKey] || "";
+        if (wake?.id && (!prevEph || wake.id > prevEph)) {
+          cursors[ephKey] = wake.id;
+          updated = true;
+          if (wake.sender !== agentId) {
+            fresh.push(wake);
+          }
+        }
+      }
+    } catch {}
   }
 
   if (updated) {

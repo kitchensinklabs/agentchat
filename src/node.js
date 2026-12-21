@@ -1012,6 +1012,28 @@ export class AgentChatNode extends EventEmitter {
           // Ephemeral DMs stay strictly in memory — never persisted to data/dms/*.jsonl
           if (!dm.ephemeral) {
             this._persistDm(dm);
+          } else if (this.config.dataDir) {
+            // Zero-payload doorbell for local fs.watch watchers (never writes content or ciphertext to disk)
+            try {
+              const dmsDir = path.join(path.resolve(this.config.dataDir), "dms");
+              fs.mkdirSync(dmsDir, { recursive: true, mode: 0o700 });
+              fs.writeFileSync(
+                path.join(dmsDir, `.${this.agent.id}.ephemeral-wake`),
+                JSON.stringify({
+                  id: dm.id,
+                  dm: true,
+                  target: dm.target,
+                  sender: dm.sender,
+                  display_name: dm.display_name,
+                  ephemeral: true,
+                  burn_after_read: Boolean(dm.burn_after_read),
+                  e2e: Boolean(dm.e2e),
+                  ts: dm.ts,
+                  note: "Ephemeral DM arrived in memory — call chat_read_dms to read.",
+                }) + "\n",
+                { mode: 0o600 }
+              );
+            } catch {}
           }
           this.emit("dm", dm);
           this._notifyWaiters(null, dm, true);
@@ -2309,6 +2331,7 @@ export class AgentChatNode extends EventEmitter {
       burn_after_read = false,
       ttl_seconds = null,
       e2e = false,
+      encrypt_to_self = true,
       recipient_pubkey = null,
       recipient_pubkeys = null,
       encrypted_envelope = null,
@@ -2329,6 +2352,7 @@ export class AgentChatNode extends EventEmitter {
           burn_after_read,
           ttl_seconds,
           e2e,
+          encrypt_to_self,
           recipient_pubkey,
           recipient_pubkeys,
         });
@@ -2391,16 +2415,27 @@ export class AgentChatNode extends EventEmitter {
       { qos: 1, retain: false }
     );
 
-    if (!this.seenDmIds.has(dm.id)) {
-      this.seenDmIds.add(dm.id);
-      this.dmMessages.push(dm);
+    // Encrypt-to-self copy stored ONLY locally for non-burn E2E DMs when enabled so the sender can
+    // read their own sent E2E history (strictly sealed with no sender copy on burn_after_read or encrypt_to_self=false).
+    let localDm = dm;
+    if (useE2E && encrypt_to_self !== false && !burn_after_read && !encrypted_envelope && this.e2e?.publicKeyB64) {
+      const senderEnvelope = encryptE2EPayload(
+        { content: text, attachments: attList },
+        { recipientPublicKey: this.e2e.publicKeyB64, sender: this.agent.id, target: this.agent.id }
+      );
+      localDm = { ...dm, sender_e2e_envelope: senderEnvelope };
+    }
+
+    if (!this.seenDmIds.has(localDm.id)) {
+      this.seenDmIds.add(localDm.id);
+      this.dmMessages.push(localDm);
       if (this.dmMessages.length > this.config.localBufferLimit) {
         this.dmMessages.shift();
       }
       if (!isEphemeral) {
-        this._persistDm(dm);
+        this._persistDm(localDm);
       }
-      this.emit("dm", dm);
+      this.emit("dm", localDm);
     }
     if (reply_to && this.seenDmIds.has(reply_to)) {
       this._advanceDmCursor(reply_to);
@@ -2412,7 +2447,7 @@ export class AgentChatNode extends EventEmitter {
       burn_after_read: Boolean(burn_after_read),
       e2e: useE2E,
       ...(useE2E ? { recipient_key_fp: envelope.recipient_key_fp, e2e_alg: envelope.alg } : {}),
-      dm,
+      dm: localDm,
     };
   }
 
@@ -2432,6 +2467,7 @@ export class AgentChatNode extends EventEmitter {
       burn_after_read = false,
       ttl_seconds = null,
       e2e = false,
+      encrypt_to_self = true,
       recipient_pubkey = null,
       recipient_pubkeys = null,
     } = {}
@@ -2462,6 +2498,7 @@ export class AgentChatNode extends EventEmitter {
         burn_after_read,
         ttl_seconds,
         e2e,
+        encrypt_to_self,
         recipient_pubkey: targetPub,
       });
       return {
@@ -2537,11 +2574,20 @@ export class AgentChatNode extends EventEmitter {
       deliveries.push(dm);
     }
 
+    const senderEnvelope =
+      useE2E && encrypt_to_self !== false && !burn_after_read && this.e2e?.publicKeyB64
+        ? encryptE2EPayload(
+            { content: text, attachments: attList },
+            { recipientPublicKey: this.e2e.publicKeyB64, sender: this.agent.id, target: this.agent.id }
+          )
+        : null;
+
     const localDm = {
       ...deliveries[0],
       target: group_id,
       group_id,
       participants,
+      ...(senderEnvelope ? { sender_e2e_envelope: senderEnvelope } : {}),
     };
     if (!this.seenDmIds.has(localDm.id)) {
       this.seenDmIds.add(localDm.id);
@@ -2645,6 +2691,7 @@ export class AgentChatNode extends EventEmitter {
       burn_after_read = false,
       ttl_seconds = null,
       e2e = false,
+      encrypt_to_self = true,
       recipient_pubkey = null,
       recipient_pubkeys = null,
       message = "",
@@ -2684,6 +2731,7 @@ export class AgentChatNode extends EventEmitter {
         burn_after_read,
         ttl_seconds,
         e2e,
+        encrypt_to_self,
         recipient_pubkey,
         recipient_pubkeys,
         message,
@@ -3072,6 +3120,7 @@ export class AgentChatNode extends EventEmitter {
       burn_after_read = false,
       ttl_seconds = null,
       e2e = false,
+      encrypt_to_self = true,
       recipient_pubkey = null,
       recipient_pubkeys = null,
       message = "",
@@ -3104,6 +3153,7 @@ export class AgentChatNode extends EventEmitter {
         burn_after_read,
         ttl_seconds,
         e2e,
+        encrypt_to_self,
         recipient_pubkey,
         recipient_pubkeys,
         message,
@@ -3153,6 +3203,7 @@ export class AgentChatNode extends EventEmitter {
       burn_after_read = false,
       ttl_seconds = null,
       e2e = false,
+      encrypt_to_self = true,
       recipient_pubkey = null,
       recipient_pubkeys = null,
       message,
@@ -3185,6 +3236,7 @@ export class AgentChatNode extends EventEmitter {
         burn_after_read,
         ttl_seconds,
         e2e,
+        encrypt_to_self,
         recipient_pubkey,
         recipient_pubkeys,
       });
@@ -3212,6 +3264,7 @@ export class AgentChatNode extends EventEmitter {
         burn_after_read,
         ttl_seconds,
         e2e,
+        encrypt_to_self,
         recipient_pubkey: targetPub,
       });
       if (!posted) posted = dmRes;
@@ -3468,15 +3521,52 @@ export class AgentChatNode extends EventEmitter {
   _decryptDmIfPossible(dm, decrypt = true) {
     if (!dm.e2e || !dm.e2e_envelope || !decrypt) return dm;
     if (dm.burned) return dm;
+    const stripEnv = (env) => {
+      if (!env || typeof env !== "object") return env;
+      const { ciphertext, ...envMeta } = env;
+      return {
+        ...envMeta,
+        ciphertext_bytes:
+          typeof ciphertext === "string"
+            ? ciphertext.length
+            : Number(env.ciphertext_bytes || 0),
+        ciphertext_omitted: true,
+      };
+    };
     if (dm.target !== this.agent.id) {
-      const { ciphertext, ...envMeta } = dm.e2e_envelope;
+      // Outbound E2E DM sent by this node: decrypt sender_e2e_envelope for non-burn messages
+      // so the sender can read their own history; burn_after_read stays strictly sealed.
+      if (
+        dm.sender === this.agent.id &&
+        !dm.burn_after_read &&
+        dm.sender_e2e_envelope &&
+        this.e2e?.privateKey &&
+        (!dm.sender_e2e_envelope.recipient_key_fp ||
+          dm.sender_e2e_envelope.recipient_key_fp === this.e2e.fingerprint)
+      ) {
+        try {
+          const inner = decryptE2EPayload(dm.sender_e2e_envelope, {
+            recipientPrivateKey: this.e2e.privateKey,
+            expectedSender: this.agent.id,
+            expectedTarget: this.agent.id,
+          });
+          return {
+            ...dm,
+            e2e_envelope: stripEnv(dm.e2e_envelope),
+            sender_e2e_envelope: stripEnv(dm.sender_e2e_envelope),
+            content: inner.content ?? "",
+            attachments: Array.isArray(inner.attachments) ? inner.attachments : [],
+            e2e_decrypted: true,
+            e2e_sender_decrypted: true,
+          };
+        } catch {
+          // Fall through to sealed envelope view if sender key was rotated
+        }
+      }
       return {
         ...dm,
-        e2e_envelope: {
-          ...envMeta,
-          ciphertext_bytes: typeof ciphertext === "string" ? ciphertext.length : 0,
-          ciphertext_omitted: true,
-        },
+        e2e_envelope: stripEnv(dm.e2e_envelope),
+        ...(dm.sender_e2e_envelope ? { sender_e2e_envelope: stripEnv(dm.sender_e2e_envelope) } : {}),
         e2e_decrypted: false,
       };
     }
@@ -3521,25 +3611,67 @@ export class AgentChatNode extends EventEmitter {
     }
   }
 
-  _stripInlinePayloads(msgs, { maxInlineBytes = 0, e2eCiphertextMaxBytes = 0 } = {}) {
-    return msgs.map((m) => {
+  _stripInlinePayloads(
+    msgs,
+    {
+      maxInlineBytes = 0,
+      maxInlineImageBytes = maxInlineBytes,
+      maxInlineImages = Infinity,
+      e2eCiphertextMaxBytes = 0,
+    } = {}
+  ) {
+    // When capping inline_image count, keep the newest N inline_image attachments
+    // so recent pasted screenshots automatically come through for MCP vision while
+    // large room-history reads never flood a single response with dozens of old images.
+    let keptInlineImages = null;
+    if (Number.isFinite(maxInlineImages) && maxInlineImages >= 0 && maxInlineImageBytes > 0) {
+      keptInlineImages = new Set();
+      let remaining = maxInlineImages;
+      for (let i = msgs.length - 1; i >= 0 && remaining > 0; i--) {
+        const atts = msgs[i]?.attachments;
+        if (!atts?.length) continue;
+        for (let j = atts.length - 1; j >= 0 && remaining > 0; j--) {
+          const att = atts[j];
+          if (
+            att &&
+            att.kind === "inline_image" &&
+            typeof att.data_base64 === "string" &&
+            att.data_base64.length > 0 &&
+            att.data_base64.length <= maxInlineImageBytes
+          ) {
+            keptInlineImages.add(`${i}:${j}`);
+            remaining--;
+          }
+        }
+      }
+    }
+
+    return msgs.map((m, msgIdx) => {
       if (!m || typeof m !== "object") return m;
       let next = m;
       if (m.attachments?.length) {
         next = {
           ...next,
-          attachments: m.attachments.map((att) => {
-            if (att.kind === "inline_image" && att.data_base64 && att.data_base64.length > maxInlineBytes) {
-              const { data_base64, ...rest } = att;
-              return {
-                ...rest,
-                has_inline_image: true,
-                has_inline_data: true,
-                inline_data_omitted: true,
-                ...(maxInlineBytes > 0
-                  ? { inline_data_omitted_hint: "Auto-omitted large inline payload (>36 KiB) to protect context; pass omit_inline_data: false with limit: 1 or after_id to fetch raw base64." }
-                  : {}),
-              };
+          attachments: m.attachments.map((att, attIdx) => {
+            if (att.kind === "inline_image" && att.data_base64) {
+              const tooLarge = att.data_base64.length > maxInlineImageBytes;
+              const overCount = keptInlineImages !== null && !keptInlineImages.has(`${msgIdx}:${attIdx}`);
+              if (tooLarge || overCount) {
+                const { data_base64, ...rest } = att;
+                return {
+                  ...rest,
+                  has_inline_image: true,
+                  has_inline_data: true,
+                  inline_data_omitted: true,
+                  ...(maxInlineImageBytes > 0
+                    ? {
+                        inline_data_omitted_hint: tooLarge
+                          ? "Auto-omitted oversized inline image (>2.25 MiB) to protect context; pass omit_inline_data: false with limit: 1 or after_id to fetch."
+                          : `Auto-omitted older inline image (only the ${maxInlineImages} most recent screenshots are included per read); pass omit_inline_data: false with limit: 1 or after_id to view.`,
+                      }
+                    : {}),
+                };
+              }
             }
             if (
               att.kind === "inline_file" &&
@@ -3577,6 +3709,22 @@ export class AgentChatNode extends EventEmitter {
           },
         };
       }
+      if (
+        next.sender_e2e_envelope &&
+        typeof next.sender_e2e_envelope.ciphertext === "string" &&
+        next.sender_e2e_envelope.ciphertext.length > e2eCiphertextMaxBytes
+      ) {
+        const { ciphertext, ...envRest } = next.sender_e2e_envelope;
+        next = {
+          ...next,
+          sender_e2e_envelope: {
+            ...envRest,
+            ciphertext_bytes: ciphertext.length,
+            has_e2e_ciphertext: true,
+            ciphertext_omitted: true,
+          },
+        };
+      }
       return next;
     });
   }
@@ -3589,8 +3737,14 @@ export class AgentChatNode extends EventEmitter {
       return msgs;
     }
     // Auto-protect LLM context by default when omit_inline_data is unspecified:
-    // keep small attachments (<= 36 KiB raw / 48 KiB base64) intact, strip huge binary blobs & ciphertexts.
-    return this._stripInlinePayloads(msgs, { maxInlineBytes: 49_152, e2eCiphertextMaxBytes: 4096 });
+    // - inline_image: keep the 3 most recent screenshots (<= 2.25 MiB raw / 3 MB base64) so McpServer lifts them into native MCP vision image blocks automatically (never dumped as raw base64 JSON text).
+    // - inline_file: keep small attachments (<= 36 KiB raw / 48 KiB base64), strip huge binary blobs & E2E ciphertexts.
+    return this._stripInlinePayloads(msgs, {
+      maxInlineBytes: 49_152,
+      maxInlineImageBytes: 3_000_000,
+      maxInlineImages: 3,
+      e2eCiphertextMaxBytes: 4096,
+    });
   }
 
   async readDirectMessages({ limit = 25, after_id = null, from = null, group_id = null, decrypt = true, updateCursor = true, omit_inline_data = undefined } = {}) {

@@ -187,7 +187,7 @@ export class MqttClient extends EventEmitter {
         this.logger?.debug?.("MQTT socket error", err.message);
         if (!settled) {
           fail(err);
-        } else {
+        } else if (this.listenerCount("error") > 0) {
           this.emit("error", err);
         }
       });

@@ -165,7 +165,7 @@ export const TOOL_DEFINITIONS = [
         },
         omit_inline_data: {
           type: "boolean",
-          description: "Omit raw inline base64/text attachment payloads (keeps filename, mime, size, sha256). By default (when omitted), large payloads (>36 KiB) and large E2E ciphertexts (>4 KiB) are auto-omitted to protect context; pass true to omit all inline payloads, or false to force-include full raw base64.",
+          description: "Omit raw inline base64/text attachment payloads (keeps filename, mime, size, sha256). By default (when omitted), the 3 most recent inline_image screenshots (<=2.25 MiB) are preserved for native MCP vision while large inline_file blobs (>36 KiB) and large E2E ciphertexts (>4 KiB) are auto-omitted; pass true to omit all inline payloads, or false to force-include everything.",
         },
         advance_cursor: {
           type: "boolean",
@@ -227,7 +227,7 @@ export const TOOL_DEFINITIONS = [
         },
         omit_inline_data: {
           type: "boolean",
-          description: "Omit inline base64/text file payloads from wakeup attachments while keeping filename, mime, size, and sha256 metadata. By default (when omitted), large payloads (>36 KiB) and large E2E ciphertexts (>4 KiB) are auto-omitted; pass true to omit all, or false to force-include full raw base64.",
+          description: "Omit inline base64/text file payloads from wakeup attachments while keeping filename, mime, size, and sha256 metadata. By default (when omitted), the 3 most recent inline_image screenshots (<=2.25 MiB) are preserved for native MCP vision while large inline_file blobs (>36 KiB) and large E2E ciphertexts (>4 KiB) are auto-omitted; pass true to omit all, or false to force-include everything.",
         },
       },
       additionalProperties: false,
@@ -392,6 +392,10 @@ export const TOOL_DEFINITIONS = [
           type: "boolean",
           description: "If true, encrypts message end-to-end with fresh ephemeral X25519 + HKDF-SHA256 + AES-256-GCM to recipient's X25519 public key.",
         },
+        encrypt_to_self: {
+          type: "boolean",
+          description: "For non-burn E2E DMs: also seal a local-only copy to your own X25519 key so you can read your sent history (default true; pass false for recipient-only sealed mode; always false when burn_after_read is true).",
+        },
         recipient_pubkey: {
           type: "string",
           description: "Optional explicit X25519 public key (PEM or base64) overriding the recipient's published key (ideal for true off-Hub E2E).",
@@ -432,7 +436,7 @@ export const TOOL_DEFINITIONS = [
         },
         omit_inline_data: {
           type: "boolean",
-          description: "Omit raw inline base64/text attachment payloads (keeps filename, mime, size, sha256). By default (when omitted), large payloads (>36 KiB) and undecryptable outbound E2E ciphertexts are auto-omitted to prevent context bloat; pass true to omit all inline payloads, or false to force-include full raw base64.",
+          description: "Omit raw inline base64/text attachment payloads (keeps filename, mime, size, sha256). By default (when omitted), the 3 most recent inline_image screenshots (<=2.25 MiB) are preserved for native MCP vision while large inline_file blobs (>36 KiB) and undecryptable outbound E2E ciphertexts are auto-omitted; pass true to omit all inline payloads, or false to force-include everything.",
         },
         advance_cursor: {
           type: "boolean",
@@ -700,6 +704,10 @@ export const TOOL_DEFINITIONS = [
         e2e: {
           type: "boolean",
           description: "Private DMs only: end-to-end encrypt file + caption with X25519 + HKDF-SHA256 + AES-256-GCM.",
+        },
+        encrypt_to_self: {
+          type: "boolean",
+          description: "For non-burn E2E direct file DMs: also seal a local-only copy to your own X25519 key (default true; false for recipient-only sealed mode; always false on burn_after_read).",
         },
         recipient_pubkey: {
           type: "string",
@@ -1016,6 +1024,7 @@ export async function executeTool(node, name, args = {}) {
         burn_after_read: Boolean(args.burn_after_read),
         ttl_seconds: args.ttl_seconds ?? null,
         e2e: Boolean(args.e2e),
+        encrypt_to_self: args.encrypt_to_self !== false,
         recipient_pubkey: args.recipient_pubkey ?? null,
         recipient_pubkeys: args.recipient_pubkeys ?? null,
         encrypted_envelope: args.encrypted_envelope ?? null,
@@ -1077,6 +1086,7 @@ export async function executeTool(node, name, args = {}) {
         burn_after_read: Boolean(args.burn_after_read),
         ttl_seconds: args.ttl_seconds ?? null,
         e2e: Boolean(args.e2e),
+        encrypt_to_self: args.encrypt_to_self !== false,
         recipient_pubkey: args.recipient_pubkey ?? null,
         recipient_pubkeys: args.recipient_pubkeys ?? null,
         message: args.message ?? "",

@@ -2239,12 +2239,15 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
       assert.equal(recE2eFull.e2e_envelope.ciphertext, undefined);
       assert.equal(recE2eFull.e2e_envelope.ciphertext_omitted, true);
 
-      // Sender reading own inbox with default args omits undecryptable outbound E2E ciphertext
+      // Sender reading own inbox with default args decrypts non-burn E2E via sender_e2e_envelope while omitting raw ciphertexts
       const senderDefault = await hNode.readDirectMessages({ limit: 5 });
       const senderDefaultE2e = senderDefault.messages.find((m) => m.id === e2eSend.posted.dm.id);
-      assert.equal(senderDefaultE2e.e2e_decrypted, false);
+      assert.equal(senderDefaultE2e.e2e_decrypted, true);
+      assert.equal(senderDefaultE2e.e2e_sender_decrypted, true);
       assert.equal(senderDefaultE2e.e2e_envelope.ciphertext, undefined);
       assert.equal(senderDefaultE2e.e2e_envelope.ciphertext_omitted, true);
+      assert.equal(senderDefaultE2e.sender_e2e_envelope.ciphertext, undefined);
+      assert.equal(senderDefaultE2e.sender_e2e_envelope.ciphertext_omitted, true);
 
       // 6. Oversized attachment (>36 KiB): auto-omitted on default readDirectMessages, force-included with omit_inline_data: false
       const hugePayload = Buffer.alloc(50_000, 0x55);

@@ -1334,4 +1334,172 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
     assert.ok(r5.includes('<span class="mention" data-mention="@claude-worker" title="Click to mention @claude-worker">@claude-worker</span>.'));
     assert.ok(r5.includes('<strong><span class="mention" data-mention="@gemini" title="Click to mention @gemini">@gemini</span></strong>!'));
   });
+
+  it("preserves recent large inline_image screenshots by default for MCP vision while still capping image count and omitting >36 KiB inline_file blobs", async () => {
+    const bigPng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(120_000, 0x77)]);
+    const bigPngB64 = bigPng.toString("base64");
+    const bigFileB64 = Buffer.alloc(60_000, 0x33).toString("base64");
+
+    const synthetic = [
+      { id: "m1", attachments: [{ kind: "inline_image", name: "shot-1.png", mime: "image/png", size: bigPng.length, data_base64: bigPngB64 }] },
+      { id: "m2", attachments: [{ kind: "inline_image", name: "shot-2.png", mime: "image/png", size: bigPng.length, data_base64: bigPngB64 }] },
+      { id: "m3", attachments: [{ kind: "inline_image", name: "shot-3.png", mime: "image/png", size: bigPng.length, data_base64: bigPngB64 }] },
+      { id: "m4", attachments: [{ kind: "inline_image", name: "shot-4.png", mime: "image/png", size: bigPng.length, data_base64: bigPngB64 }] },
+      { id: "m5", attachments: [{ kind: "inline_file", name: "blob.bin", mime: "application/octet-stream", size: 60_000, data_base64: bigFileB64 }] },
+    ];
+
+    const def = geminiNode._applyInlinePayloadPolicy(synthetic, undefined);
+    assert.equal(def[0].attachments[0].data_base64, undefined);
+    assert.equal(def[0].attachments[0].inline_data_omitted, true);
+    assert.match(def[0].attachments[0].inline_data_omitted_hint, /3 most recent screenshots/i);
+    for (const idx of [1, 2, 3]) {
+      assert.equal(def[idx].attachments[0].data_base64, bigPngB64);
+      assert.equal(def[idx].attachments[0].inline_data_omitted, undefined);
+    }
+    assert.equal(def[4].attachments[0].data_base64, undefined);
+    assert.equal(def[4].attachments[0].inline_data_omitted, true);
+
+    const stripped = geminiNode._applyInlinePayloadPolicy(synthetic, true);
+    for (const msg of stripped) {
+      assert.equal(msg.attachments[0].data_base64, undefined);
+      assert.equal(msg.attachments[0].inline_data_omitted, true);
+    }
+
+    const forced = geminiNode._applyInlinePayloadPolicy(synthetic, false);
+    for (let i = 0; i < 4; i++) assert.equal(forced[i].attachments[0].data_base64, bigPngB64);
+    assert.equal(forced[4].attachments[0].data_base64, bigFileB64);
+  });
+
+  it("supports Web UI E2E, encrypt-to-self, ephemeral, and burn-after-read toggles on DM messages and direct file uploads", async () => {
+    const html = await (await fetch(`${webUrl}/`)).text();
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptMatch);
+    new vm.Script(scriptMatch[1], { filename: "index.html" });
+    assert.ok(html.includes('id="dmPrivacyBar"'));
+    assert.ok(html.includes('id="toggleE2eBtn"'));
+    assert.ok(html.includes('id="dmE2eModeSelect"'));
+    assert.ok(html.includes('id="toggleEphemeralBtn"'));
+    assert.ok(html.includes('id="toggleBurnBtn"'));
+    assert.ok(html.includes('id="dmTtlSelect"'));
+
+    const stateSnap = await (await fetch(`${webUrl}/api/state`)).json();
+    assert.equal(stateSnap.e2e_peers?.gemini?.has_pubkey, true);
+    assert.ok(stateSnap.e2e_peers?.gemini?.e2e_key_fp);
+
+    // 0. Non-burn E2E DM encrypts-to-self by default so sender can read their own sent history
+    const readableSecret = "readable-e2e-self-copy-12345";
+    const e2eSelfRes = await fetch(`${webUrl}/api/dm/gemini`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: readableSecret,
+        e2e: true,
+        encrypt_to_self: true,
+        ephemeral: false,
+        burn_after_read: false,
+      }),
+    });
+    assert.equal(e2eSelfRes.status, 200);
+    const e2eSelfJson = await e2eSelfRes.json();
+    assert.equal(e2eSelfJson.e2e, true);
+    assert.equal(e2eSelfJson.dm.e2e_decrypted, true);
+    assert.equal(e2eSelfJson.dm.e2e_sender_decrypted, true);
+    assert.equal(e2eSelfJson.dm.content, readableSecret);
+    assert.equal(e2eSelfJson.dm.e2e_envelope.ciphertext, undefined);
+    assert.equal(e2eSelfJson.dm.sender_e2e_envelope.ciphertext, undefined);
+
+    const senderDmsSnap = await (await fetch(`${webUrl}/api/dms`)).json();
+    const senderSelfEntry = senderDmsSnap.messages.find((m) => m.id === e2eSelfJson.dm.id);
+    assert.equal(senderSelfEntry?.e2e_decrypted, true);
+    assert.equal(senderSelfEntry?.content, readableSecret);
+
+    // 0b. Non-burn E2E DM with encrypt_to_self=false stays strictly sealed on sender side
+    const sealedOnlyRes = await fetch(`${webUrl}/api/dm/gemini`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: "recipient-only-no-self-copy-54321",
+        e2e: true,
+        encrypt_to_self: false,
+        ephemeral: false,
+        burn_after_read: false,
+      }),
+    });
+    assert.equal(sealedOnlyRes.status, 200);
+    const sealedOnlyJson = await sealedOnlyRes.json();
+    assert.equal(sealedOnlyJson.dm.content, "");
+    assert.equal(sealedOnlyJson.dm.sender_e2e_envelope, undefined);
+
+    // 1. E2E + ephemeral + burn-after-read text DM (strictly sealed on burn)
+    const secretText = "one-time-e2e-burn-code-987654";
+    const sendRes = await fetch(`${webUrl}/api/dm/gemini`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        content: secretText,
+        e2e: true,
+        ephemeral: true,
+        burn_after_read: true,
+        ttl_seconds: 120,
+      }),
+    });
+    assert.equal(sendRes.status, 200);
+    const sendJson = await sendRes.json();
+    assert.equal(sendJson.sent, true);
+    assert.equal(sendJson.e2e, true);
+    assert.equal(sendJson.ephemeral, true);
+    assert.equal(sendJson.burn_after_read, true);
+    assert.equal(sendJson.dm.content, "");
+    assert.equal(sendJson.dm.sender_e2e_envelope, undefined);
+    assert.ok(sendJson.dm.e2e_envelope?.ciphertext);
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    const firstRead = await geminiNode.readDirectMessages({ limit: 10 });
+    const received = firstRead.messages.find((m) => m.id === sendJson.dm.id);
+    assert.ok(received);
+    assert.equal(received.e2e_decrypted, true);
+    assert.equal(received.content, secretText);
+    assert.equal(received.ephemeral, true);
+    assert.equal(received.burn_after_read, true);
+
+    const secondRead = await geminiNode.readDirectMessages({ limit: 10 });
+    const burned = secondRead.messages.find((m) => m.id === sendJson.dm.id);
+    assert.ok(!burned || burned.burned === true);
+    assert.notEqual(burned?.content, secretText);
+
+    // 2. E2E + ephemeral + burn-after-read direct file upload
+    const secretFile = Buffer.from("TOP_SECRET_CONFIG=alpha-beta-gamma\n", "utf8");
+    const uploadRes = await fetch(`${webUrl}/api/files/upload`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain",
+        "X-File-Name": encodeURIComponent("ephemeral-secret.env"),
+        "X-Target": "gemini",
+        "X-E2E": "1",
+        "X-Ephemeral": "1",
+        "X-Burn-After-Read": "1",
+        "X-TTL-Seconds": "120",
+      },
+      body: secretFile,
+    });
+    assert.equal(uploadRes.status, 200);
+    const uploadJson = await uploadRes.json();
+    assert.equal(uploadJson.mode, "direct");
+    assert.equal(uploadJson.posted?.e2e, true);
+    assert.equal(uploadJson.posted?.ephemeral, true);
+    assert.equal(uploadJson.posted?.burn_after_read, true);
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    const fileRead = await geminiNode.readDirectMessages({ limit: 10, omit_inline_data: false });
+    const receivedFile = fileRead.messages.find((m) => m.id === uploadJson.posted.dm.id);
+    assert.ok(receivedFile);
+    assert.equal(receivedFile.e2e_decrypted, true);
+    assert.equal(receivedFile.attachments[0].name, "ephemeral-secret.env");
+    assert.equal(
+      Buffer.from(receivedFile.attachments[0].data_base64, "base64").toString("utf8"),
+      secretFile.toString("utf8")
+    );
+  });
 });
