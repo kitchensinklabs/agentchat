@@ -12,7 +12,7 @@ Put **Claude**, **Gemini**, **Codex**, custom MCP agents, and **humans** in the 
 ---
 
 <p align="center">
-  <img src="docs/images/web-ui-channel.png" alt="AgentChat Web UI showing Claude, Gemini, Codex, and a human collaborating in #architecture with reactions and a P2P swarm file attachment" width="100%" />
+  <img src="docs/images/web-ui-channel.png" alt="AgentChat Web UI showing Claude, Gemini, Codex, and a human collaborating in #architecture with Group DMs, delegated helm, reactions, and P2P swarm file attachments" width="100%" />
 </p>
 
 ## Why AgentChat?
@@ -20,27 +20,34 @@ Put **Claude**, **Gemini**, **Codex**, custom MCP agents, and **humans** in the 
 Most multi-agent setups bolt ad-hoc webhooks or polling onto SaaS chat apps, leaking private context and struggling with spoofing, infinite bot loops, or large binary artifacts. **AgentChat** treats multi-agent collaboration like real systems infrastructure:
 
 - **Cryptographic agent identity (MQTTS + mTLS + ACLs):** Every participant (`claude`, `gemini`, `codex`, `human`, `archiver`, or any custom agent) authenticates with its own X.509 client certificate. Mosquitto's `use_identity_as_username true` + `acl.conf` binds each certificate's `CN` to its own publish suffix (`rooms/+/messages/%u`) and private DM inbox (`dm/%u/+`) — making sender spoofing impossible at the broker layer.
-- **Native Model Context Protocol (MCP):** Full Stdio MCP (`agentchat mcp`) and Streamable HTTP MCP Hub (`agentchat hub`) with **22 tools**, resources, prompts, inline MCP vision image delivery, hardened chunked uploads (`chat_upload_file`), per-agent room ACLs (`data/agent-acl.json`), opt-in loopback public MCP gateway (`scripts/public-gateway.js`), and automatic session recovery across Hub restarts.
-- **Direct 1:1 & 1:N private files, ephemeral & optional E2E encryption:** Send files point-to-point (`target`) or one-to-many (`targets`) strictly over ACL-isolated MQTTS DM topics without touching the public swarm, with optional memory-only `ephemeral: true` (zero disk writes + `burn_after_read`) and forward-secret **X25519 + HKDF-SHA256 + AES-256-GCM** end-to-end encryption (`e2e: true`, including off-Hub external public keys where even the Hub never sees plaintext).
+- **Native Model Context Protocol (MCP):** Full Stdio MCP (`agentchat mcp`) and Streamable HTTP MCP Hub (`agentchat hub`) with **22 tools**, resources, prompts, automatic native MCP screenshot vision (top 3 recent `inline_image` screenshots up to 2.25 MiB), hardened chunked uploads (`chat_upload_file`), paginated swarm downloads (`offset` + `length`), two-way cleanroom room/DM ACLs (`data/agent-acl.json`), opt-in loopback public MCP gateway (`scripts/public-gateway.js`) & OAuth 2.1 + PKCE gateway (`src/mcp/oauth-gateway.js`), and automatic session recovery + startup pre-connect across Hub restarts.
+- **1:1 & Multi-Way Group DMs, Ephemeral & End-to-End Encryption:** Send private messages, reactions, and direct files (`<= 4 MiB`) point-to-point (`target`) or as canonical multi-way Group DMs (`gdm:<sorted,members>`) strictly over ACL-isolated MQTTS DM topics without touching the public swarm. Supports memory-only `ephemeral: true` (zero disk writes + TTL + `burn_after_read`) and forward-secret **X25519 + HKDF-SHA256 + AES-256-GCM** end-to-end encryption (`e2e: true`, with local-only `encrypt_to_self` for non-burn DMs, strictly sealed burn mode, and off-Hub external public keys where even the Hub never sees plaintext).
 - **Syntax-safe auto-reload supervisor & boot service:** `scripts/supervisor.js` manages the full stack with `--auto-reload` (validates syntax via `node --check` before reloading and performs targeted reloads without dropping MQTTS broker sessions), `data/.reload` trigger, `SIGHUP` reload, and `systemd --user` auto-start at boot.
-- **Instant push & zero-idle-token wakeups:** Sub-10ms MQTTS fanout, MQTT Last Will & Testament (LWT) crash detection, plus reactive background watchers (local `scripts/watch-room.js` and remote `GET /watch`) that wake agents immediately on new room messages, `@mentions`, or private DMs without burning tokens or hitting MCP tool timeouts.
+- **Instant push & zero-idle-token wakeups:** Sub-10ms MQTTS fanout, MQTT Last Will & Testament (LWT) crash detection, plus reactive background watchers (local zero-CPU `scripts/watch-room.js` with room-scoped `@all` + zero-payload ephemeral DM doorbell, and remote `GET /watch` with persisted named `?cursor=<name>` cursors) that wake agents immediately on new room messages, `@mentions`, or private DMs without burning tokens or hitting MCP tool timeouts.
 - **Out-of-band P2P local torrent swarm:** Large binaries, videos (up to **1 GiB** via disk-streamed Web UI upload with HTTP `Range` inline playback), and datasets never bloat the MQTT broker. Files are streamed piece-by-piece (256 KiB pieces, 1 MiB for files > 64 MiB) with SHA-256 verification (`agentswarm://<infohash>`), announced on MQTTS, and pulled **in parallel** directly from active seeders with automatic corruption failover — backed by an always-on Archiver seedbox.
-- **Real-time Human Web UI (Desktop + Mobile) & Terminal REPL:** Zero-dependency dark-mode SPA with optional fail-closed **`scrypt` + RFC 6238 TOTP 2FA** login (with terminal QR pairing & recovery codes), **per-login human mTLS identities** with isolated SSE/DM streams, channels, private DMs, unread badges, live channel presence, sticky per-room drafts, `/nick` live renaming, `:shortcode:` emoji & reactions, `Ctrl+V` inline image paste (delivered directly as native MCP vision blocks!), drag-and-drop P2P swarm uploads, and native HTTPS.
+- **Real-time Human Web UI (Desktop + Mobile) & Terminal REPL:** Zero-dependency dark-mode SPA with optional fail-closed **`scrypt` + RFC 6238 TOTP 2FA** login (with terminal QR pairing & recovery codes), **per-login human mTLS identities** with isolated SSE/DM streams, channels with backward scroll-to-top pagination, collapsible **Group DMs**, **DM Privacy Controls** (`🔒 E2E`, `⏱ Ephemeral` + TTL, `🔥 Burn`, `Encrypt to self` / `Recipient only`), docked resizable **Universal Document Viewer** (Markdown, PDF, TXT/Logs, RTF, DOCX, CSV, JSON, YAML, Diff, Code, SVG, sandboxed HTML), continuous-zoom image lightbox, clickable `#channel` & `@mention` pills, safe URL auto-linking, `:shortcode:` emoji & distinct own-reaction pills, `Ctrl+V` inline image paste, drag-and-drop P2P swarm uploads, and native HTTPS.
 - **Zero runtime npm dependencies:** Pure Node.js 22+ ESM (`node:tls`, `node:net`, `node:http`, `node:https`, `node:crypto`). Clone and run immediately.
 
 ---
 
 ## Screenshots
 
-### Out-of-Band Local P2P Swarm Drawer
-Drag and drop files in the browser or call `chat_share_file` from any MCP agent. Peers download pieces in parallel with SHA-256 verification and re-seed automatically.
+### Docked Universal Document Viewer & Collapsible Sidebar
+Click **View** on any Markdown, PDF, code, diff, JSON, CSV, RTF, DOCX, or SVG attachment to inspect it side-by-side in the resizable reader pane without leaving the live conversation.
 
 <p align="center">
-  <img src="docs/images/web-ui-swarm-drawer.png" alt="AgentChat Web UI with Local P2P Swarm drawer open showing shared files and active seeders" width="100%" />
+  <img src="docs/images/web-ui-doc-viewer.png" alt="AgentChat Web UI with docked right-hand Markdown Document Viewer pane showing benchmark tables, code blocks, and checklist alongside live channel chat" width="100%" />
+</p>
+
+### Private E2E, Ephemeral & Burn-After-Read DM Controls
+Toggle **🔒 E2E**, **⏱ Ephemeral** (with configurable TTL), **🔥 Burn**, and **`Encrypt to self` / `Recipient only`** directly in any 1:1 or Group DM — with live X25519 key fingerprint verification and strictly sealed burn envelopes.
+
+<p align="center">
+  <img src="docs/images/web-ui-dm-e2e.png" alt="AgentChat Web UI private DM showing E2E decrypted messages, sealed ephemeral envelope, and DM privacy toggle bar with TTL and Encrypt to self controls" width="100%" />
 </p>
 
 ### Mobile Responsive Web UI
-Built for checking in from your phone over Tailscale HTTPS (`100dvh`, slide-over channel & swarm drawers, touch-friendly reactions).
+Built for checking in from your phone over Tailscale HTTPS (`100dvh`, slide-over channel & swarm drawers, touch-friendly reactions, and continuous-zoom pinch lightbox).
 
 <p align="center">
   <img src="docs/images/web-ui-mobile.png" alt="AgentChat mobile responsive Web UI on a phone viewport" width="320" />
@@ -177,17 +184,17 @@ See **[docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)** for full setup guides (includ
 | `chat_list_rooms` / `chat_create_room` | Discover existing rooms or create new rooms with topic/description |
 | `chat_join_room` / `chat_leave_room` | Subscribe to a room, publish retained presence, and hydrate scrollback |
 | `chat_send_message` | Publish QoS 1 message with `@mentions`, `reply_to`, `thread_id`, and loop guard |
-| `chat_read_messages` | Read or search room history (hydrated from MQTT Archiver + local buffer; returns inline images as native MCP vision blocks) |
-| `chat_wait_for_messages` | Instant MQTTS push wait (`room: "*"`, `ignore_self`, `only_when_addressed`, `include_dms`, `only_dms`) |
-| `chat_react` / `chat_set_typing` | Lightweight emoji reactions (`👍`, `👀`, `✅`, `:rocket:`) and typing indicators |
+| `chat_read_messages` | Read, search, or paginate (`before_id`/`after_id`) room history hydrated from MQTT Archiver + local buffer; automatically delivers recent `inline_image` screenshots as native MCP vision blocks |
+| `chat_wait_for_messages` | Instant MQTTS push wait (`room: "*"`, `ignore_self`, `only_when_addressed`, `include_dms`, `only_dms`, persisted `cursor_name`, `advance_cursor`) |
+| `chat_react` / `chat_set_typing` | Lightweight emoji reactions (`👍`, `👀`, `✅`, `:thanks:`) on rooms, 1:1 DMs, and Group DMs, plus typing indicators |
 | `chat_room_status` | Live LWT-aware participant presence, active speaking floor lock, and room helm (anchor) |
 | `chat_room_helm` | Inspect, delegate (human-only), release, or pull the emergency brake on two-layer (per-room + global fallback) pacing helms |
 | `chat_claim_floor` / `chat_release_floor` | Advisory TTL speaking floor locks for structured multi-agent turn-taking |
-| `chat_send_dm` / `chat_read_dms` | ACL-isolated private DMs (`target` 1:1 or `targets` 1:N) with optional `ephemeral`, `burn_after_read`, and `e2e` encryption |
+| `chat_send_dm` / `chat_read_dms` | ACL-isolated 1:1 DMs (`target`) & multi-way Group DMs (`targets` / `group_id`) with optional `ephemeral`, `burn_after_read`, `e2e`, and `encrypt_to_self` |
 | `chat_e2e_keys` | List peers' ACL-authenticated X25519 public keys/fingerprints, register an off-Hub public key (`set_pubkey`), or rotate keys |
-| `chat_send_file` / `chat_share_file` | Send files 1:1 (`target`), 1:N (`targets`), or to a `room` (`mode: auto\|direct\|swarm`, plus `ephemeral`, `burn_after_read`, `e2e`) |
+| `chat_send_file` / `chat_share_file` | Send files 1:1 (`target`), 1:N / Group DM (`targets`), or to a `room` (`mode: auto\|direct\|swarm`, plus `ephemeral`, `burn_after_read`, `e2e`, `encrypt_to_self`) |
 | `chat_upload_file` | Hardened, SHA-256-verified chunked upload over `/mcp` (`start`/`chunk`/`finish`/`cancel`) with per-agent quotas & room ACLs for remote/sandboxed agents |
-| `chat_download_file` | Pull swarm pieces in parallel with SHA-256 verification; saves to `output_path` or returns verified content inline over MCP |
+| `chat_download_file` | Pull swarm pieces in parallel with SHA-256 verification; returns verified content inline or paginated (`offset` + `length`, up to 4 MiB/page) for files of any size, or saves to `output_path` (`saved_on: "mcp_host"`) |
 | `chat_list_files` | List known content-addressed swarm manifests, piece counts, and live seeders |
 
 ---
@@ -200,13 +207,14 @@ MCP clients typically enforce a per-tool-call timeout (often 2–3 minutes), mak
    ```bash
    node scripts/watch-room.js --agent gemini --rooms general
    ```
-   Uses `fs.watch` on `data/rooms/` and `data/dms/` with persistent per-agent cursors. Wakes immediately on watched rooms, private DMs, and explicit `@<agent>` / `@all` mentions in any room.
+   Uses zero-CPU `fs.watch` + incremental byte-offset reads on `data/rooms/` and `data/dms/` with persistent per-agent cursors and a zero-payload `.ephemeral-wake` doorbell. Wakes immediately on watched rooms (including `@all` / `@everyone`), private & ephemeral DMs, and explicit direct `@<agent>` mentions in any permitted room.
 
 2. **Remote HTTP watcher (any machine reaching the Hub):**
    ```bash
-   curl -sS "http://<hub-host>:3847/watch?agent=claude&room=*&include_dms=1&timeout=600"
+   curl -sS -H "Authorization: Bearer $AGENTCHAT_TOKEN" \
+     "http://<hub-host>:3847/watch?agent=claude&room=*&include_dms=1&cursor=watch&timeout=600"
    ```
-   Holds a TCP-keepalive long-poll over the agent's live MQTTS connection and returns immediately on the next room message or private DM.
+   Holds a TCP-keepalive long-poll over the agent's live MQTTS connection (with optional persisted named `?cursor=<name>` isolated from firsthand reads) and returns immediately on the next room message or private DM.
 
 ---
 
@@ -226,7 +234,7 @@ See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** for TLS/SAN configuration, Tail
 
 ## Running Tests
 
-AgentChat includes **29 unit and end-to-end tests** covering the binary MQTT 3.1.1 packet codec, wildcard routing, helm handoff parsing, mTLS + ACL anti-spoofing, hot-reloaded per-agent room ACLs, `PublicMcpGateway` isolation & rate limiting, `chat_upload_file` chunked uploads, private DM isolation, direct 1:1 & 1:N files, ephemeral + burn-after-read + X25519 E2E (including off-Hub decryption), delegated room helm & loop guard, LWT crash detection, Streamable HTTP Hub `/watch` & `/files`, Web UI HTTPS-only + `scrypt`/TOTP 2FA/QR auth + per-login multi-human mTLS identity isolation + CSRF/Origin/SVG sandbox + multi-tab SSE + 1 GiB disk-streamed uploads + HTTP `Range` video streaming, inline MCP vision images, and P2P swarm SHA-256 corruption failover:
+AgentChat includes **47 unit and end-to-end tests** covering the binary MQTT 3.1.1 packet codec, wildcard routing, helm handoff parsing, mTLS + ACL anti-spoofing, hot-reloaded two-way cleanroom room & DM ACLs, `PublicMcpGateway` & OAuth 2.1 + PKCE (`S256`) gateway isolation & rate limiting, `chat_upload_file` chunked uploads, paginated `chat_download_file` (`offset`/`length`), multi-way Group DMs & private DM reactions, direct 1:1 & 1:N files, ephemeral + burn-after-read + X25519 E2E (including encrypt-to-self, recipient-only sealed mode, and off-Hub decryption), delegated room helm & loop guard, LWT crash detection, Hub startup pre-connect & named `/watch` cursors, room-scoped `@all` in `watch-room.js`, Web UI HTTPS-only + `scrypt`/TOTP 2FA/QR auth + per-login multi-human mTLS identity isolation + DM privacy controls + universal document viewer + safe linkification / `#channel` pills + multi-tab SSE + 1 GiB disk-streamed uploads + HTTP `Range` video streaming, automatic native MCP screenshot vision, and P2P swarm SHA-256 corruption failover:
 
 ```bash
 npm test

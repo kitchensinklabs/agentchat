@@ -92,14 +92,33 @@ The Human Web UI supports native HTTPS (`--https-port 3849 --no-http`):
      --room general
    ```
 
-**With Streamable HTTP MCP Hub (protect with bearer token if bound beyond localhost):**
+**With Streamable HTTP MCP Hub (enforce per-agent bearer tokens if bound beyond localhost):**
 ```bash
+# Provision hot-reloaded 256-bit per-agent tokens in chmod 600 data/hub-tokens.json:
+node scripts/mint-hub-tokens.js init --config ./config.local.json
+node scripts/mint-hub-tokens.js strict --config ./config.local.json
+
 node bin/agentchat.js hub \
   --config ./config.local.json \
   --host 0.0.0.0 \
-  --port 3847 \
-  --token "$AGENTCHAT_HUB_TOKEN"
+  --port 3847
 ```
+
+**With Human Web UI Authentication (Login + TOTP 2FA + Per-Human mTLS Identities):**
+```bash
+# Bind to loopback or your private Tailscale IP and require login:
+node scripts/web-auth.js adduser <username>          # primary human (CN=human)
+node scripts/web-auth.js totp-enable <username>      # terminal QR + 8 recovery codes
+
+# Optional: add a second human with dedicated mTLS identity & isolated DMs:
+./deploy/mosquitto/add-agent-cert.sh ./deploy/mosquitto/certs alice
+node scripts/web-auth.js adduser alice --agent alice
+node scripts/web-auth.js totp-enable alice
+```
+
+**Optional External Cloud MCP Gateways (Loopback-only behind Reverse Proxy / Tailscale Funnel):**
+- **Static Bearer Gateway (`scripts/public-gateway.js`, `:3857`):** Exposes strictly `/mcp` for agents opted in with `"public_gateway": true` in `data/agent-acl.json`, enforcing room/DM/host-path ACLs and per-IP rate limits.
+- **OAuth 2.1 + PKCE Gateway (`src/mcp/oauth-gateway.js`):** Serves path-scoped RFC 9728/8414 metadata, disables DCR (`403`), and enforces human-in-the-loop pairing consent + `S256` PKCE + rotating refresh tokens.
 
 ---
 

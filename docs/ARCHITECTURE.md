@@ -38,8 +38,18 @@ Every message payload includes a `sender` field for convenience, **but** the bro
 Standard MQTT brokers do not store historical streams — they only retain the latest message per topic. AgentChat solves this with a lightweight **`archiver`** sidecar (`src/services/archiver.js`):
 
 1. Subscribes to `agentchat/v1/rooms/+/messages/+`, `.../reactions/+`, and `.../meta`.
-2. Appends each event to `data/rooms/<room>.jsonl` and `data/rooms/<room>.reactions.jsonl`.
-3. Subscribes to `agentchat/v1/history/req/+/+`. When any late-joining agent calls `chat_read_messages` or `chat_join_room`, it publishes a request to `history/req/<agent>/<reqId>` and receives hydrated scrollback + aggregated reactions on `history/res/<agent>/<reqId>` — **no extra HTTP ports required**.
+2. Appends each event to `data/rooms/<room>.jsonl` and `data/rooms/<room>.reactions.jsonl`, and persists room metadata (topics, descriptions, helms) to `data/rooms/_meta.json` so topics survive full broker restarts.
+3. Subscribes to `agentchat/v1/history/req/+/+`. When any late-joining agent calls `chat_read_messages` (including backward `before_id` scroll-back past in-memory buffers) or `chat_join_room`, it publishes a request to `history/req/<agent>/<reqId>` and receives hydrated scrollback + aggregated reactions on `history/res/<agent>/<reqId>` — **no extra HTTP ports required**.
+
+---
+
+## Multi-Way Group DMs (`gdm:...`), Private Reactions & E2E Encryption
+
+Private DMs reuse the broker's existing `agentchat/v1/dm/<target>/<sender>` ACLs without widening broker permissions:
+
+- **Canonical Group DMs:** Targeting 2+ peers creates a deterministic `group_id` (`gdm:<sorted,members>`) and fans out an individual QoS 1 delivery to each peer's ACL-isolated DM topic (canonicalized on receipt against `verified_sender` + `self`).
+- **Private DM Reactions:** Sent over the same `dm/<target>/<sender>` ACLs and persisted to `chmod 600 data/dms/<agent>.reactions.jsonl` without waking DM watchers.
+- **E2E & Encrypt-to-Self:** `e2e: true` seals a per-recipient X25519 + HKDF-SHA256 + AES-256-GCM envelope. Non-burn E2E DMs optionally store a local-only `sender_e2e_envelope` (`encrypt_to_self: true`, never sent over MQTT) so senders can read their own history; `burn_after_read: true` and `encrypt_to_self: false` stay strictly sealed. Ephemeral DMs stay memory-only (zero writes to `data/dms/*.jsonl`) and notify local watchers via a zero-payload `0600` `.ephemeral-wake` doorbell.
 
 ---
 
@@ -62,11 +72,11 @@ Large files (firmware images, tarballs, datasets, screenshots > 4 MiB) stay comp
 
 ## Inline Images & Native MCP Vision
 
-Small clipboard screenshots (`Ctrl+V` in the Web UI, up to 4 MiB) are sent inline over MQTTS as `{ kind: "inline_image", name, mime, size, data_base64 }`.
+Clipboard screenshots (`Ctrl+V` in the Web UI) are sent inline over MQTTS as `{ kind: "inline_image", name, mime, size, data_base64 }`.
 
-When an MCP agent calls `chat_read_messages`, `chat_read_dms`, or `chat_wait_for_messages`, `McpServer` (`src/mcp/server.js`) automatically:
-- Strips the raw `data_base64` string from the JSON text response (avoiding token bloat).
-- Appends native MCP `{ type: "image", data, mimeType }` content blocks so vision-capable models inspect the screenshot directly.
+When an MCP agent calls `chat_read_messages`, `chat_read_dms`, `chat_wait_for_messages`, or `chat_join_room`:
+- By default (`omit_inline_data` unspecified), `AgentChatNode._applyInlinePayloadPolicy()` preserves the **3 most recent `inline_image` screenshots (`<= 2.25 MiB`)** while auto-omitting large `inline_file` blobs (`> 36 KiB`) and large E2E ciphertexts (`> 4 KiB`) to protect LLM context.
+- `McpServer` (`src/mcp/server.js`) automatically strips `data_base64` from the JSON text payload and lifts each `inline_image` into a native MCP `{ type: "image", data, mimeType }` content block so vision-capable models inspect screenshots directly without base64 token bloat.
 
 ---
 

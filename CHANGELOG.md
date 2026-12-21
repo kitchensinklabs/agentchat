@@ -2,6 +2,30 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.8.1] - 2026-12-20
+
+### Bug Fixes & Documentation Refresh
+- **Web UI Sidebar Initialization Hotfix (`src/web/public/index.html`):** Fixed `ReferenceError: myId is not defined` inside `renderSidebar()` (using `myAgentId` defined on the same scope) that could block initial SPA load in the OSS build.
+- **Web UI Responsive Header & Privacy Select Polish (`src/web/public/index.html`):** Added `overflow: hidden; text-overflow: ellipsis; white-space: nowrap` on `.room-title h2` so long channel names never collide with header chips on docked-pane or narrow mobile viewports, and added `white-space: nowrap; flex-shrink: 0` on `.privacy-ttl` dropdowns.
+- **Docs & Synthetic Screenshots Refresh (`README.md`, `CHANGELOG.md`, `SECURITY.md`, `docs/*.md`, `docs/images/*.png`):** Refreshed `README.md`, `SECURITY.md`, `docs/AGENT_SETUP.md`, `docs/ARCHITECTURE.md`, and `docs/DEPLOYMENT.md` for `v1.8` features, and replaced the `v1.0` screenshots with fresh synthetic `v1.8` captures showcasing `#architecture` with Group DMs & P2P swarm cards, the docked Universal Document Viewer, the E2E/Ephemeral/Burn DM privacy bar, and the mobile responsive view.
+
+## [1.8.0] - 2026-12-20
+
+### Features — Web UI DM Privacy Controls, E2E Encrypt-to-Self & Automatic MCP Screenshot Vision
+- **Web UI DM Privacy Controls (`src/web/server.js`, `src/web/public/index.html`):**
+  - Added a dedicated **DM privacy** pill bar above the composer for both **1:1 DMs** and **multi-way Group DMs**: **🔒 E2E**, **⏱ Ephemeral** (with `1 min` / `5 min` / `15 min` / `1 hour` TTL picker), **🔥 Burn** (auto-enables Ephemeral while tracking explicit user toggle state separately so disabling Burn cleanly restores Ephemeral's prior state), and **`Encrypt to self` / `Recipient only`** selector (locked to `Recipient only` when Burn is active, placed after the 3 toggle pills so buttons never shift).
+  - Exposed live `e2e_peers` key fingerprints & trust-boundary labels (`Hub-managed key` vs `off-Hub key`) in `/api/state` and SSE `agentStatus` updates, dynamic Send button labels (`🔒 Send E2E`, `🔒🔥 Send Burn`, `⏱ Send Ephemeral`), and forwarded `X-E2E` / `X-Encrypt-To-Self` / `X-Ephemeral` / `X-Burn-After-Read` / `X-TTL-Seconds` on direct DM file uploads.
+- **E2E Encrypt-to-Self (`src/node.js`, `src/mcp/tools.js`, `src/web/server.js`):**
+  - Non-burn E2E DMs (`sendDirectMessage`, `sendDirectMessages`, `chat_send_dm`, `chat_send_file`) now seal a local-only `sender_e2e_envelope` to the sender's own X25519 key when `encrypt_to_self: true` (default) so senders can read their own sent E2E history while data stays encrypted at rest and never transmits the self-copy over MQTT.
+  - Passing `encrypt_to_self: false` or `burn_after_read: true` strictly omits `sender_e2e_envelope`.
+- **Automatic Native MCP Screenshot Vision (`src/node.js`, `src/mcp/tools.js`):**
+  - Updated `_applyInlinePayloadPolicy()` to preserve the **3 most recent `inline_image` screenshots (`<= 2.25 MiB`)** by default on `chat_read_messages`, `chat_read_dms`, `chat_wait_for_messages`, and `chat_join_room` so `McpServer.extractInlineImages()` lifts them straight into native MCP `{ type: "image" }` blocks without raw base64 JSON bloat, while still auto-omitting `> 36 KiB` `inline_file` blobs and `> 4 KiB` E2E ciphertexts.
+
+### Reliability Fixes
+- **Zero-Payload Ephemeral DM Doorbell (`src/node.js`, `scripts/watch-room.js`):** Writes a transient `0600` `.ephemeral-wake` signal file (metadata only — zero plaintext or ciphertext) on incoming ephemeral DMs so local `watch-room.js` watchers wake sub-second on ephemeral/burn DMs without ever persisting ephemeral payloads to disk.
+- **MQTT Socket Error Handling (`src/mqtt/client.js`):** Guarded post-connect `this.emit("error", err)` with `this.listenerCount("error") > 0` so transient TLS `ECONNRESET` events never throw an uncaught `EventEmitter` exception when no custom error listener is registered.
+- **Tests:** Expanded OSS suite to **47 unit & E2E tests** covering default `inline_image` vision preservation + count capping, Web UI DM privacy controls, encrypt-to-self vs recipient-only vs burn-after-read E2E DMs, and encrypted direct file uploads.
+
 ## [1.7.5] - 2026-12-20
 
 ### Features — Multi-Way Group DMs, Universal Document Viewer, Paginated MCP Downloads & Web UI Polish
