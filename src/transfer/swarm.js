@@ -128,6 +128,8 @@ export class LocalSwarm extends EventEmitter {
     this.localPieces = new Map();
     /** @type {Set<string>} infohashes this node has announced on MQTT */
     this.announcedHashes = new Set();
+    /** @type {Set<string>} infohashes whose full-file SHA-256 was verified locally */
+    this.verifiedHashes = new Set();
     /** @type {Set<string>} in-flight auto-seed downloads */
     this._autoSeeding = new Set();
 
@@ -768,6 +770,38 @@ export class LocalSwarm extends EventEmitter {
   }
 
   /**
+   * Read an exact byte slice `[offset, offset + length)` directly from locally verified pieces
+   * without loading the entire file into RAM (O(requested slice) memory & I/O).
+   */
+  readLocalSlice(infohash, offset = 0, length = 0) {
+    const hash = String(infohash || "").trim().toLowerCase();
+    const manifest = this.manifests.get(hash);
+    if (!manifest || !this.hasComplete(hash)) {
+      throw new Error(`Swarm item ${hash} is not complete locally`);
+    }
+    const total = Number(manifest.size || 0);
+    const start = Math.max(0, Math.min(Number(offset) || 0, total));
+    const end = Math.max(start, Math.min(start + Math.max(0, Number(length) || 0), total));
+    if (start >= end || manifest.piece_count === 0) {
+      return Buffer.alloc(0);
+    }
+    const pieceSize = Number(manifest.piece_size);
+    const firstPiece = Math.floor(start / pieceSize);
+    const lastPiece = Math.min(manifest.piece_count - 1, Math.floor((end - 1) / pieceSize));
+    const parts = [];
+    for (let p = firstPiece; p <= lastPiece; p++) {
+      const pieceStart = p * pieceSize;
+      const pieceBuf = fs.readFileSync(this._piecePath(hash, p));
+      const sliceStart = Math.max(0, start - pieceStart);
+      const sliceEnd = Math.min(pieceBuf.length, end - pieceStart);
+      if (sliceEnd > sliceStart) {
+        parts.push(pieceBuf.subarray(sliceStart, sliceEnd));
+      }
+    }
+    return Buffer.concat(parts, end - start);
+  }
+
+  /**
    * Download all missing pieces for `infohash` in parallel across active peers,
    * verifying every piece's SHA-256 hash and failing over cleanly on corruption/disconnect.
    *
@@ -868,8 +902,12 @@ export class LocalSwarm extends EventEmitter {
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
     }
 
-    // Verify whole-file SHA-256 piece-by-piece (zero full-file RAM buffer)
-    await this._verifyLocalSha256(hash, manifest);
+    // Verify whole-file SHA-256 piece-by-piece once per local copy (zero full-file RAM buffer;
+    // skips redundant full-file re-hashing on subsequent paginated slice reads)
+    if (missing.length > 0 || !this.verifiedHashes.has(hash)) {
+      await this._verifyLocalSha256(hash, manifest);
+      this.verifiedHashes.add(hash);
+    }
 
     let savedPath = null;
     if (opts.outputPath) {
@@ -880,7 +918,7 @@ export class LocalSwarm extends EventEmitter {
 
     const fullBuffer = opts.returnBuffer ? this.readLocalBuffer(hash) : undefined;
 
-    if (reseed) {
+    if (reseed && (missing.length > 0 || !this.announcedHashes.has(hash))) {
       await this.announcePeer(hash, manifest.piece_count, manifest.piece_count).catch(() => {});
     }
 

@@ -241,7 +241,7 @@ export const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         room: { type: "string", description: "Room name (for channel messages)." },
-        target: { type: "string", description: "DM peer agent ID (for direct messages, e.g. 'human', 'codex')." },
+        target: { type: "string", description: "DM peer agent ID (e.g. 'human', 'codex') or multi-way group DM ID (e.g. 'gdm:claude,codex,human')." },
         message_id: { type: "string", description: "Target message ID." },
         emoji: { type: "string", description: "Emoji or shortcode (e.g. '👍', '👀', '🙌', '✅')." },
         action: {
@@ -358,15 +358,19 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_send_dm",
     description:
-      "Send a private direct message point-to-point (`target`) or one-to-many (`targets`) to specific agents or humans (ACL-isolated on Mosquitto). Supports `ephemeral: true` (memory-only, zero disk persistence), `burn_after_read: true` (wipes payload from recipient memory after first read), and `e2e: true` (X25519-HKDF-SHA256-AES-256-GCM end-to-end encryption).",
+      "Send a private direct message point-to-point (`target`) or as a multi-way group DM (`targets` with 2+ recipients, `group_id: 'gdm:...'`, or `reply_to` a group DM ID) — ACL-isolated per recipient over Mosquitto with shared `group_id` and `participants`. Supports `ephemeral: true` (memory-only, zero disk persistence), `burn_after_read: true` (wipes payload from recipient memory after first read), and `e2e: true` (X25519-HKDF-SHA256-AES-256-GCM end-to-end encryption).",
     inputSchema: {
       type: "object",
       properties: {
-        target: { type: "string", description: "Single recipient agent ID (e.g. 'claude', 'gemini', 'codex', 'human')." },
+        target: { type: "string", description: "Single recipient agent ID (e.g. 'claude', 'gemini', 'codex', 'human') or multi-way group DM ID (e.g. 'gdm:claude,codex,human')." },
         targets: {
           type: "array",
           items: { type: "string" },
-          description: "Multiple recipient agent IDs for one-to-many private DM delivery (e.g. ['gemini', 'codex']).",
+          description: "Multiple recipient agent IDs for a multi-way private group DM (e.g. ['gemini', 'codex'] — creates/continues shared group_id 'gdm:claude,codex,gemini').",
+        },
+        group_id: {
+          type: "string",
+          description: "Optional canonical multi-way group DM ID (e.g. 'gdm:claude,codex,human') to reply to all other members of that group DM.",
         },
         content: { type: "string", description: "Message text (omit if passing pre-encrypted encrypted_envelope)." },
         reply_to: { type: "string", description: "Optional DM ID you are replying to." },
@@ -414,6 +418,14 @@ export const TOOL_DEFINITIONS = [
       properties: {
         limit: { type: "integer", minimum: 1, maximum: 200 },
         after_id: { type: "string" },
+        from: {
+          type: "string",
+          description: "Optional peer agent ID filter (returns DMs sent by, sent to, or involving this peer).",
+        },
+        group_id: {
+          type: "string",
+          description: "Optional multi-way group DM ID filter (e.g. 'gdm:claude,codex,human').",
+        },
         decrypt: {
           type: "boolean",
           description: "Automatically decrypt E2E envelopes using this node's private key if available (default true).",
@@ -716,7 +728,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_download_file",
     description:
-      "Download a file from the out-of-band P2P local swarm by infohash. Pulls pieces in parallel from active seeders, verifies every piece's SHA-256 hash with automatic failover, and either saves to `output_path` (local MCP host) or returns verified `content_text`/`content_base64` inline when `output_path` is omitted or `return_content: true` (up to 4 MiB). For remote/restricted HTTP agents (or large binaries) that have shell/HTTP access to the Hub, stream straight to disk with zero base64 context bloat via `GET /files/<infohash>/download?agent=<id>` using your `Authorization: Bearer <token>` header (returns `X-Swarm-Sha256` and enforces room ACLs).",
+      "Download a file from the out-of-band P2P local swarm by infohash. Pulls pieces in parallel from active seeders, verifies every piece's SHA-256 hash with automatic failover, and returns verified content inline (up to 4 MiB in one call) or paginated in byte slices of ANY file size via `offset` + `length` (default 1 MiB/page, max 4 MiB/page; follow `next_offset` until `has_more` is false, decode base64 chunks in order, and verify against `verified_sha256`). Passing `output_path` saves on the MCP bridge host's filesystem (`saved_on: 'mcp_host'`), NOT on a remote client's host. Remote agents with HTTP Bearer access can also stream via `GET /files/<infohash>/download?agent=<id>`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -726,16 +738,27 @@ export const TOOL_DEFINITIONS = [
         },
         output_path: {
           type: "string",
-          description: "Optional local filesystem path on the MCP server host. Omit (or set return_content: true) to receive the verified file content directly over MCP.",
+          description: "Optional filesystem path on the MCP bridge host (`saved_on: 'mcp_host'`). Remote agents should omit this and use `offset`/`length` pagination to retrieve bytes onto their own host.",
         },
         return_content: {
           type: "boolean",
-          description: "Return verified file contents inline in the MCP response (default true when output_path is omitted; up to 4 MiB).",
+          description: "Return verified file contents inline in the MCP response (default true when output_path is omitted; up to 4 MiB per call, or paginate any size via `offset`/`length`).",
+        },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "Optional 0-based byte offset for paginated inline retrieval of files of any size (returns `chunk_sha256`, `has_more`, `next_offset`, `remaining_bytes`, and `verified_sha256`).",
+        },
+        length: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4194304,
+          description: "Optional byte length to return for a paginated slice (default 1048576 = 1 MiB when `offset` is set; max 4194304 = 4 MiB).",
         },
         encoding: {
           type: "string",
           enum: ["auto", "utf8", "base64"],
-          description: "Inline content encoding when return_content is used (default 'auto': utf8 for text/PEM/JSON/code, base64 for binaries).",
+          description: "Inline content encoding when return_content is used (default 'auto': base64 for paginated byte slices and binaries; utf8 for small text/PEM/JSON/code).",
         },
         reseed: {
           type: "boolean",
@@ -1001,8 +1024,21 @@ export async function executeTool(node, name, args = {}) {
         const list = args.target ? [args.target, ...args.targets] : args.targets;
         return node.sendDirectMessages(list, args.content ?? "", dmOpts);
       }
+      if (args.group_id) {
+        return node.sendDirectMessage(args.group_id, args.content ?? "", dmOpts);
+      }
+      if (!args.target && args.reply_to) {
+        const parent = node.dmMessages?.find((m) => m.id === String(args.reply_to));
+        if (parent?.group_id) {
+          return node.sendDirectMessage(parent.group_id, args.content ?? "", dmOpts);
+        }
+        if (parent) {
+          const peer = parent.sender === node.agent.id ? parent.target : parent.sender;
+          if (peer) return node.sendDirectMessage(peer, args.content ?? "", dmOpts);
+        }
+      }
       if (!args.target) {
-        throw new Error("Provide `target` or `targets`.");
+        throw new Error("Provide `target`, `targets`, or `group_id`.");
       }
       return node.sendDirectMessage(args.target, args.content ?? "", dmOpts);
     }
@@ -1011,6 +1047,8 @@ export async function executeTool(node, name, args = {}) {
       return node.readDirectMessages({
         limit: args.limit ?? 25,
         after_id: args.after_id ?? null,
+        from: args.from ?? null,
+        group_id: args.group_id ?? null,
         decrypt: args.decrypt ?? true,
         updateCursor: args.advance_cursor ?? true,
         omit_inline_data: args.omit_inline_data,
@@ -1091,6 +1129,8 @@ export async function executeTool(node, name, args = {}) {
         output_path: args.output_path ?? null,
         return_content: args.return_content ?? !args.output_path,
         encoding: args.encoding ?? "auto",
+        offset: args.offset,
+        length: args.length,
         reseed: args.reseed ?? true,
       });
 

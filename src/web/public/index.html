@@ -125,6 +125,38 @@
       font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
       color: var(--muted); padding: 8px 8px 6px;
     }
+    .section-toggle {
+      background: transparent; border: none; padding: 0; margin: 0;
+      font: inherit; font-size: 11px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--muted); cursor: pointer;
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .section-toggle:hover { color: var(--text); }
+    .nav-right {
+      display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+    }
+    .nav-act {
+      opacity: 0; max-width: 0; padding: 0; overflow: hidden; pointer-events: none;
+      background: transparent; border: none; color: var(--muted);
+      font-size: 11px; line-height: 1; border-radius: 4px; cursor: pointer;
+      transition: opacity 0.12s, background 0.12s, color 0.12s;
+    }
+    .nav-item:hover .nav-act,
+    .nav-act.pinned,
+    .nav-act:focus-visible {
+      opacity: 0.88; max-width: 24px; padding: 2px 4px; pointer-events: auto;
+    }
+    .nav-act:hover { background: rgba(255, 255, 255, 0.09); color: var(--text); opacity: 1; }
+    .nav-act.pinned { color: var(--claude); }
+    .nav-overflow-btn {
+      width: 100%; background: transparent; border: none; color: var(--muted);
+      font-size: 11.5px; text-align: left; padding: 5px 10px; border-radius: 6px;
+      cursor: pointer; margin-bottom: 2px;
+    }
+    .nav-overflow-btn:hover { background: var(--bg-hover); color: var(--text); }
+    @media (hover: none) {
+      .nav-act { opacity: 0.72; max-width: 24px; padding: 2px 4px; pointer-events: auto; }
+    }
     .icon-btn {
       background: transparent; color: var(--muted); border: 1px solid var(--border);
       border-radius: 6px; padding: 2px 7px; font-size: 12px; cursor: pointer;
@@ -278,7 +310,43 @@
     }
     .mention {
       background: rgba(96, 165, 250, 0.18); color: #93c5fd;
+      border: 1px solid rgba(96, 165, 250, 0.24);
       padding: 0 5px; border-radius: 4px; font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s, color 0.12s;
+    }
+    .mention:hover {
+      background: rgba(96, 165, 250, 0.30);
+      border-color: rgba(96, 165, 250, 0.55);
+      color: #bfdbfe;
+    }
+    .channel-mention {
+      display: inline;
+      font-weight: 600;
+      background: rgba(52, 211, 153, 0.14);
+      color: #6ee7b7;
+      border: 1px solid rgba(52, 211, 153, 0.24);
+      padding: 0 5px;
+      border-radius: 4px;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.12s, border-color 0.12s, color 0.12s;
+    }
+    .channel-mention:hover {
+      background: rgba(52, 211, 153, 0.24);
+      border-color: rgba(52, 211, 153, 0.55);
+      color: #a7f3d0;
+    }
+    .chat-link {
+      color: var(--accent);
+      text-decoration: underline;
+      text-decoration-color: rgba(96, 165, 250, 0.45);
+      text-underline-offset: 2px;
+      word-break: break-word;
+    }
+    .chat-link:hover {
+      color: #93c5fd;
+      text-decoration-color: #93c5fd;
     }
     .msg.action-msg { align-items: center; padding: 5px 10px; }
     .msg.action-msg .avatar { width: 24px; height: 24px; font-size: 10px; border-radius: 6px; margin-top: 0; }
@@ -315,6 +383,22 @@
       color: #f87171; background: rgba(248, 113, 113, 0.14);
       padding: 1px 6px; border-radius: 4px;
     }
+    .rtf-pill {
+      color: #c084fc; background: rgba(192, 132, 252, 0.15);
+      padding: 1px 6px; border-radius: 4px;
+    }
+    .txt-pill {
+      color: #93c5fd; background: rgba(147, 197, 253, 0.14);
+      padding: 1px 6px; border-radius: 4px;
+    }
+    .data-pill {
+      color: #34d399; background: rgba(52, 211, 153, 0.14);
+      padding: 1px 6px; border-radius: 4px;
+    }
+    .code-pill {
+      color: #fbbf24; background: rgba(251, 191, 36, 0.14);
+      padding: 1px 6px; border-radius: 4px;
+    }
     .att-sub {
       font-size: 11px; font-family: var(--mono); color: var(--muted); margin-top: 3px;
       display: flex; gap: 8px; flex-wrap: wrap;
@@ -344,18 +428,36 @@
     /* Reactions */
     .msg-actions { display: flex; align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
     .rxn {
-      font-size: 12px; padding: 2px 7px; border-radius: 999px;
-      background: var(--bg-card); border: 1px solid var(--border); color: var(--text);
-      cursor: pointer;
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 12px; line-height: 1.35; padding: 3px 9px; border-radius: 999px;
+      background: var(--bg-card); border: 1px solid var(--border); color: var(--muted);
+      cursor: pointer; transition: background 0.12s, border-color 0.12s, color 0.12s;
     }
-    .rxn:hover { border-color: var(--accent); }
-    .msg-tools { opacity: 0; transition: opacity 0.12s; display: inline-flex; gap: 4px; margin-left: 4px; }
+    .rxn:hover { color: var(--text); border-color: rgba(148, 163, 184, 0.55); background: var(--bg-hover); }
+    .rxn.mine {
+      background: rgba(96, 165, 250, 0.16);
+      border-color: rgba(96, 165, 250, 0.65);
+      color: #dbeafe;
+      font-weight: 600;
+    }
+    .rxn.mine:hover {
+      background: rgba(96, 165, 250, 0.25);
+      border-color: rgba(147, 197, 253, 0.85);
+      color: #eff6ff;
+    }
+    .rxn-count { font-variant-numeric: tabular-nums; }
+    .msg-tools { opacity: 0; transition: opacity 0.12s; display: inline-flex; flex-wrap: wrap; gap: 4px; margin-left: 4px; }
     .msg:hover .msg-tools { opacity: 1; }
     .mini-btn {
       background: transparent; border: 1px solid var(--border); color: var(--muted);
       border-radius: 5px; padding: 1px 6px; font-size: 11px; cursor: pointer;
     }
     .mini-btn:hover { color: var(--text); background: var(--bg-hover); }
+    .mini-btn.quick-rxn.mine {
+      background: rgba(96, 165, 250, 0.18);
+      border-color: rgba(96, 165, 250, 0.6);
+      color: #dbeafe;
+    }
 
     .typing-bar {
       min-height: 20px; padding: 0 20px 6px; font-size: 12px; color: var(--muted);
@@ -624,6 +726,113 @@
       font-size: 10px; vertical-align: -2px; color: var(--human);
     }
 
+    /* Universal document viewer styles (TXT, RTF, DOCX, CSV/TSV, JSON, Diff, Code, SVG, HTML) */
+    .doc-notice {
+      margin: 0 0 12px; padding: 8px 11px; border-radius: 7px; font-size: 12px;
+      background: rgba(96, 165, 250, 0.1); border: 1px solid rgba(96, 165, 250, 0.28);
+      color: #bfdbfe; line-height: 1.45;
+    }
+    .doc-notice.warn {
+      background: rgba(251, 191, 36, 0.11); border-color: rgba(251, 191, 36, 0.34);
+      color: #fde68a;
+    }
+    .doc-lines {
+      font-family: var(--mono); font-size: 12px; line-height: 1.56;
+      background: #080c14; border: 1px solid var(--border); border-radius: 8px;
+      overflow-x: auto; padding: 8px 0;
+    }
+    .doc-lines.wrap .doc-lc { white-space: pre-wrap; word-break: break-word; }
+    .doc-line {
+      display: flex; align-items: baseline; padding: 0 12px 0 0; min-height: 1.56em;
+    }
+    .doc-line:hover { background: rgba(255, 255, 255, 0.03); }
+    .doc-ln {
+      flex: 0 0 auto; min-width: 44px; padding: 0 10px 0 8px; text-align: right;
+      color: #4b5c78; user-select: none; -webkit-user-select: none;
+      border-right: 1px solid rgba(37, 48, 71, 0.6); margin-right: 10px;
+      font-variant-numeric: tabular-nums;
+    }
+    .doc-lc {
+      flex: 1 1 auto; min-width: 0; white-space: pre; color: #dbe7f7; tab-size: 4;
+    }
+    .doc-diff-add { background: rgba(34, 197, 94, 0.13); }
+    .doc-diff-add .doc-lc { color: #bbf7d0; }
+    .doc-diff-del { background: rgba(248, 113, 113, 0.14); }
+    .doc-diff-del .doc-lc { color: #fecaca; }
+    .doc-diff-hunk { background: rgba(56, 189, 248, 0.13); }
+    .doc-diff-hunk .doc-lc { color: #7dd3fc; }
+    .doc-diff-head .doc-lc { color: #f8fafc; font-weight: 700; }
+
+    .tok-key { color: #7dd3fc; }
+    .tok-str { color: #86efac; }
+    .tok-num { color: #fbbf24; }
+    .tok-kw { color: #c084fc; }
+    .tok-bool { color: #f472b6; }
+    .tok-com { color: #64748b; font-style: italic; }
+    .tok-tag { color: #60a5fa; }
+    .tok-attr { color: #a5f3fc; }
+    .tok-sec { color: #fbbf24; font-weight: 700; }
+    .tok-err { color: #f87171; font-weight: 700; }
+    .tok-warn { color: #fbbf24; font-weight: 700; }
+    .tok-info { color: #60a5fa; font-weight: 600; }
+    .tok-ts { color: #64748b; }
+
+    .doc-table-wrap {
+      overflow: auto; max-height: calc(100vh - 140px);
+      border: 1px solid var(--border); border-radius: 8px; background: #080c14;
+    }
+    .doc-table {
+      width: 100%; border-collapse: collapse; font-size: 12px; font-family: var(--mono);
+    }
+    .doc-table th, .doc-table td {
+      padding: 6px 10px; border-bottom: 1px solid rgba(37, 48, 71, 0.72);
+      border-right: 1px solid rgba(37, 48, 71, 0.45); text-align: left;
+      vertical-align: top; white-space: pre-wrap; max-width: 340px; word-break: break-word;
+    }
+    .doc-table thead th {
+      position: sticky; top: 0; z-index: 2; background: var(--bg-elev);
+      color: #f3f7ff; font-weight: 700; border-bottom: 1px solid var(--border);
+    }
+    .doc-table tbody tr:nth-child(even) { background: rgba(255, 255, 255, 0.02); }
+    .doc-table tbody tr:hover { background: rgba(96, 165, 250, 0.08); }
+    .doc-table .doc-row-idx {
+      color: #4b5c78; text-align: right; user-select: none; width: 1%; white-space: nowrap;
+      background: rgba(15, 20, 30, 0.55); font-variant-numeric: tabular-nums;
+    }
+
+    .doc-rich p { margin: 0.48em 0; }
+    .doc-rich .doc-rich-empty { min-height: 0.7em; }
+    .doc-rich table {
+      width: 100%; border-collapse: collapse; margin: 0.8em 0; font-size: 12.5px;
+    }
+    .doc-rich th, .doc-rich td {
+      border: 1px solid var(--border); padding: 6px 9px; text-align: left; vertical-align: top;
+    }
+    .doc-rich th { background: var(--bg-elev); color: #f3f7ff; font-weight: 700; }
+
+    .doc-svg-stage {
+      display: flex; align-items: center; justify-content: center; min-height: 220px;
+      padding: 20px; border-radius: 8px; border: 1px solid var(--border);
+      background-color: #111827;
+      background-image:
+        linear-gradient(45deg, rgba(255,255,255,0.04) 25%, transparent 25%),
+        linear-gradient(-45deg, rgba(255,255,255,0.04) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, rgba(255,255,255,0.04) 75%),
+        linear-gradient(-45deg, transparent 75%, rgba(255,255,255,0.04) 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    }
+    .doc-svg-stage img {
+      max-width: 100%; max-height: 72vh; display: block; object-fit: contain;
+    }
+    .doc-html-wrap {
+      display: flex; flex-direction: column; height: calc(100vh - 135px); gap: 8px;
+    }
+    .doc-html-frame {
+      flex: 1; width: 100%; border: 1px solid var(--border); border-radius: 8px;
+      background: #ffffff;
+    }
+
     /* Full-viewport image lightbox with continuous pinch-zoom, wheel-zoom, and drag-pan */
     .img-lightbox {
       position: fixed; inset: 0; z-index: 120;
@@ -663,6 +872,45 @@
       border-radius: 4px; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
       user-select: none; -webkit-user-select: none; -webkit-user-drag: none;
       pointer-events: none;
+    }
+
+    /* Multi-way Group DM picker modal */
+    .gdm-modal-backdrop {
+      position: fixed; inset: 0; z-index: 115; display: none;
+      align-items: center; justify-content: center; padding: 16px;
+      background: rgba(5, 8, 14, 0.72); backdrop-filter: blur(4px);
+    }
+    .gdm-modal-backdrop.open { display: flex; }
+    .gdm-modal {
+      width: 100%; max-width: 400px; max-height: 82vh;
+      display: flex; flex-direction: column;
+      background: var(--bg-elev); border: 1px solid var(--border);
+      border-radius: 12px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+      overflow: hidden;
+    }
+    .gdm-modal-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 14px; border-bottom: 1px solid var(--border);
+    }
+    .gdm-modal-head h3 { margin: 0; font-size: 14px; color: var(--text); }
+    .gdm-modal-sub {
+      padding: 8px 14px 4px; font-size: 12px; color: var(--muted); line-height: 1.4;
+    }
+    .gdm-peer-list {
+      flex: 1; overflow-y: auto; padding: 8px 10px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .gdm-peer-opt {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 10px; border-radius: 7px; border: 1px solid transparent;
+      cursor: pointer; font-size: 13px; color: var(--text);
+    }
+    .gdm-peer-opt:hover { background: var(--bg-hover); }
+    .gdm-peer-opt.selected { background: rgba(96, 165, 250, 0.14); border-color: rgba(96, 165, 250, 0.35); }
+    .gdm-peer-opt input { accent-color: var(--accent); margin: 0; cursor: pointer; }
+    .gdm-modal-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 10px 14px; border-top: 1px solid var(--border);
     }
     .md-doc .md-check.checked {
       background: rgba(52, 211, 153, 0.18); border-color: rgba(52, 211, 153, 0.55);
@@ -835,6 +1083,15 @@
         <div id="roomList"></div>
 
         <div class="section-head" style="margin-top: 12px;">
+          <button type="button" class="section-toggle" id="groupDmToggleBtn" aria-expanded="true" title="Collapse or expand Group DMs">▾ Group DMs</button>
+          <span class="nav-right">
+            <span class="badge unread" id="groupDmCollapsedUnread" style="display:none;"></span>
+            <button class="icon-btn" id="newGroupDmBtn" title="Start a multi-way group DM">+ Group</button>
+          </span>
+        </div>
+        <div id="groupDmList"></div>
+
+        <div class="section-head" style="margin-top: 12px;">
           <span>Direct Messages</span>
         </div>
         <div id="dmList"></div>
@@ -897,7 +1154,7 @@
       <div class="drawer-body" id="swarmDrawerBody"></div>
     </aside>
 
-    <aside class="md-pane" id="mdPane" aria-label="Markdown document viewer">
+    <aside class="md-pane" id="mdPane" aria-label="Document viewer">
       <div class="md-resizer" id="mdResizer" role="separator" aria-orientation="vertical" aria-label="Resize document pane" title="Drag to resize · Double-click to reset"></div>
       <div class="md-head">
         <div class="md-head-top">
@@ -919,6 +1176,24 @@
       </div>
       <div class="md-body" id="mdModalBody"></div>
     </aside>
+  </div>
+
+  <div class="gdm-modal-backdrop" id="groupDmModal" role="dialog" aria-modal="true" aria-label="Start multi-way group DM">
+    <div class="gdm-modal">
+      <div class="gdm-modal-head">
+        <h3>👥 New Multi-Way Group DM</h3>
+        <button type="button" class="md-close-btn" id="groupDmCloseBtn" aria-label="Close">&times;</button>
+      </div>
+      <div class="gdm-modal-sub">Pick 2 or more peers to open a private ACL-isolated multi-way DM session together.</div>
+      <div class="gdm-peer-list" id="groupDmPeerList"></div>
+      <div class="gdm-modal-foot">
+        <span id="groupDmSelectedHint" style="font-size:11.5px; color:var(--muted);">Select at least 2 peers</span>
+        <span style="display:inline-flex; gap:6px;">
+          <button type="button" class="btn secondary" id="groupDmCancelBtn">Cancel</button>
+          <button type="button" class="btn" id="groupDmStartBtn" disabled>Start Group DM</button>
+        </span>
+      </div>
+    </div>
   </div>
 
   <div class="img-lightbox" id="imgLightbox" role="dialog" aria-modal="true" aria-label="Image preview">
@@ -973,7 +1248,155 @@
       activeDraftKey: null,
       unreadRooms: new Map(),
       unreadDms: new Map(),
+      customGroupDms: new Set(),
+      pinnedGroupDms: new Set(),
+      hiddenGroupDms: new Set(),
+      groupDmsCollapsed: false,
+      groupDmsShowAll: false,
     };
+
+    const GROUP_DM_MAX_VISIBLE = 4;
+    const GROUP_DM_STALE_MS = 7 * 24 * 60 * 60 * 1000;
+
+    function isGroupDmTarget(target) {
+      return typeof target === "string" && target.startsWith("gdm:");
+    }
+
+    function parseGroupDmMembers(groupId) {
+      if (!isGroupDmTarget(groupId)) return [];
+      return groupId
+        .slice(4)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+
+    function buildGroupDmId(members) {
+      const unique = [...new Set(members.map((m) => String(m || "").trim().toLowerCase()).filter(Boolean))].sort();
+      return unique.length >= 3 ? `gdm:${unique.join(",")}` : "";
+    }
+
+    function dmThreadKey(dm, myId) {
+      if (dm?.group_id && isGroupDmTarget(dm.group_id)) return dm.group_id;
+      if (Array.isArray(dm?.participants) && dm.participants.length >= 3) {
+        return buildGroupDmId(dm.participants);
+      }
+      if (dm?.target && isGroupDmTarget(dm.target)) return dm.target;
+      return dm?.sender === myId ? (dm.target || dm.recipient) : dm?.sender;
+    }
+
+    function formatGroupDmTitle(groupId, myId) {
+      const members = parseGroupDmMembers(groupId);
+      const others = members.filter((m) => m !== myId);
+      const list = others.length > 0 ? others : members;
+      return list.map((m) => state.onlineAgents.get(m)?.display_name || m).join(", ");
+    }
+
+    function groupDmsStorageKey() {
+      const id = state.whoami?.agent?.id;
+      return id && id !== "human" ? `agentchat_gdms:${id}` : "agentchat_gdms";
+    }
+
+    function groupDmPrefsStorageKey() {
+      const id = state.whoami?.agent?.id;
+      return id && id !== "human" ? `agentchat_gdm_prefs:${id}` : "agentchat_gdm_prefs";
+    }
+
+    function loadPersistedGroupDms() {
+      try {
+        const raw = localStorage.getItem(groupDmsStorageKey());
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            for (const g of parsed) {
+              if (isGroupDmTarget(g) && parseGroupDmMembers(g).length >= 3) {
+                state.customGroupDms.add(g);
+              }
+            }
+          }
+        }
+      } catch {}
+      try {
+        const rawPrefs = localStorage.getItem(groupDmPrefsStorageKey());
+        if (rawPrefs) {
+          const prefs = JSON.parse(rawPrefs);
+          if (Array.isArray(prefs?.pinned)) {
+            for (const g of prefs.pinned) if (isGroupDmTarget(g)) state.pinnedGroupDms.add(g);
+          }
+          if (Array.isArray(prefs?.hidden)) {
+            for (const g of prefs.hidden) if (isGroupDmTarget(g)) state.hiddenGroupDms.add(g);
+          }
+          if (typeof prefs?.collapsed === "boolean") {
+            state.groupDmsCollapsed = prefs.collapsed;
+          }
+        }
+      } catch {}
+    }
+
+    function persistCustomGroupDms() {
+      try {
+        localStorage.setItem(groupDmsStorageKey(), JSON.stringify([...state.customGroupDms]));
+      } catch {}
+    }
+
+    function persistGroupDmPrefs() {
+      try {
+        localStorage.setItem(
+          groupDmPrefsStorageKey(),
+          JSON.stringify({
+            pinned: [...state.pinnedGroupDms],
+            hidden: [...state.hiddenGroupDms],
+            collapsed: Boolean(state.groupDmsCollapsed),
+          })
+        );
+      } catch {}
+    }
+
+    function dmTimestampMs(dm) {
+      if (!dm) return 0;
+      if (dm.ts) {
+        const t = Date.parse(dm.ts);
+        if (Number.isFinite(t)) return t;
+      }
+      const m = /^(\d{10,16})-/.exec(String(dm.id || ""));
+      return m ? Number(m[1]) : 0;
+    }
+
+    function partitionGroupDmThreads(groupIds, { lastActivityByKey, unreadMap, draftKeys, activeDm, pinnedSet, hiddenSet, nowMs = Date.now(), maxVisible = GROUP_DM_MAX_VISIBLE, staleMs = GROUP_DM_STALE_MS }) {
+      const ranked = [...groupIds].sort((a, b) => {
+        const pa = pinnedSet.has(a) ? 0 : 1;
+        const pb = pinnedSet.has(b) ? 0 : 1;
+        if (pa !== pb) return pa - pb;
+        const ua = (unreadMap.get(a) || 0) > 0 ? 0 : 1;
+        const ub = (unreadMap.get(b) || 0) > 0 ? 0 : 1;
+        if (ua !== ub) return ua - ub;
+        const ta = lastActivityByKey.get(a) || 0;
+        const tb = lastActivityByKey.get(b) || 0;
+        if (ta !== tb) return tb - ta;
+        return a.localeCompare(b);
+      });
+
+      const primary = [];
+      const overflow = [];
+      for (const gId of ranked) {
+        const isPinned = pinnedSet.has(gId);
+        const isActive = activeDm === gId;
+        const hasUnread = (unreadMap.get(gId) || 0) > 0;
+        const hasDraft = draftKeys.has(`dm:${gId}`);
+        const isHidden = hiddenSet.has(gId);
+        const lastTs = lastActivityByKey.get(gId) || 0;
+        const isStale = lastTs > 0 && nowMs - lastTs > staleMs;
+
+        if (isPinned || isActive || hasUnread || hasDraft) {
+          primary.push(gId);
+        } else if (!isHidden && !isStale && primary.length < maxVisible) {
+          primary.push(gId);
+        } else {
+          overflow.push(gId);
+        }
+      }
+      return { primary, overflow, all: ranked };
+    }
 
     function updateDocumentTitle() {
       let total = 0;
@@ -1171,7 +1594,55 @@
       return count >= 1;
     }
 
-    function renderMarkdown(text, { jumboEmoji = false } = {}) {
+    function sanitizeSafeHttpUrl(escapedOrRaw) {
+      const raw = String(escapedOrRaw || "")
+        .replace(/&amp;/g, "&")
+        .trim();
+      if (!raw || /[\s<>"'`\x00-\x1f\x7f]/.test(raw)) return null;
+      try {
+        const u = new URL(raw);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+        if (!u.hostname) return null;
+        return u.href;
+      } catch {
+        return null;
+      }
+    }
+
+    function splitBareUrlTrailing(escapedUrl) {
+      let url = escapedUrl;
+      let trailing = "";
+      while (url.length > 0) {
+        const last = url[url.length - 1];
+        if (/[.,;:!?]/.test(last)) {
+          trailing = last + trailing;
+          url = url.slice(0, -1);
+          continue;
+        }
+        if (last === ")") {
+          const opens = (url.match(/\(/g) || []).length;
+          const closes = (url.match(/\)/g) || []).length;
+          if (closes > opens) {
+            trailing = last + trailing;
+            url = url.slice(0, -1);
+            continue;
+          }
+        }
+        if (last === "]") {
+          const opens = (url.match(/\[/g) || []).length;
+          const closes = (url.match(/\]/g) || []).length;
+          if (closes > opens) {
+            trailing = last + trailing;
+            url = url.slice(0, -1);
+            continue;
+          }
+        }
+        break;
+      }
+      return { url, trailing };
+    }
+
+    function renderMarkdown(text, { jumboEmoji = false, knownRooms = null } = {}) {
       const preserved = [];
       let html = esc(text);
       html = html.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
@@ -1187,10 +1658,73 @@
         preserved.push(`<code>${code}</code>`);
         return `@@PRESERVED_${idx}@@`;
       });
+      // Safe Markdown links: [label](https://...) — strictly http:/https:, opens in new tab with noopener/noreferrer
+      html = html.replace(
+        /\[([^\]\n]+)\]\((https?:\/\/(?:[^\s<>"'`()]|\([^\s<>"'`()]*\))+)\)/gi,
+        (full, label, rawUrl) => {
+          const safeHref = sanitizeSafeHttpUrl(rawUrl);
+          if (!safeHref) return full;
+          const idx = preserved.length;
+          const formattedLabel = expandShortcodes(label).replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+          preserved.push(
+            `<a class="chat-link" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer nofollow">${formattedLabel}</a>`
+          );
+          return `@@PRESERVED_${idx}@@`;
+        }
+      );
+      // Safe bare URL auto-linking (http:// and https:// only, preserving code/attributes/trailing punctuation)
+      html = html.replace(/(^|[\s([{"'>])(https?:\/\/[^\s<>"'`]+)/gi, (full, prefix, candidate) => {
+        const entityCut = candidate.search(/&(?:quot|lt|gt);/i);
+        const head = entityCut >= 0 ? candidate.slice(0, entityCut) : candidate;
+        const rest = entityCut >= 0 ? candidate.slice(entityCut) : "";
+        const { url, trailing } = splitBareUrlTrailing(head);
+        const safeHref = sanitizeSafeHttpUrl(url);
+        if (!safeHref) return full;
+        const idx = preserved.length;
+        preserved.push(
+          `<a class="chat-link" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer nofollow">${url}</a>`
+        );
+        return `${prefix}@@PRESERVED_${idx}@@${trailing}${rest}`;
+      });
+      // Clickable #channel pills — strictly matched against known rooms so #1, #ff00aa, #include never false-match
+      let roomSet = null;
+      if (knownRooms && typeof knownRooms.has === "function") {
+        roomSet = knownRooms;
+      } else if (Array.isArray(knownRooms)) {
+        roomSet = new Set(knownRooms.map((r) => String(r || "").toLowerCase()).filter(Boolean));
+      } else if (typeof state !== "undefined" && Array.isArray(state?.rooms)) {
+        roomSet = new Set(state.rooms.map((r) => String(r?.room || "").toLowerCase()).filter(Boolean));
+      }
+      if (roomSet && roomSet.size > 0) {
+        html = html.replace(/(^|[\s([{"'*])#([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})/g, (full, prefix, rawRoom) => {
+          let roomName = rawRoom;
+          let trailing = "";
+          if (!roomSet.has(roomName.toLowerCase())) {
+            const m = /^(.+?)([._-]+)$/.exec(roomName);
+            if (m && roomSet.has(m[1].toLowerCase())) {
+              roomName = m[1];
+              trailing = m[2];
+            } else {
+              return full;
+            }
+          }
+          const canonical = roomName.toLowerCase();
+          const idx = preserved.length;
+          preserved.push(
+            `<a class="channel-mention" href="#room/${encodeURIComponent(canonical)}" data-room="${esc(canonical)}" title="Jump to #${esc(canonical)}">#${esc(roomName)}</a>`
+          );
+          return `${prefix}@@PRESERVED_${idx}@@${trailing}`;
+        });
+      }
       html = expandShortcodes(html);
       html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
       html = html.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?]|$)/g, "$1<em>$2</em>");
-      html = html.replace(/(^|[\s([{"'])(@[a-zA-Z0-9._-]+)/g, '$1<span class="mention">$2</span>');
+      html = html.replace(/(^|[\s([{"'*>])(@[a-zA-Z0-9][a-zA-Z0-9._-]*)/g, (_, prefix, rawMention) => {
+        const m = /^(@.+?)([._-]+)$/.exec(rawMention);
+        const tag = m ? m[1] : rawMention;
+        const trailing = m ? m[2] : "";
+        return `${prefix}<span class="mention" data-mention="${esc(tag)}" title="Click to mention ${esc(tag)}">${esc(tag)}</span>${trailing}`;
+      });
       if (jumboEmoji) {
         html = html
           .split("\n")
@@ -1201,7 +1735,8 @@
       return html;
     }
 
-    const MD_MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
+    const DOC_MAX_PREVIEW_BYTES = 4 * 1024 * 1024;
+    const MD_MAX_PREVIEW_BYTES = DOC_MAX_PREVIEW_BYTES;
     const mdContentCache = new Map();
     const mdRenderedHtmlCache = new Map();
     const inlineMdRegistry = new Map();
@@ -1210,6 +1745,7 @@
       docType: "markdown",
       mode: "rendered",
       rawText: "",
+      plainText: "",
       renderedHtml: "",
       activeKey: "",
       activeBlobUrl: null,
@@ -1217,6 +1753,86 @@
       dlUrl: "#",
       loadSeq: 0,
     };
+
+    const CODE_EXT_META = {
+      js: { label: "JS", lang: "js" },
+      mjs: { label: "JS", lang: "js" },
+      cjs: { label: "JS", lang: "js" },
+      jsx: { label: "JSX", lang: "js" },
+      ts: { label: "TS", lang: "js" },
+      tsx: { label: "TSX", lang: "js" },
+      py: { label: "PY", lang: "py" },
+      rs: { label: "RUST", lang: "c" },
+      go: { label: "GO", lang: "c" },
+      c: { label: "C", lang: "c" },
+      h: { label: "C/H", lang: "c" },
+      cc: { label: "C++", lang: "c" },
+      cpp: { label: "C++", lang: "c" },
+      cxx: { label: "C++", lang: "c" },
+      hpp: { label: "C++", lang: "c" },
+      hh: { label: "C++", lang: "c" },
+      java: { label: "JAVA", lang: "c" },
+      kt: { label: "KOTLIN", lang: "c" },
+      kts: { label: "KOTLIN", lang: "c" },
+      swift: { label: "SWIFT", lang: "c" },
+      rb: { label: "RUBY", lang: "py" },
+      php: { label: "PHP", lang: "c" },
+      sh: { label: "SH", lang: "sh" },
+      bash: { label: "BASH", lang: "sh" },
+      zsh: { label: "ZSH", lang: "sh" },
+      fish: { label: "FISH", lang: "sh" },
+      ps1: { label: "PS1", lang: "sh" },
+      bat: { label: "BAT", lang: "sh" },
+      cmd: { label: "CMD", lang: "sh" },
+      sql: { label: "SQL", lang: "sql" },
+      css: { label: "CSS", lang: "css" },
+      scss: { label: "SCSS", lang: "css" },
+      less: { label: "LESS", lang: "css" },
+      lua: { label: "LUA", lang: "py" },
+      r: { label: "R", lang: "py" },
+      zig: { label: "ZIG", lang: "c" },
+      nim: { label: "NIM", lang: "py" },
+      ex: { label: "ELIXIR", lang: "py" },
+      exs: { label: "ELIXIR", lang: "py" },
+      erl: { label: "ERLANG", lang: "py" },
+      hs: { label: "HASKELL", lang: "py" },
+      scala: { label: "SCALA", lang: "c" },
+      dart: { label: "DART", lang: "c" },
+      pl: { label: "PERL", lang: "py" },
+      pm: { label: "PERL", lang: "py" },
+      proto: { label: "PROTO", lang: "c" },
+      graphql: { label: "GQL", lang: "c" },
+      gql: { label: "GQL", lang: "c" },
+      tf: { label: "HCL", lang: "sh" },
+      hcl: { label: "HCL", lang: "sh" },
+      nix: { label: "NIX", lang: "sh" },
+      cmake: { label: "CMAKE", lang: "sh" },
+      mk: { label: "MAKE", lang: "sh" },
+      asm: { label: "ASM", lang: "sh" },
+      s: { label: "ASM", lang: "sh" },
+      ld: { label: "LD", lang: "c" },
+      dts: { label: "DTS", lang: "c" },
+      dtsi: { label: "DTS", lang: "c" },
+      v: { label: "VERILOG", lang: "c" },
+      sv: { label: "SV", lang: "c" },
+      vhd: { label: "VHDL", lang: "c" },
+    };
+
+    const EXACT_CODE_NAMES = {
+      dockerfile: { label: "DOCKER", lang: "sh" },
+      makefile: { label: "MAKE", lang: "sh" },
+      "cmakelists.txt": { label: "CMAKE", lang: "sh" },
+      justfile: { label: "JUST", lang: "sh" },
+      vagrantfile: { label: "RUBY", lang: "py" },
+      gemfile: { label: "RUBY", lang: "py" },
+      podfile: { label: "RUBY", lang: "py" },
+    };
+
+    const EXACT_TEXT_NAMES = new Set([
+      "readme", "license", "licence", "changelog", "changes", "authors", "notice",
+      "todo", "notes", "hosts", "procfile", ".gitignore", ".gitattributes",
+      ".dockerignore", ".npmignore", ".env", ".env.example", ".editorconfig",
+    ]);
 
     function isMarkdownAttachment(name, mime) {
       const m = String(mime || "").split(";")[0].trim().toLowerCase();
@@ -1228,6 +1844,78 @@
       const m = String(mime || "").split(";")[0].trim().toLowerCase();
       if (m === "application/pdf") return true;
       return /\.pdf$/i.test(String(name || "").trim());
+    }
+
+    function detectViewableAttachment(name, mime) {
+      const rawName = String(name || "").trim();
+      const base = rawName.split(/[\\/]/).pop().toLowerCase();
+      const m = String(mime || "").split(";")[0].trim().toLowerCase();
+      const dotIdx = base.lastIndexOf(".");
+      const ext = dotIdx > 0 ? base.slice(dotIdx + 1) : "";
+
+      if (isMarkdownAttachment(rawName, m)) {
+        return { kind: "markdown", label: "MARKDOWN", pillClass: "md-pill", icon: "📝", title: "View formatted Markdown", renderedTab: "Rendered", rawTab: "Raw", isBinary: false };
+      }
+      if (isPdfAttachment(rawName, m)) {
+        return { kind: "pdf", label: "PDF", pillClass: "pdf-pill", icon: "📄", title: "View PDF in right pane", renderedTab: "Rendered", rawTab: "Raw", isBinary: true };
+      }
+      if (ext === "rtf" || m === "application/rtf" || m === "text/rtf") {
+        return { kind: "rtf", label: "RTF", pillClass: "rtf-pill", icon: "📃", title: "View formatted RTF document", renderedTab: "Rendered", rawTab: "Raw", isBinary: false };
+      }
+      if (ext === "docx" || m === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") {
+        return { kind: "docx", label: "DOCX", pillClass: "rtf-pill", icon: "📘", title: "View Word (.docx) document", renderedTab: "Document", rawTab: "Plain Text", isBinary: true };
+      }
+      if (ext === "csv" || m === "text/csv") {
+        return { kind: "csv", label: "CSV", pillClass: "data-pill", icon: "📊", title: "View CSV table", renderedTab: "Table", rawTab: "Raw", isBinary: false };
+      }
+      if (ext === "tsv" || m === "text/tab-separated-values") {
+        return { kind: "tsv", label: "TSV", pillClass: "data-pill", icon: "📊", title: "View TSV table", renderedTab: "Table", rawTab: "Raw", isBinary: false };
+      }
+      if (ext === "jsonl" || ext === "ndjson" || m === "application/x-ndjson" || m === "application/jsonl") {
+        return { kind: "jsonl", label: "JSONL", pillClass: "data-pill", icon: "🧩", title: "View formatted JSON Lines", renderedTab: "Formatted", rawTab: "Raw", isBinary: false };
+      }
+      if (ext === "json" || ext === "jsonc" || ext === "geojson" || ext === "har" || m === "application/json" || m.endsWith("+json")) {
+        return { kind: "json", label: ext === "geojson" ? "GEOJSON" : "JSON", pillClass: "data-pill", icon: "🧩", title: "View formatted JSON", renderedTab: "Formatted", rawTab: "Raw", isBinary: false };
+      }
+      if (ext === "diff" || ext === "patch" || m === "text/x-diff" || m === "text/x-patch") {
+        return { kind: "diff", label: "DIFF", pillClass: "code-pill", icon: "🔀", title: "View colorized diff", renderedTab: "Formatted", rawTab: "Raw", isBinary: false };
+      }
+      if (ext === "svg" || m === "image/svg+xml") {
+        return { kind: "svg", label: "SVG", pillClass: "code-pill", icon: "🖼️", title: "Preview SVG vector graphic", renderedTab: "Preview", rawTab: "Source", isBinary: false };
+      }
+      if (ext === "html" || ext === "htm" || m === "text/html") {
+        return { kind: "html", label: "HTML", pillClass: "code-pill", icon: "🌐", title: "Preview HTML (sandboxed) or source", renderedTab: "Preview", rawTab: "Source", isBinary: false };
+      }
+      if (ext === "xml" || ext === "plist" || ext === "xsd" || ext === "xsl" || ext === "rss" || ext === "atom" || m === "application/xml" || m === "text/xml" || m.endsWith("+xml")) {
+        return { kind: "xml", label: ext ? ext.toUpperCase() : "XML", pillClass: "data-pill", icon: "🏷️", title: "View formatted XML", renderedTab: "Formatted", rawTab: "Raw", isBinary: false };
+      }
+      if (ext === "yaml" || ext === "yml" || m === "text/yaml" || m === "application/x-yaml" || m === "application/yaml") {
+        return { kind: "yaml", label: "YAML", pillClass: "data-pill", icon: "⚙️", title: "View YAML file", renderedTab: "Formatted", rawTab: "Raw", isBinary: false };
+      }
+      if (["toml", "ini", "cfg", "conf", "properties", "service", "socket", "timer", "unit", "env"].includes(ext) || base === ".editorconfig") {
+        return { kind: "ini", label: ext ? ext.toUpperCase() : "CONF", pillClass: "data-pill", icon: "⚙️", title: "View config file", renderedTab: "Formatted", rawTab: "Raw", isBinary: false };
+      }
+      if (ext === "log" || ext === "out" || ext === "err" || m === "text/x-log") {
+        return { kind: "log", label: "LOG", pillClass: "txt-pill", icon: "🪵", title: "View log file", renderedTab: "Formatted", rawTab: "Raw", isBinary: false };
+      }
+      if (EXACT_CODE_NAMES[base]) {
+        const cm = EXACT_CODE_NAMES[base];
+        return { kind: "code", label: cm.label, pillClass: "code-pill", icon: "💻", title: `View ${cm.label} file`, renderedTab: "Formatted", rawTab: "Raw", isBinary: false, lang: cm.lang };
+      }
+      if (CODE_EXT_META[ext]) {
+        const cm = CODE_EXT_META[ext];
+        return { kind: "code", label: cm.label, pillClass: "code-pill", icon: "💻", title: `View ${cm.label} source`, renderedTab: "Formatted", rawTab: "Raw", isBinary: false, lang: cm.lang };
+      }
+      if (
+        ["txt", "text", "nfo", "pem", "crt", "cer", "csr", "pub", "asc"].includes(ext) ||
+        EXACT_TEXT_NAMES.has(base) ||
+        m === "text/plain" ||
+        m.startsWith("text/")
+      ) {
+        const lbl = ext && ext.length <= 6 ? ext.toUpperCase() : "TXT";
+        return { kind: "text", label: lbl, pillClass: "txt-pill", icon: "📄", title: "View text file", renderedTab: "Formatted", rawTab: "Raw", isBinary: false };
+      }
+      return null;
     }
 
     function decodeBase64Bytes(b64) {
@@ -1570,6 +2258,778 @@
       return out.join("\n");
     }
 
+    const CP1252_EXTRA = {
+      0x80: "\u20AC", 0x82: "\u201A", 0x83: "\u0192", 0x84: "\u201E", 0x85: "\u2026",
+      0x86: "\u2020", 0x87: "\u2021", 0x88: "\u02C6", 0x89: "\u2030", 0x8A: "\u0160",
+      0x8B: "\u2039", 0x8C: "\u0152", 0x8E: "\u017D", 0x91: "\u2018", 0x92: "\u2019",
+      0x93: "\u201C", 0x94: "\u201D", 0x95: "\u2022", 0x96: "\u2013", 0x97: "\u2014",
+      0x98: "\u02DC", 0x99: "\u2122", 0x9A: "\u0161", 0x9B: "\u203A", 0x9C: "\u0153",
+      0x9E: "\u017E", 0x9F: "\u0178",
+    };
+
+    const RTF_SKIP_DESTS = new Set([
+      "fonttbl", "colortbl", "expandedcolortbl", "stylesheet", "info", "pict", "object",
+      "header", "headerl", "headerr", "headerf", "footer", "footerl", "footerr", "footerf",
+      "listtable", "listoverridetable", "revtbl", "rsidtbl", "mmathpr", "themedata",
+      "colorschememapping", "latentstyles", "datastore", "xmlnstbl", "pgdsctbl",
+      "generator", "fldinst", "bkmkstart", "bkmkend", "xe", "tc", "rxe", "filetbl",
+      "panose", "falt", "nonshppict", "shppict", "author", "operator", "company",
+      "title", "subject", "keywords", "doccomm", "creatim", "revtim", "printim",
+    ]);
+
+    function parseRtfColorTable(rtf) {
+      const colors = [];
+      const idx = rtf.indexOf("\\colortbl");
+      if (idx < 0) return colors;
+      let start = idx;
+      while (start > 0 && rtf[start] !== "{") start--;
+      let depth = 0;
+      let end = idx;
+      for (let i = start; i < rtf.length; i++) {
+        if (rtf[i] === "\\" && i + 1 < rtf.length) { i++; continue; }
+        if (rtf[i] === "{") depth++;
+        else if (rtf[i] === "}") {
+          depth--;
+          if (depth === 0) { end = i; break; }
+        }
+      }
+      const body = rtf.slice(idx + 9, end);
+      const entries = body.split(";");
+      for (let i = 0; i < entries.length - 1; i++) {
+        const entry = entries[i];
+        const r = /\\red(\d+)/.exec(entry);
+        const g = /\\green(\d+)/.exec(entry);
+        const b = /\\blue(\d+)/.exec(entry);
+        if (r && g && b) {
+          const rv = Math.min(255, Number(r[1]));
+          const gv = Math.min(255, Number(g[1]));
+          const bv = Math.min(255, Number(b[1]));
+          const lum = (0.2126 * rv + 0.7152 * gv + 0.0722 * bv) / 255;
+          colors.push(lum >= 0.22 ? `rgb(${rv},${gv},${bv})` : "");
+        } else {
+          colors.push("");
+        }
+      }
+      return colors;
+    }
+
+    function renderRtfDocument(rtfRaw) {
+      const rtf = String(rtfRaw || "");
+      const colorTable = parseRtfColorTable(rtf);
+      const makeState = () => ({
+        b: false, i: false, u: false, s: false, sup: false, sub: false,
+        fs: 0, cf: 0, align: "left", uc: 1, skip: false,
+      });
+      const stack = [];
+      let st = makeState();
+      const paragraphs = [];
+      let curRuns = [];
+      let curAlign = "left";
+      let plainChunks = [];
+      let skipAnsi = 0;
+
+      const styleKey = (s) => `${s.b?1:0}${s.i?1:0}${s.u?1:0}${s.s?1:0}${s.sup?1:0}${s.sub?1:0}|${s.fs}|${s.cf}`;
+      const emitText = (txt) => {
+        if (!txt || st.skip) return;
+        plainChunks.push(txt);
+        const key = styleKey(st);
+        const last = curRuns[curRuns.length - 1];
+        if (last && last.key === key) {
+          last.text += txt;
+        } else {
+          curRuns.push({
+            key,
+            text: txt,
+            b: st.b, i: st.i, u: st.u, s: st.s, sup: st.sup, sub: st.sub,
+            fs: st.fs, cf: st.cf,
+          });
+        }
+      };
+      const flushParagraph = () => {
+        paragraphs.push({ align: curAlign, runs: curRuns });
+        curRuns = [];
+        curAlign = st.align;
+        plainChunks.push("\n");
+      };
+
+      const n = rtf.length;
+      let i = 0;
+      let groupStart = false;
+      while (i < n) {
+        const ch = rtf[i];
+        if (ch === "{") {
+          stack.push({ ...st });
+          groupStart = true;
+          i++;
+          continue;
+        }
+        if (ch === "}") {
+          st = stack.length > 0 ? stack.pop() : makeState();
+          groupStart = false;
+          skipAnsi = 0;
+          i++;
+          continue;
+        }
+        if (ch === "\r" || ch === "\n") {
+          i++;
+          continue;
+        }
+        if (ch === "\\") {
+          i++;
+          if (i >= n) break;
+          const next = rtf[i];
+          if (next === "*" && groupStart) {
+            st.skip = true;
+            groupStart = false;
+            i++;
+            continue;
+          }
+          groupStart = false;
+          if (next === "\\" || next === "{" || next === "}") {
+            if (skipAnsi > 0) skipAnsi--;
+            else emitText(next);
+            i++;
+            continue;
+          }
+          if (next === "~") { emitText("\u00A0"); i++; continue; }
+          if (next === "_") { emitText("\u2011"); i++; continue; }
+          if (next === "-") { emitText("\u00AD"); i++; continue; }
+          if (next === "\r" || next === "\n") {
+            if (!st.skip) flushParagraph();
+            i++;
+            continue;
+          }
+          if (next === "'") {
+            const hex = rtf.slice(i + 1, i + 3);
+            if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+              const code = parseInt(hex, 16);
+              if (skipAnsi > 0) skipAnsi--;
+              else emitText(CP1252_EXTRA[code] || String.fromCharCode(code));
+              i += 3;
+              continue;
+            }
+            i++;
+            continue;
+          }
+          if (/[a-zA-Z]/.test(next)) {
+            let wStart = i;
+            while (i < n && /[a-zA-Z]/.test(rtf[i])) i++;
+            const word = rtf.slice(wStart, i).toLowerCase();
+            let neg = false;
+            if (i < n && rtf[i] === "-") { neg = true; i++; }
+            let pStart = i;
+            while (i < n && /[0-9]/.test(rtf[i])) i++;
+            const hasParam = i > pStart;
+            const param = hasParam ? (neg ? -parseInt(rtf.slice(pStart, i), 10) : parseInt(rtf.slice(pStart, i), 10)) : null;
+            if (i < n && rtf[i] === " ") i++;
+
+            if (word === "bin" && param && param > 0) {
+              i += param;
+              continue;
+            }
+            if (RTF_SKIP_DESTS.has(word)) {
+              st.skip = true;
+              continue;
+            }
+            if (st.skip) continue;
+
+            if (word === "par" || word === "page" || word === "sect" || word === "row") {
+              flushParagraph();
+            } else if (word === "line") {
+              curRuns.push({ br: true });
+              plainChunks.push("\n");
+            } else if (word === "tab" || word === "cell") {
+              emitText("\t");
+            } else if (word === "emdash") {
+              emitText("\u2014");
+            } else if (word === "endash") {
+              emitText("\u2013");
+            } else if (word === "lquote") {
+              emitText("\u2018");
+            } else if (word === "rquote") {
+              emitText("\u2019");
+            } else if (word === "ldblquote") {
+              emitText("\u201C");
+            } else if (word === "rdblquote") {
+              emitText("\u201D");
+            } else if (word === "bullet") {
+              emitText("\u2022");
+            } else if (word === "u" && param !== null) {
+              let cp = param < 0 ? param + 65536 : param;
+              if (cp >= 0 && cp <= 0x10ffff) emitText(String.fromCodePoint(cp));
+              skipAnsi = st.uc;
+            } else if (word === "uc" && param !== null) {
+              st.uc = Math.max(0, Math.min(8, param));
+            } else if (word === "b") {
+              st.b = param !== 0;
+            } else if (word === "i") {
+              st.i = param !== 0;
+            } else if (word === "ul") {
+              st.u = param !== 0;
+            } else if (word === "ulnone") {
+              st.u = false;
+            } else if (word === "strike") {
+              st.s = param !== 0;
+            } else if (word === "super") {
+              st.sup = true; st.sub = false;
+            } else if (word === "sub") {
+              st.sub = true; st.sup = false;
+            } else if (word === "nosupersub") {
+              st.sup = false; st.sub = false;
+            } else if (word === "fs" && param !== null && param > 0) {
+              st.fs = param;
+            } else if (word === "cf" && param !== null && param >= 0) {
+              st.cf = param;
+            } else if (word === "ql") {
+              st.align = "left"; curAlign = "left";
+            } else if (word === "qc") {
+              st.align = "center"; curAlign = "center";
+            } else if (word === "qr") {
+              st.align = "right"; curAlign = "right";
+            } else if (word === "qj") {
+              st.align = "justify"; curAlign = "justify";
+            } else if (word === "pard") {
+              st.align = "left"; curAlign = "left";
+            } else if (word === "plain") {
+              st.b = false; st.i = false; st.u = false; st.s = false;
+              st.sup = false; st.sub = false; st.fs = 0; st.cf = 0;
+            }
+            continue;
+          }
+          i++;
+          continue;
+        }
+        groupStart = false;
+        if (skipAnsi > 0) {
+          skipAnsi--;
+        } else {
+          emitText(ch);
+        }
+        i++;
+      }
+      if (curRuns.length > 0) flushParagraph();
+
+      const htmlParts = [];
+      for (const p of paragraphs) {
+        if (p.runs.length === 0) {
+          htmlParts.push(`<p class="doc-rich-empty">&nbsp;</p>`);
+          continue;
+        }
+        const inner = p.runs.map((r) => {
+          if (r.br) return "<br />";
+          let h = esc(r.text).replace(/\t/g, "&nbsp;&nbsp;&nbsp;&nbsp;");
+          if (r.b) h = `<strong>${h}</strong>`;
+          if (r.i) h = `<em>${h}</em>`;
+          if (r.u) h = `<u>${h}</u>`;
+          if (r.s) h = `<del>${h}</del>`;
+          if (r.sup) h = `<sup>${h}</sup>`;
+          if (r.sub) h = `<sub>${h}</sub>`;
+          const styles = [];
+          if (r.fs && r.fs !== 24 && r.fs !== 22) {
+            const px = Math.max(11, Math.min(28, Math.round((r.fs / 2) * 1.2)));
+            styles.push(`font-size:${px}px`);
+          }
+          if (r.cf > 0 && colorTable[r.cf]) {
+            styles.push(`color:${colorTable[r.cf]}`);
+          }
+          if (styles.length > 0) h = `<span style="${styles.join(";")}">${h}</span>`;
+          return h;
+        }).join("");
+        const alignAttr = p.align && p.align !== "left" ? ` style="text-align:${p.align}"` : "";
+        htmlParts.push(`<p${alignAttr}>${inner}</p>`);
+      }
+
+      const html = htmlParts.length > 0
+        ? `<div class="md-doc doc-rich">${htmlParts.join("\n")}</div>`
+        : `<div class="md-status">Empty RTF document.</div>`;
+      return { html, plainText: plainChunks.join("").replace(/\n{3,}/g, "\n\n").trim() };
+    }
+
+    async function extractZipEntryUtf8(bytes, targetPath) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const minEocd = Math.max(0, bytes.length - 65557);
+      let eocdPos = -1;
+      for (let p = bytes.length - 22; p >= minEocd; p--) {
+        if (view.getUint32(p, true) === 0x06054b50) { eocdPos = p; break; }
+      }
+      if (eocdPos < 0) throw new Error("Not a valid ZIP/DOCX archive.");
+      const cdOffset = view.getUint32(eocdPos + 16, true);
+      const cdEntries = view.getUint16(eocdPos + 10, true);
+      const td = new TextDecoder("utf-8", { fatal: false });
+      const want = targetPath.toLowerCase();
+
+      let ptr = cdOffset;
+      for (let idx = 0; idx < cdEntries && ptr + 46 <= bytes.length; idx++) {
+        if (view.getUint32(ptr, true) !== 0x02014b50) break;
+        const compMethod = view.getUint16(ptr + 10, true);
+        const compSize = view.getUint32(ptr + 20, true);
+        const nameLen = view.getUint16(ptr + 28, true);
+        const extraLen = view.getUint16(ptr + 30, true);
+        const commentLen = view.getUint16(ptr + 32, true);
+        const localOff = view.getUint32(ptr + 42, true);
+        const entryName = td.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+        ptr += 46 + nameLen + extraLen + commentLen;
+        if (entryName.toLowerCase() !== want) continue;
+
+        if (localOff + 30 > bytes.length || view.getUint32(localOff, true) !== 0x04034b50) {
+          throw new Error("Corrupted DOCX local header.");
+        }
+        const lNameLen = view.getUint16(localOff + 26, true);
+        const lExtraLen = view.getUint16(localOff + 28, true);
+        const dataStart = localOff + 30 + lNameLen + lExtraLen;
+        const compData = bytes.subarray(dataStart, dataStart + compSize);
+        if (compMethod === 0) return td.decode(compData);
+        if (compMethod === 8) {
+          if (typeof DecompressionStream === "undefined") {
+            throw new Error("Browser lacks DecompressionStream for DOCX preview — use Download.");
+          }
+          const ds = new DecompressionStream("deflate-raw");
+          const writer = ds.writable.getWriter();
+          writer.write(compData);
+          writer.close();
+          const outBuf = await new Response(ds.readable).arrayBuffer();
+          return td.decode(outBuf);
+        }
+        throw new Error(`Unsupported DOCX compression method (${compMethod}).`);
+      }
+      throw new Error(`Archive does not contain ${targetPath}.`);
+    }
+
+    async function renderDocxBuffer(bytes) {
+      const xmlText = await extractZipEntryUtf8(bytes, "word/document.xml");
+      const doc = new DOMParser().parseFromString(xmlText, "application/xml");
+      if (doc.querySelector("parsererror")) throw new Error("Invalid Word XML payload.");
+
+      const childByLocal = (el, name) => {
+        for (const c of el.children) if (c.localName === name) return c;
+        return null;
+      };
+      const attrByLocal = (el, name) => {
+        if (!el) return "";
+        for (const a of el.attributes) if (a.localName === name) return a.value;
+        return "";
+      };
+
+      const renderRun = (rEl, plainOut) => {
+        const rPr = childByLocal(rEl, "rPr");
+        const flagOn = (n) => {
+          const el = rPr && childByLocal(rPr, n);
+          if (!el) return false;
+          const v = attrByLocal(el, "val").toLowerCase();
+          return v !== "0" && v !== "false" && v !== "none";
+        };
+        const isBold = flagOn("b");
+        const isItalic = flagOn("i");
+        const isStrike = flagOn("strike");
+        const isUnder = flagOn("u");
+        const va = rPr ? attrByLocal(childByLocal(rPr, "vertAlign"), "val").toLowerCase() : "";
+
+        let parts = [];
+        for (const c of rEl.children) {
+          if (c.localName === "t") {
+            const t = c.textContent || "";
+            plainOut.push(t);
+            parts.push(esc(t));
+          } else if (c.localName === "tab") {
+            plainOut.push("\t");
+            parts.push("&nbsp;&nbsp;&nbsp;&nbsp;");
+          } else if (c.localName === "br" || c.localName === "cr") {
+            plainOut.push("\n");
+            parts.push("<br />");
+          }
+        }
+        let h = parts.join("");
+        if (!h) return "";
+        if (isBold) h = `<strong>${h}</strong>`;
+        if (isItalic) h = `<em>${h}</em>`;
+        if (isUnder) h = `<u>${h}</u>`;
+        if (isStrike) h = `<del>${h}</del>`;
+        if (va === "superscript") h = `<sup>${h}</sup>`;
+        else if (va === "subscript") h = `<sub>${h}</sub>`;
+        return h;
+      };
+
+      const renderParagraph = (pEl, plainOut) => {
+        const pPr = childByLocal(pEl, "pPr");
+        const pStyle = pPr ? attrByLocal(childByLocal(pPr, "pStyle"), "val") : "";
+        const hasNum = Boolean(pPr && childByLocal(pPr, "numPr"));
+        const innerParts = [];
+        for (const c of pEl.children) {
+          if (c.localName === "r") {
+            innerParts.push(renderRun(c, plainOut));
+          } else if (c.localName === "hyperlink" || c.localName === "ins" || c.localName === "smartTag") {
+            for (const sub of c.children) {
+              if (sub.localName === "r") innerParts.push(renderRun(sub, plainOut));
+            }
+          }
+        }
+        plainOut.push("\n");
+        const inner = innerParts.join("");
+        if (!inner) return `<p class="doc-rich-empty">&nbsp;</p>`;
+        if (/^title$/i.test(pStyle)) return `<h1>${inner}</h1>`;
+        if (/^subtitle$/i.test(pStyle)) return `<h3>${inner}</h3>`;
+        const hm = /^heading([1-6])$/i.exec(pStyle);
+        if (hm) return `<h${hm[1]}>${inner}</h${hm[1]}>`;
+        if (hasNum) return `<p>• ${inner}</p>`;
+        return `<p>${inner}</p>`;
+      };
+
+      const bodyEl = doc.getElementsByTagNameNS("*", "body")[0] || doc.documentElement;
+      const htmlParts = [];
+      const plainOut = [];
+
+      for (const node of bodyEl.children) {
+        if (node.localName === "p") {
+          htmlParts.push(renderParagraph(node, plainOut));
+        } else if (node.localName === "tbl") {
+          const rowsHtml = [];
+          let rowIdx = 0;
+          for (const tr of node.children) {
+            if (tr.localName !== "tr") continue;
+            const cells = [];
+            for (const tc of tr.children) {
+              if (tc.localName !== "tc") continue;
+              const cellInner = [];
+              for (const p of tc.children) {
+                if (p.localName === "p") cellInner.push(renderParagraph(p, plainOut));
+              }
+              const tag = rowIdx === 0 ? "th" : "td";
+              cells.push(`<${tag}>${cellInner.join("")}</${tag}>`);
+            }
+            if (cells.length > 0) {
+              rowsHtml.push(`<tr>${cells.join("")}</tr>`);
+              rowIdx++;
+            }
+          }
+          if (rowsHtml.length > 0) htmlParts.push(`<table>${rowsHtml.join("")}</table>`);
+        }
+      }
+
+      return {
+        html: htmlParts.length > 0 ? `<div class="md-doc doc-rich">${htmlParts.join("\n")}</div>` : `<div class="md-status">Empty DOCX document.</div>`,
+        plainText: plainOut.join("").replace(/\n{3,}/g, "\n\n").trim(),
+      };
+    }
+
+    function parseDelimitedTable(rawText, delim) {
+      const text = String(rawText || "").replace(/^\uFEFF/, "");
+      const rows = [];
+      let row = [];
+      let field = "";
+      let inQuotes = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inQuotes) {
+          if (ch === '"') {
+            if (text[i + 1] === '"') { field += '"'; i++; }
+            else inQuotes = false;
+          } else {
+            field += ch;
+          }
+        } else if (ch === '"' && field === "") {
+          inQuotes = true;
+        } else if (ch === delim) {
+          row.push(field);
+          field = "";
+        } else if (ch === "\r" || ch === "\n") {
+          if (ch === "\r" && text[i + 1] === "\n") i++;
+          row.push(field);
+          rows.push(row);
+          row = [];
+          field = "";
+        } else {
+          field += ch;
+        }
+      }
+      if (field !== "" || row.length > 0) {
+        row.push(field);
+        rows.push(row);
+      }
+      while (rows.length > 0 && rows[rows.length - 1].length === 1 && rows[rows.length - 1][0] === "") {
+        rows.pop();
+      }
+      return rows;
+    }
+
+    function renderDelimitedDocument(text, delim) {
+      const MAX_ROWS = 2000;
+      const rows = parseDelimitedTable(text, delim);
+      if (rows.length === 0) {
+        return { html: `<div class="md-status">Empty table file.</div>`, extraMeta: "0 rows" };
+      }
+      const headers = rows[0];
+      const dataRows = rows.slice(1);
+      const colCount = Math.max(headers.length, ...dataRows.slice(0, 200).map((r) => r.length));
+      const shown = dataRows.slice(0, MAX_ROWS);
+      const headCells = [`<th class="doc-row-idx">#</th>`];
+      for (let c = 0; c < colCount; c++) {
+        headCells.push(`<th>${esc(headers[c] ?? `Col ${c + 1}`)}</th>`);
+      }
+      const bodyRows = shown.map((r, idx) => {
+        const tds = [`<td class="doc-row-idx">${idx + 1}</td>`];
+        for (let c = 0; c < colCount; c++) {
+          tds.push(`<td>${esc(r[c] ?? "")}</td>`);
+        }
+        return `<tr>${tds.join("")}</tr>`;
+      });
+      const notice = dataRows.length > MAX_ROWS
+        ? `<div class="doc-notice warn">Showing first ${MAX_ROWS.toLocaleString()} of ${dataRows.length.toLocaleString()} rows. Switch to <strong>Raw</strong> or click <strong>Download</strong> for the full file.</div>`
+        : "";
+      return {
+        html: `${notice}<div class="doc-table-wrap"><table class="doc-table"><thead><tr>${headCells.join("")}</tr></thead><tbody>${bodyRows.join("")}</tbody></table></div>`,
+        extraMeta: `${dataRows.length.toLocaleString()} row${dataRows.length === 1 ? "" : "s"} · ${colCount} col${colCount === 1 ? "" : "s"}`,
+      };
+    }
+
+    function renderLineNumberedHtml(lines, renderLineFn, { wrap = false, lineClassFn = null } = {}) {
+      const MAX_LINES = 8000;
+      const truncated = lines.length > MAX_LINES;
+      const shown = truncated ? lines.slice(0, MAX_LINES) : lines;
+      const rows = shown.map((line, idx) => {
+        const extraCls = lineClassFn ? lineClassFn(line, idx) : "";
+        const content = renderLineFn ? renderLineFn(line, idx) : esc(line);
+        return `<div class="doc-line${extraCls ? ` ${extraCls}` : ""}"><span class="doc-ln">${idx + 1}</span><span class="doc-lc">${content || " "}</span></div>`;
+      });
+      const notice = truncated
+        ? `<div class="doc-notice warn">Showing first ${MAX_LINES.toLocaleString()} of ${lines.length.toLocaleString()} lines. Switch to <strong>Raw</strong> or click <strong>Download</strong> for the complete file.</div>`
+        : "";
+      return `${notice}<div class="doc-lines${wrap ? " wrap" : ""}">${rows.join("")}</div>`;
+    }
+
+    function highlightJsonLine(line) {
+      const re = /("(?:\\.|[^"\\])*")(\s*:)?|(\btrue\b|\bfalse\b|\bnull\b)|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g;
+      let out = "";
+      let last = 0;
+      let m;
+      while ((m = re.exec(line)) !== null) {
+        if (m.index > last) out += esc(line.slice(last, m.index));
+        if (m[1]) {
+          out += m[2]
+            ? `<span class="tok-key">${esc(m[1])}</span>${esc(m[2])}`
+            : `<span class="tok-str">${esc(m[1])}</span>`;
+        } else if (m[3]) {
+          out += `<span class="tok-bool">${esc(m[3])}</span>`;
+        } else if (m[4]) {
+          out += `<span class="tok-num">${esc(m[4])}</span>`;
+        }
+        last = re.lastIndex;
+      }
+      if (last < line.length) out += esc(line.slice(last));
+      return out;
+    }
+
+    function renderJsonDocument(text) {
+      try {
+        const parsed = JSON.parse(text);
+        const pretty = JSON.stringify(parsed, null, 2);
+        const summary = Array.isArray(parsed)
+          ? `Array · ${parsed.length} item${parsed.length === 1 ? "" : "s"}`
+          : parsed && typeof parsed === "object"
+            ? `Object · ${Object.keys(parsed).length} key${Object.keys(parsed).length === 1 ? "" : "s"}`
+            : typeof parsed;
+        return {
+          html: renderLineNumberedHtml(pretty.split("\n"), highlightJsonLine, { wrap: true }),
+          extraMeta: summary,
+          prettyText: pretty,
+        };
+      } catch (err) {
+        const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+        return {
+          html: `<div class="doc-notice warn">Could not parse as strict JSON (${esc(err.message)}). Showing raw highlighted lines:</div>${renderLineNumberedHtml(lines, highlightJsonLine, { wrap: true })}`,
+          extraMeta: "Invalid JSON",
+        };
+      }
+    }
+
+    function renderJsonlDocument(text) {
+      const rawLines = String(text || "").replace(/\r\n?/g, "\n").split("\n").filter((l) => l.trim().length > 0);
+      const formattedLines = [];
+      let validCount = 0;
+      for (const rl of rawLines) {
+        try {
+          const obj = JSON.parse(rl);
+          validCount++;
+          formattedLines.push(...JSON.stringify(obj, null, 2).split("\n"));
+        } catch {
+          formattedLines.push(rl);
+        }
+      }
+      return {
+        html: renderLineNumberedHtml(formattedLines, highlightJsonLine, { wrap: true }),
+        extraMeta: `${rawLines.length} record${rawLines.length === 1 ? "" : "s"}${validCount < rawLines.length ? ` (${validCount} valid)` : ""}`,
+      };
+    }
+
+    function renderDiffDocument(text) {
+      const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+      return {
+        html: renderLineNumberedHtml(lines, (l) => esc(l), {
+          wrap: false,
+          lineClassFn: (l) => {
+            if (l.startsWith("diff --git") || l.startsWith("+++") || l.startsWith("---") || l.startsWith("index ")) return "doc-diff-head";
+            if (l.startsWith("@@")) return "doc-diff-hunk";
+            if (l.startsWith("+")) return "doc-diff-add";
+            if (l.startsWith("-")) return "doc-diff-del";
+            return "";
+          },
+        }),
+        extraMeta: `${lines.length} line${lines.length === 1 ? "" : "s"}`,
+      };
+    }
+
+    function highlightLogLine(line) {
+      const re = /(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)|\b(FATAL|CRITICAL|ERROR|ERR|PANIC|EXCEPTION)\b|\b(WARN|WARNING)\b|\b(INFO|OK|READY)\b/g;
+      let out = "";
+      let last = 0;
+      let m;
+      while ((m = re.exec(line)) !== null) {
+        if (m.index > last) out += esc(line.slice(last, m.index));
+        if (m[1]) out += `<span class="tok-ts">${esc(m[1])}</span>`;
+        else if (m[2]) out += `<span class="tok-err">${esc(m[2])}</span>`;
+        else if (m[3]) out += `<span class="tok-warn">${esc(m[3])}</span>`;
+        else if (m[4]) out += `<span class="tok-info">${esc(m[4])}</span>`;
+        last = re.lastIndex;
+      }
+      if (last < line.length) out += esc(line.slice(last));
+      return out;
+    }
+
+    function renderLogDocument(text) {
+      const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+      return {
+        html: renderLineNumberedHtml(lines, highlightLogLine, { wrap: true }),
+        extraMeta: `${lines.length} line${lines.length === 1 ? "" : "s"}`,
+      };
+    }
+
+    function renderTextDocument(text) {
+      const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+      return {
+        html: renderLineNumberedHtml(lines, (l) => esc(l), { wrap: true }),
+        extraMeta: `${lines.length} line${lines.length === 1 ? "" : "s"}`,
+      };
+    }
+
+    function highlightYamlLine(line) {
+      if (/^\s*#/.test(line)) return `<span class="tok-com">${esc(line)}</span>`;
+      const m = /^(\s*(?:-\s+)?)([^:#\n]+?)(:)(\s*)(.*)$/.exec(line);
+      if (m) {
+        const [, lead, key, colon, sp, rest] = m;
+        let valHtml = esc(rest);
+        if (/^(true|false|null|~)$/i.test(rest.trim())) valHtml = `<span class="tok-bool">${esc(rest)}</span>`;
+        else if (/^-?\d+(?:\.\d+)?$/.test(rest.trim())) valHtml = `<span class="tok-num">${esc(rest)}</span>`;
+        else if (/^["'].*["']$/.test(rest.trim())) valHtml = `<span class="tok-str">${esc(rest)}</span>`;
+        return `${esc(lead)}<span class="tok-key">${esc(key)}</span>${esc(colon)}${esc(sp)}${valHtml}`;
+      }
+      return esc(line);
+    }
+
+    function renderYamlDocument(text) {
+      const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+      return {
+        html: renderLineNumberedHtml(lines, highlightYamlLine, { wrap: true }),
+        extraMeta: `${lines.length} line${lines.length === 1 ? "" : "s"}`,
+      };
+    }
+
+    function highlightIniLine(line) {
+      if (/^\s*[#;]/.test(line)) return `<span class="tok-com">${esc(line)}</span>`;
+      if (/^\s*\[.+\]\s*$/.test(line)) return `<span class="tok-sec">${esc(line)}</span>`;
+      const m = /^(\s*)([^=\s#;]+)(\s*=\s*)(.*)$/.exec(line);
+      if (m) {
+        const [, lead, k, eq, v] = m;
+        return `${esc(lead)}<span class="tok-key">${esc(k)}</span>${esc(eq)}<span class="tok-str">${esc(v)}</span>`;
+      }
+      return esc(line);
+    }
+
+    function renderIniDocument(text) {
+      const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+      return {
+        html: renderLineNumberedHtml(lines, highlightIniLine, { wrap: true }),
+        extraMeta: `${lines.length} line${lines.length === 1 ? "" : "s"}`,
+      };
+    }
+
+    function highlightXmlLine(line) {
+      const re = /(<!--[\s\S]*?-->)|(<\/?[a-zA-Z0-9_:-]+)|(\s+[a-zA-Z0-9_:-]+=)("[^"]*"|'[^']*')|(\/?>)/g;
+      let out = "";
+      let last = 0;
+      let m;
+      while ((m = re.exec(line)) !== null) {
+        if (m.index > last) out += esc(line.slice(last, m.index));
+        if (m[1]) out += `<span class="tok-com">${esc(m[1])}</span>`;
+        else if (m[2]) out += `<span class="tok-tag">${esc(m[2])}</span>`;
+        else if (m[3]) out += `<span class="tok-attr">${esc(m[3])}</span><span class="tok-str">${esc(m[4])}</span>`;
+        else if (m[5]) out += `<span class="tok-tag">${esc(m[5])}</span>`;
+        last = re.lastIndex;
+      }
+      if (last < line.length) out += esc(line.slice(last));
+      return out;
+    }
+
+    function renderXmlDocument(text) {
+      const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+      return {
+        html: renderLineNumberedHtml(lines, highlightXmlLine, { wrap: false }),
+        extraMeta: `${lines.length} line${lines.length === 1 ? "" : "s"}`,
+      };
+    }
+
+    const CODE_KW_SET = new Set([
+      "async", "await", "break", "case", "catch", "class", "const", "continue", "def", "default",
+      "defer", "del", "do", "elif", "else", "enum", "except", "export", "extends", "finally",
+      "fn", "for", "from", "func", "function", "go", "if", "impl", "import", "in", "include",
+      "interface", "is", "lambda", "let", "local", "loop", "match", "mod", "mut", "namespace",
+      "new", "not", "or", "and", "package", "pass", "private", "pub", "public", "raise", "return",
+      "select", "self", "static", "struct", "super", "switch", "template", "then", "this", "throw",
+      "trait", "try", "type", "typedef", "typeof", "union", "unsafe", "use", "using", "val", "var",
+      "void", "where", "while", "with", "yield", "fi", "done", "esac", "SELECT", "FROM", "WHERE",
+      "INSERT", "UPDATE", "DELETE", "CREATE", "TABLE", "JOIN", "LEFT", "RIGHT", "INNER", "ORDER",
+      "GROUP", "BY", "LIMIT", "AS", "ON", "AND", "OR", "NOT", "NULL", "VALUES", "SET", "INTO",
+    ]);
+    const CODE_BOOL_SET = new Set(["true", "false", "null", "undefined", "None", "True", "False", "nil", "NaN"]);
+
+    function highlightCodeLine(line, lang) {
+      const commentPat = lang === "py" || lang === "sh"
+        ? "(#.*$)"
+        : lang === "sql"
+          ? "(--.*$)"
+          : "(\\/\\/.*$|\\/\\*.*?\\*\\/)";
+      const re = new RegExp(
+        `${commentPat}|("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`(?:\\\\.|[^\`\\\\])*\`)|\\b(0x[0-9a-fA-F]+|\\d+(?:\\.\\d+)?)\\b|\\b([A-Za-z_][A-Za-z0-9_]*)\\b`,
+        "g"
+      );
+      let out = "";
+      let last = 0;
+      let m;
+      while ((m = re.exec(line)) !== null) {
+        if (m.index > last) out += esc(line.slice(last, m.index));
+        if (m[1]) out += `<span class="tok-com">${esc(m[1])}</span>`;
+        else if (m[2]) out += `<span class="tok-str">${esc(m[2])}</span>`;
+        else if (m[3]) out += `<span class="tok-num">${esc(m[3])}</span>`;
+        else if (m[4]) {
+          if (CODE_BOOL_SET.has(m[4])) out += `<span class="tok-bool">${esc(m[4])}</span>`;
+          else if (CODE_KW_SET.has(m[4]) || (lang === "sql" && CODE_KW_SET.has(m[4].toUpperCase()))) {
+            out += `<span class="tok-kw">${esc(m[4])}</span>`;
+          } else {
+            out += esc(m[4]);
+          }
+        }
+        last = re.lastIndex;
+      }
+      if (last < line.length) out += esc(line.slice(last));
+      return out;
+    }
+
+    function renderCodeDocument(text, lang) {
+      const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+      return {
+        html: renderLineNumberedHtml(lines, (l) => highlightCodeLine(l, lang), { wrap: false }),
+        extraMeta: `${lines.length} line${lines.length === 1 ? "" : "s"}`,
+      };
+    }
+
     function syncMarkdownViewMode() {
       const body = $("mdModalBody");
       if (!body) return;
@@ -1590,13 +3050,41 @@
       if (!body) return;
       const frag = document.createDocumentFragment();
 
-      const renderedWrap = document.createElement("article");
-      renderedWrap.className = "md-doc md-rendered-view";
-      renderedWrap.innerHTML = mdModalState.renderedHtml;
+      const renderedWrap = document.createElement("div");
+      renderedWrap.className = mdModalState.docType === "markdown"
+        ? "md-doc md-rendered-view"
+        : "md-rendered-view";
+      if (mdModalState.docType === "html" && mdModalState.activeBlobUrl) {
+        const wrap = document.createElement("div");
+        wrap.className = "doc-html-wrap";
+        const note = document.createElement("div");
+        note.className = "doc-notice";
+        note.innerHTML = "Sandboxed HTML preview (scripts, forms &amp; network actions disabled). Switch to <strong>Source</strong> to inspect markup.";
+        const frame = document.createElement("iframe");
+        frame.className = "doc-html-frame";
+        frame.setAttribute("sandbox", "");
+        frame.title = mdModalState.name;
+        frame.src = mdModalState.activeBlobUrl;
+        wrap.appendChild(note);
+        wrap.appendChild(frame);
+        renderedWrap.appendChild(wrap);
+      } else if (mdModalState.docType === "svg" && mdModalState.activeBlobUrl) {
+        const stage = document.createElement("div");
+        stage.className = "doc-svg-stage";
+        const img = document.createElement("img");
+        img.src = mdModalState.activeBlobUrl;
+        img.alt = mdModalState.name;
+        stage.appendChild(img);
+        renderedWrap.appendChild(stage);
+      } else {
+        renderedWrap.innerHTML = mdModalState.renderedHtml;
+      }
 
       const rawPre = document.createElement("pre");
       rawPre.className = "md-raw md-raw-view";
-      rawPre.textContent = mdModalState.rawText;
+      rawPre.textContent = mdModalState.docType === "docx"
+        ? mdModalState.plainText
+        : mdModalState.rawText;
 
       frag.appendChild(renderedWrap);
       frag.appendChild(rawPre);
@@ -1618,8 +3106,10 @@
       mdModalState.activeKey = "";
       revokeActivePdfBlob();
       const body = $("mdModalBody");
-      if (body && mdModalState.docType === "pdf") {
-        body.replaceChildren();
+      if (body) {
+        if (mdModalState.docType === "pdf" || mdModalState.docType === "html" || mdModalState.docType === "svg") {
+          body.replaceChildren();
+        }
         body.classList.remove("pdf-mode");
       }
       $("app").classList.remove("md-open");
@@ -1647,6 +3137,7 @@
       mdModalState.activeKey = docKey;
       mdModalState.name = name || "document.pdf";
       mdModalState.rawText = "";
+      mdModalState.plainText = "";
       mdModalState.renderedHtml = "";
       mdModalState.dlUrl = dlUrl || "#";
 
@@ -1700,41 +3191,57 @@
       body.replaceChildren(iframe);
     }
 
-    async function openMarkdownModal({ name, size = 0, infohash = "", sha256 = "", dlUrl = "", inlineKey = "" }) {
+    async function openDocumentPane({ name, mime = "", docKind = "", size = 0, infohash = "", sha256 = "", dlUrl = "", inlineKey = "" }) {
+      const spec = detectViewableAttachment(name, mime) || {
+        kind: docKind || "text",
+        label: (docKind || "TXT").toUpperCase(),
+        icon: "📄",
+        renderedTab: "Formatted",
+        rawTab: "Raw",
+        isBinary: docKind === "pdf" || docKind === "docx",
+      };
+      const kind = docKind || spec.kind;
+      if (kind === "pdf") {
+        return openPdfPane({ name, size, infohash, sha256, dlUrl, inlineKey });
+      }
+
       const body = $("mdModalBody");
       if (!body) return;
 
-      const docKey = infohash ? `swarm:${infohash}` : inlineKey ? `inline:${inlineKey}` : `url:${dlUrl}`;
+      const docKey = infohash ? `${kind}:swarm:${infohash}` : inlineKey ? `${kind}:inline:${inlineKey}` : `${kind}:url:${dlUrl}`;
       const app = $("app");
       app.classList.remove("drawer-open", "sidebar-open");
       app.classList.add("md-open");
       syncMobileBackdrop();
 
-      if (mdModalState.open && mdModalState.activeKey === docKey && mdModalState.docType === "markdown" && mdModalState.rawText) {
+      if (mdModalState.open && mdModalState.activeKey === docKey && mdModalState.docType === kind && (mdModalState.rawText || mdModalState.plainText)) {
         return;
       }
 
       revokeActivePdfBlob();
       body.classList.remove("pdf-mode");
+      $("mdModeRendered").textContent = spec.renderedTab || "Rendered";
+      $("mdModeRaw").textContent = spec.rawTab || "Raw";
       $("mdModeSeg").style.display = "inline-flex";
       $("mdCopyBtn").style.display = "inline-flex";
       $("mdNewTabBtn").style.display = "none";
 
       const seq = ++mdModalState.loadSeq;
       mdModalState.open = true;
-      mdModalState.docType = "markdown";
+      mdModalState.docType = kind;
       mdModalState.activeKey = docKey;
       mdModalState.mode = "rendered";
-      mdModalState.name = name || "document.md";
+      mdModalState.name = name || "document.txt";
       mdModalState.rawText = "";
+      mdModalState.plainText = "";
       mdModalState.renderedHtml = "";
       mdModalState.dlUrl = dlUrl || "#";
 
       const titleEl = $("mdModalTitle");
-      titleEl.textContent = `📝 ${mdModalState.name}`;
+      titleEl.textContent = `${spec.icon || "📄"} ${mdModalState.name}`;
       titleEl.title = mdModalState.name;
 
-      const metaParts = [];
+      const metaParts = [spec.label || kind.toUpperCase()];
       if (size > 0) metaParts.push(fmtBytes(size));
       if (infohash) metaParts.push(`swarm:${infohash.slice(0, 12)}…`);
       else if (sha256) metaParts.push(`sha256:${sha256.slice(0, 12)}…`);
@@ -1747,13 +3254,47 @@
       dlBtn.style.display = dlUrl ? "inline-flex" : "none";
       $("mdCopyBtn").textContent = "Copy";
 
-      if (size > MD_MAX_PREVIEW_BYTES) {
-        body.innerHTML = `<div class="md-status error">This Markdown file is ${esc(fmtBytes(size))} (exceeds the ${esc(fmtBytes(MD_MAX_PREVIEW_BYTES))} in-browser preview limit). Use <strong>Download</strong> above to open it locally.</div>`;
+      if (size > DOC_MAX_PREVIEW_BYTES) {
+        body.innerHTML = `<div class="md-status error">This ${esc(spec.label)} file is ${esc(fmtBytes(size))} (exceeds the ${esc(fmtBytes(DOC_MAX_PREVIEW_BYTES))} in-browser preview limit). Use <strong>Download</strong> above to open it locally.</div>`;
         return;
       }
 
       try {
+        let rawBytes = null;
         let text = "";
+        const cacheKey = infohash ? `${kind}:${infohash}` : "";
+
+        if (kind === "docx") {
+          if (inlineKey) {
+            const entry = inlineMdRegistry.get(inlineKey);
+            if (!entry) throw new Error("Inline attachment data is no longer in memory.");
+            rawBytes = decodeBase64Bytes(entry.b64);
+          } else if (dlUrl) {
+            body.innerHTML = `<div class="md-status">Fetching <strong>${esc(mdModalState.name)}</strong> from P2P swarm…</div>`;
+            const res = await fetch(dlUrl, { credentials: "same-origin" });
+            if (res.status === 401) { window.location.replace("/"); return; }
+            if (!res.ok) throw new Error((await res.text().catch(() => "")) || `HTTP ${res.status}`);
+            const cl = Number(res.headers.get("content-length") || 0);
+            if (cl > DOC_MAX_PREVIEW_BYTES) throw new Error(`File exceeds ${fmtBytes(DOC_MAX_PREVIEW_BYTES)} preview limit.`);
+            const buf = await res.arrayBuffer();
+            if (buf.byteLength > DOC_MAX_PREVIEW_BYTES) throw new Error(`File exceeds ${fmtBytes(DOC_MAX_PREVIEW_BYTES)} preview limit.`);
+            rawBytes = new Uint8Array(buf);
+            const hdrSha = res.headers.get("x-swarm-sha256");
+            if (hdrSha && !sha256 && seq === mdModalState.loadSeq) {
+              $("mdModalMeta").insertAdjacentHTML("beforeend", `<span>sha256:${esc(hdrSha.slice(0, 12))}…</span>`);
+            }
+          } else {
+            throw new Error("No download source available for this file.");
+          }
+          const parsedDocx = await renderDocxBuffer(rawBytes);
+          if (seq !== mdModalState.loadSeq || !mdModalState.open) return;
+          mdModalState.renderedHtml = parsedDocx.html;
+          mdModalState.plainText = parsedDocx.plainText;
+          mdModalState.rawText = parsedDocx.plainText;
+          renderMarkdownModalBody();
+          return;
+        }
+
         if (inlineKey) {
           const entry = inlineMdRegistry.get(inlineKey);
           if (!entry) throw new Error("Inline attachment data is no longer in memory.");
@@ -1763,22 +3304,12 @@
         } else if (dlUrl) {
           body.innerHTML = `<div class="md-status">Fetching <strong>${esc(mdModalState.name)}</strong> from P2P swarm…</div>`;
           const res = await fetch(dlUrl, { credentials: "same-origin" });
-          if (res.status === 401) {
-            window.location.replace("/");
-            return;
-          }
-          if (!res.ok) {
-            const errTxt = await res.text().catch(() => "");
-            throw new Error(errTxt || `HTTP ${res.status}`);
-          }
+          if (res.status === 401) { window.location.replace("/"); return; }
+          if (!res.ok) throw new Error((await res.text().catch(() => "")) || `HTTP ${res.status}`);
           const cl = Number(res.headers.get("content-length") || 0);
-          if (cl > MD_MAX_PREVIEW_BYTES) {
-            throw new Error(`File exceeds ${fmtBytes(MD_MAX_PREVIEW_BYTES)} preview limit.`);
-          }
+          if (cl > DOC_MAX_PREVIEW_BYTES) throw new Error(`File exceeds ${fmtBytes(DOC_MAX_PREVIEW_BYTES)} preview limit.`);
           const buf = await res.arrayBuffer();
-          if (buf.byteLength > MD_MAX_PREVIEW_BYTES) {
-            throw new Error(`File exceeds ${fmtBytes(MD_MAX_PREVIEW_BYTES)} preview limit.`);
-          }
+          if (buf.byteLength > DOC_MAX_PREVIEW_BYTES) throw new Error(`File exceeds ${fmtBytes(DOC_MAX_PREVIEW_BYTES)} preview limit.`);
           text = new TextDecoder("utf-8", { fatal: false }).decode(buf);
           if (infohash) mdContentCache.set(infohash, text);
           const hdrSha = res.headers.get("x-swarm-sha256");
@@ -1791,30 +3322,81 @@
 
         if (seq !== mdModalState.loadSeq || !mdModalState.open) return;
         mdModalState.rawText = text;
-        if (infohash && mdRenderedHtmlCache.has(infohash)) {
-          mdModalState.renderedHtml = mdRenderedHtmlCache.get(infohash);
+
+        let extraMeta = "";
+        if (kind === "html") {
+          const blob = new Blob([text], { type: "text/html; charset=utf-8" });
+          mdModalState.activeBlobUrl = URL.createObjectURL(blob);
+          mdModalState.renderedHtml = "";
+          extraMeta = `${text.split(/\r\n?|\n/).length} lines`;
+        } else if (kind === "svg") {
+          const blob = new Blob([text], { type: "image/svg+xml; charset=utf-8" });
+          mdModalState.activeBlobUrl = URL.createObjectURL(blob);
+          mdModalState.renderedHtml = "";
+        } else if (cacheKey && mdRenderedHtmlCache.has(cacheKey)) {
+          const cached = mdRenderedHtmlCache.get(cacheKey);
+          mdModalState.renderedHtml = cached.html;
+          mdModalState.plainText = cached.plainText || "";
+          extraMeta = cached.extraMeta || "";
         } else {
-          const rendered = renderMarkdownDocument(text);
-          mdModalState.renderedHtml = rendered;
-          if (infohash) mdRenderedHtmlCache.set(infohash, rendered);
+          let result = { html: "", plainText: "", extraMeta: "" };
+          if (kind === "markdown") {
+            result.html = renderMarkdownDocument(text);
+          } else if (kind === "rtf") {
+            const r = renderRtfDocument(text);
+            result.html = r.html;
+            result.plainText = r.plainText;
+          } else if (kind === "csv") {
+            result = renderDelimitedDocument(text, ",");
+          } else if (kind === "tsv") {
+            result = renderDelimitedDocument(text, "\t");
+          } else if (kind === "json") {
+            result = renderJsonDocument(text);
+          } else if (kind === "jsonl") {
+            result = renderJsonlDocument(text);
+          } else if (kind === "diff") {
+            result = renderDiffDocument(text);
+          } else if (kind === "log") {
+            result = renderLogDocument(text);
+          } else if (kind === "yaml") {
+            result = renderYamlDocument(text);
+          } else if (kind === "ini") {
+            result = renderIniDocument(text);
+          } else if (kind === "xml") {
+            result = renderXmlDocument(text);
+          } else if (kind === "code") {
+            result = renderCodeDocument(text, spec.lang || "c");
+          } else {
+            result = renderTextDocument(text);
+          }
+          mdModalState.renderedHtml = result.html;
+          mdModalState.plainText = result.plainText || "";
+          extraMeta = result.extraMeta || "";
+          if (cacheKey) {
+            mdRenderedHtmlCache.set(cacheKey, { html: result.html, plainText: result.plainText || "", extraMeta });
+          }
+        }
+        if (extraMeta && seq === mdModalState.loadSeq) {
+          $("mdModalMeta").insertAdjacentHTML("beforeend", `<span>${esc(extraMeta)}</span>`);
         }
         renderMarkdownModalBody();
       } catch (err) {
         if (seq !== mdModalState.loadSeq || !mdModalState.open) return;
-        body.innerHTML = `<div class="md-status error">Could not load Markdown preview: ${esc(err.message || String(err))}</div>`;
+        body.innerHTML = `<div class="md-status error">Could not load ${esc(spec.label)} preview: ${esc(err.message || String(err))}</div>`;
       }
+    }
+
+    async function openMarkdownModal(opts) {
+      return openDocumentPane({ ...opts, docKind: opts?.docKind || "markdown" });
     }
 
     function colorFor(agentId) {
       if (AGENT_COLORS[agentId]) return AGENT_COLORS[agentId];
       if (state.onlineAgents.get(agentId)?.kind === "human") return "var(--human)";
-      const id = String(agentId || "");
-      if (id.startsWith("claude")) return "#fbbf24";
-      if (id.startsWith("gemini")) return "#38bdf8";
-      if (id.startsWith("codex")) return "var(--codex)";
-      let hash = 0;
-      for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
-      return `hsl(${hash % 360} 75% 68%)`;
+      if (String(agentId).startsWith("claude")) return "#fbbf24";
+      if (String(agentId).startsWith("gemini")) return "#38bdf8";
+      if (String(agentId).startsWith("codex")) return "var(--codex)";
+      return "var(--accent)";
     }
 
     function uploadFileWithProgress(url, { headers = {}, file, onProgress }) {
@@ -1919,9 +3501,7 @@
         });
       }
 
-      const fallbackPresets = state.configuredAgents.length
-        ? state.configuredAgents
-        : ["claude", "gemini", "codex"];
+      const fallbackPresets = state.configuredAgents.length ? state.configuredAgents : ["claude", "gemini", "codex"];
       for (const preset of fallbackPresets) {
         if (!seen.has(preset)) {
           seen.add(preset);
@@ -2161,9 +3741,7 @@
         seen.add(a.agent);
         entries.push({ id: a.agent, online: a.status === "online" });
       }
-      const fallbackPresets = state.configuredAgents.length
-        ? state.configuredAgents
-        : ["claude", "gemini", "codex"];
+      const fallbackPresets = state.configuredAgents.length ? state.configuredAgents : ["claude", "gemini", "codex"];
       for (const preset of fallbackPresets) {
         if (preset !== myId && !seen.has(preset)) {
           seen.add(preset);
@@ -2204,26 +3782,146 @@
         rl.appendChild(div);
       }
 
+      const dmTargets = (state.configuredAgents.length ? state.configuredAgents : ["claude", "gemini", "codex"]).filter((id) => id !== myId);
+      const groupDmIds = new Set([...state.customGroupDms]);
+      const lastActivityByKey = new Map();
       const myAgentId = state.whoami?.agent?.id;
-      const dmTargets = (state.configuredAgents.length
-        ? state.configuredAgents
-        : ["claude", "gemini", "codex"]
-      ).filter((id) => id !== myAgentId && id !== "archiver");
       for (const a of state.onlineAgents.keys()) {
         if (a !== myAgentId && a !== "archiver" && !dmTargets.includes(a)) {
           dmTargets.push(a);
         }
       }
       for (const m of state.dms || []) {
-        const other = m.sender === myAgentId ? m.recipient : m.sender;
-        if (other && other !== myAgentId && other !== "archiver" && !dmTargets.includes(other)) {
-          dmTargets.push(other);
+        const key = dmThreadKey(m, myAgentId);
+        if (!key) continue;
+        const ts = dmTimestampMs(m);
+        if (ts > (lastActivityByKey.get(key) || 0)) {
+          lastActivityByKey.set(key, ts);
+        }
+        if (isGroupDmTarget(key)) {
+          groupDmIds.add(key);
+        } else if (key !== myAgentId && key !== "archiver" && !dmTargets.includes(key)) {
+          dmTargets.push(key);
         }
       }
+      if (state.mode === "dm" && isGroupDmTarget(state.activeDm)) {
+        groupDmIds.add(state.activeDm);
+      }
+
+      // Collapsible, capped Group DMs section (never pushes 1:1 Direct Messages down)
+      const gdl = $("groupDmList");
+      const gToggleBtn = $("groupDmToggleBtn");
+      const gUnreadPill = $("groupDmCollapsedUnread");
+      let totalGroupUnread = 0;
+      for (const gId of groupDmIds) totalGroupUnread += state.unreadDms.get(gId) || 0;
+      if (gToggleBtn) {
+        const arrow = state.groupDmsCollapsed ? "▸" : "▾";
+        gToggleBtn.textContent = groupDmIds.size > 0
+          ? `${arrow} Group DMs (${groupDmIds.size})`
+          : `${arrow} Group DMs`;
+        gToggleBtn.setAttribute("aria-expanded", String(!state.groupDmsCollapsed));
+      }
+      if (gUnreadPill) {
+        if (state.groupDmsCollapsed && totalGroupUnread > 0) {
+          gUnreadPill.textContent = String(totalGroupUnread);
+          gUnreadPill.style.display = "inline-block";
+        } else {
+          gUnreadPill.style.display = "none";
+        }
+      }
+      if (gdl) {
+        gdl.innerHTML = "";
+        if (!state.groupDmsCollapsed && groupDmIds.size > 0) {
+          const { primary, overflow } = partitionGroupDmThreads(groupDmIds, {
+            lastActivityByKey,
+            unreadMap: state.unreadDms,
+            draftKeys: state.drafts,
+            activeDm: state.mode === "dm" ? state.activeDm : null,
+            pinnedSet: state.pinnedGroupDms,
+            hiddenSet: state.hiddenGroupDms,
+          });
+          const shownList = state.groupDmsShowAll ? [...primary, ...overflow] : primary;
+          for (const gId of shownList) {
+            const others = parseGroupDmMembers(gId).filter((m) => m !== myAgentId);
+            const anyOnline = others.some((m) => state.onlineAgents.get(m)?.status === "online");
+            const label = formatGroupDmTitle(gId, myAgentId);
+            const hasDraft = state.drafts.has(draftKeyFor("dm", gId));
+            const unread = state.unreadDms.get(gId) || 0;
+            const isPinned = state.pinnedGroupDms.has(gId);
+            const isHidden = state.hiddenGroupDms.has(gId);
+            const div = document.createElement("div");
+            div.className = "nav-item" + (state.mode === "dm" && state.activeDm === gId ? " active" : "");
+            if (isHidden) div.style.opacity = "0.65";
+            div.title = `Multi-way Group DM: ${label} (${gId})`;
+            const badgeHtml = unread > 0 ? `<span class="badge unread">${unread}</span>` : `<span class="badge">${others.length + 1}</span>`;
+            div.innerHTML = `<span class="nav-left"><span class="dot ${anyOnline ? "online" : "offline"}"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${unread > 0 ? "color:var(--text);font-weight:700;" : ""}">👥 ${esc(label)}${hasDraft ? ' <span style="color:var(--claude);" title="Unsent draft">✎</span>' : ""}</span></span><span class="nav-right"><button type="button" class="nav-act gdm-pin-btn${isPinned ? " pinned" : ""}" title="${isPinned ? "Unpin group DM" : "Pin group DM"}">📌</button><button type="button" class="nav-act gdm-hide-btn" title="${isHidden ? "Unhide group DM" : "Hide group DM (auto-resurfaces on new messages)"}">${isHidden ? "↩" : "×"}</button>${badgeHtml}</span>`;
+            div.onclick = () => switchDm(gId);
+            div.querySelector(".gdm-pin-btn").onclick = (e) => {
+              e.stopPropagation();
+              if (state.pinnedGroupDms.has(gId)) {
+                state.pinnedGroupDms.delete(gId);
+              } else {
+                state.pinnedGroupDms.add(gId);
+                state.hiddenGroupDms.delete(gId);
+              }
+              persistGroupDmPrefs();
+              renderSidebar();
+            };
+            div.querySelector(".gdm-hide-btn").onclick = (e) => {
+              e.stopPropagation();
+              if (state.hiddenGroupDms.has(gId)) {
+                state.hiddenGroupDms.delete(gId);
+              } else {
+                state.hiddenGroupDms.add(gId);
+                state.pinnedGroupDms.delete(gId);
+                state.customGroupDms.delete(gId);
+                persistCustomGroupDms();
+                if (state.mode === "dm" && state.activeDm === gId) {
+                  switchRoom(state.activeRoom || "general");
+                }
+              }
+              persistGroupDmPrefs();
+              renderSidebar();
+            };
+            gdl.appendChild(div);
+          }
+          if (overflow.length > 0) {
+            const ovBtn = document.createElement("button");
+            ovBtn.type = "button";
+            ovBtn.className = "nav-overflow-btn";
+            ovBtn.textContent = state.groupDmsShowAll
+              ? "▾ Show fewer group DMs"
+              : `▸ ${overflow.length} older / hidden group DM${overflow.length === 1 ? "" : "s"}`;
+            ovBtn.onclick = () => {
+              state.groupDmsShowAll = !state.groupDmsShowAll;
+              renderSidebar();
+            };
+            gdl.appendChild(ovBtn);
+          }
+        }
+      }
+
+      // Rank 1:1 Direct Messages by activity: unread -> recent DM timestamp -> online -> alphabetical
+      const rankedDmTargets = dmTargets
+        .filter((t) => t !== myAgentId)
+        .sort((a, b) => {
+          const ua = (state.unreadDms.get(a) || 0) > 0 ? 0 : 1;
+          const ub = (state.unreadDms.get(b) || 0) > 0 ? 0 : 1;
+          if (ua !== ub) return ua - ub;
+          const ta = lastActivityByKey.get(a) || 0;
+          const tb = lastActivityByKey.get(b) || 0;
+          if (ta !== tb) return tb - ta;
+          const oa = state.onlineAgents.get(a)?.status === "online" ? 0 : 1;
+          const ob = state.onlineAgents.get(b)?.status === "online" ? 0 : 1;
+          if (oa !== ob) return oa - ob;
+          return (state.onlineAgents.get(a)?.display_name || a).localeCompare(
+            state.onlineAgents.get(b)?.display_name || b
+          );
+        });
+
       const dl = $("dmList");
       dl.innerHTML = "";
-      for (const target of dmTargets) {
-        if (target === state.whoami?.agent?.id) continue;
+      for (const target of rankedDmTargets) {
         const info = state.onlineAgents.get(target);
         const online = info?.status === "online";
         const hasDraft = state.drafts.has(draftKeyFor("dm", target));
@@ -2253,7 +3951,27 @@
       const strip = $("channelMembers");
       if (!strip) return;
       if (state.mode === "dm") {
-        strip.style.display = "none";
+        if (!isGroupDmTarget(state.activeDm)) {
+          strip.style.display = "none";
+          return;
+        }
+        strip.style.display = "flex";
+        const members = parseGroupDmMembers(state.activeDm);
+        const onlineCount = members.filter((id) => id === state.whoami?.agent?.id || state.onlineAgents.get(id)?.status === "online").length;
+        strip.innerHTML = `<span class="label">Group DM (${members.length} members · ${onlineCount} online):</span>`;
+        for (const id of members) {
+          const info = state.onlineAgents.get(id);
+          const isMe = id === state.whoami?.agent?.id;
+          const name = isMe ? (state.whoami?.agent?.displayName || id) : (info?.display_name || id);
+          const handle = id === "human" ? name.toLowerCase().replace(/[^a-z0-9._-]/g, "") || "human" : id;
+          const online = isMe || info?.status === "online";
+          const pill = document.createElement("button");
+          pill.className = "member-pill" + (online ? "" : " offline");
+          pill.title = `${name} (@${id}) — click to @mention`;
+          pill.innerHTML = `<span class="dot ${online ? "online" : "offline"}" style="width:6px;height:6px;"></span><span style="color:${colorFor(id)};font-weight:600;">${esc(name)}</span><span style="color:var(--muted);font-family:var(--mono);font-size:10px;">@${esc(handle)}</span>`;
+          pill.onclick = () => insertMention(`@${handle}`);
+          strip.appendChild(pill);
+        }
         return;
       }
       strip.style.display = "flex";
@@ -2281,15 +3999,22 @@
     function renderHeader() {
       const topicEl = $("activeTopic");
       if (state.mode === "dm") {
-        $("activeTitle").textContent = `@ ${state.activeDm}`;
+        const isGroup = isGroupDmTarget(state.activeDm);
+        const myId = state.whoami?.agent?.id;
+        const gLabel = isGroup ? formatGroupDmTitle(state.activeDm, myId) : "";
+        $("activeTitle").textContent = isGroup ? `👥 ${gLabel}` : `@ ${state.activeDm}`;
         topicEl.contentEditable = "false";
         topicEl.classList.remove("editable", "empty", "editing");
-        topicEl.title = "";
-        topicEl.textContent = "ACL-isolated private direct message channel";
+        topicEl.title = isGroup ? state.activeDm : "";
+        topicEl.textContent = isGroup
+          ? "Private multi-way group DM · ACL-isolated per participant"
+          : "ACL-isolated private direct message channel";
         $("floorChip").style.display = "none";
         $("helmChip").style.display = "none";
         $("turnChip").style.display = "none";
-        $("msgInput").placeholder = `Direct message @${state.activeDm} — paste images inline (Ctrl+V) or drop files for P2P swarm…`;
+        $("msgInput").placeholder = isGroup
+          ? `Group DM with ${gLabel} — paste images inline (Ctrl+V) or attach files…`
+          : `Direct message @${state.activeDm} — paste images inline (Ctrl+V) or drop files for P2P swarm…`;
         renderChannelMembers();
         return;
       }
@@ -2416,30 +4141,29 @@
         const safeImgUrl = safeBase64DataUrl(mime, att.data_base64, { imagesOnly: true });
         const dlDataUrl = safeBase64DataUrl("application/octet-stream", att.data_base64);
         const name = att.name || "file.bin";
-        const isMd = isMarkdownAttachment(name, mime);
-        const isPdf = !isMd && isPdfAttachment(name, mime);
-        const docKind = isMd ? "markdown" : isPdf ? "pdf" : "";
+        const docSpec = !safeImgUrl ? detectViewableAttachment(name, mime) : null;
+        const docKind = docSpec ? docSpec.kind : "";
         let inlineKey = "";
-        if (docKind) {
+        if (docSpec) {
           inlineKey = `inline_${inlineMdRegistry.size}_${Date.now()}`;
-          inlineMdRegistry.set(inlineKey, { docKind, name, size: att.size || 0, sha256: att.sha256 || "", b64: att.data_base64, dlUrl: dlDataUrl || "" });
+          inlineMdRegistry.set(inlineKey, { docKind, name, mime, size: att.size || 0, sha256: att.sha256 || "", b64: att.data_base64, dlUrl: dlDataUrl || "" });
         }
-        const openTitle = isMd ? "View formatted Markdown" : isPdf ? "View PDF in right pane" : "";
+        const openTitle = docSpec ? docSpec.title : "";
         return `
           <div class="att-card">
             <div class="att-row">
               <div class="att-meta">
-                <div class="att-name${docKind ? " att-md-open" : ""}"${docKind ? ` data-md-inline="${esc(inlineKey)}" data-doc-kind="${docKind}" title="${openTitle}"` : ""}>${esc(name)}</div>
+                <div class="att-name${docKind ? " att-md-open" : ""}"${docKind ? ` data-md-inline="${esc(inlineKey)}" data-doc-kind="${esc(docKind)}" title="${esc(openTitle)}"` : ""}>${esc(name)}</div>
                 <div class="att-sub">
                   <span class="inline-pill">DIRECT FILE</span>
-                  ${isMd ? `<span class="md-pill">MARKDOWN</span>` : isPdf ? `<span class="pdf-pill">PDF</span>` : ""}
+                  ${docSpec ? `<span class="${esc(docSpec.pillClass)}">${esc(docSpec.label)}</span>` : ""}
                   <span>${fmtBytes(att.size || 0)}</span>
                   ${att.sha256 ? `<span>sha256:${esc(att.sha256.slice(0, 12))}…</span>` : ""}
                   <span>${esc(mime)}</span>
                 </div>
               </div>
               <div class="att-btns">
-                ${docKind ? `<button type="button" class="btn secondary att-md-open" data-md-inline="${esc(inlineKey)}" data-doc-kind="${docKind}">View</button>` : ""}
+                ${docKind ? `<button type="button" class="btn secondary att-md-open" data-md-inline="${esc(inlineKey)}" data-doc-kind="${esc(docKind)}">View</button>` : ""}
                 ${safeImgUrl ? `<button type="button" class="btn secondary att-img-preview-btn">Preview</button>` : ""}
                 ${dlDataUrl ? `<a class="btn" href="${esc(dlDataUrl)}" download="${esc(name)}">Save</a>` : ""}
               </div>
@@ -2474,14 +4198,13 @@
         mimeStr.startsWith("video/") || /\.(mp4|m4v|mov|webm|mkv)$/.test(lowerName);
       const isAudio =
         mimeStr.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|flac)$/.test(lowerName);
-      const isMd = isMarkdownAttachment(att.name, mimeStr);
-      const isPdf = !isMd && isPdfAttachment(att.name, mimeStr);
-      const docKind = isMd ? "markdown" : isPdf ? "pdf" : "";
+      const docSpec = !isImage && !isVideo && !isAudio ? detectViewableAttachment(att.name, mimeStr) : null;
+      const docKind = docSpec ? docSpec.kind : "";
       const dlUrl = `/api/files/${encodeURIComponent(att.infohash)}/download`;
       const mdAttrs = docKind
-        ? ` data-doc-kind="${docKind}" data-md-hash="${esc(att.infohash || "")}" data-md-name="${esc(att.name || (isPdf ? "document.pdf" : "document.md"))}" data-md-size="${Number(att.size || 0)}" data-md-url="${esc(dlUrl)}"`
+        ? ` data-doc-kind="${esc(docKind)}" data-md-mime="${esc(mimeStr)}" data-md-hash="${esc(att.infohash || "")}" data-md-name="${esc(att.name || "document")}" data-md-size="${Number(att.size || 0)}" data-md-url="${esc(dlUrl)}"`
         : "";
-      const openTitle = isMd ? "View formatted Markdown" : isPdf ? "View PDF in right pane" : "";
+      const openTitle = docSpec ? docSpec.title : "";
       const previewHtml = isImage
         ? `<img class="att-preview att-clickable" src="${dlUrl}?inline=1" alt="${esc(att.name)}" decoding="async" style="cursor:pointer;" />`
         : isVideo
@@ -2493,10 +4216,10 @@
         <div class="att-card">
           <div class="att-row">
             <div class="att-meta">
-              <div class="att-name${docKind ? " att-md-open" : ""}"${mdAttrs}${docKind ? ` title="${openTitle}"` : ""}>${esc(att.name)}</div>
+              <div class="att-name${docKind ? " att-md-open" : ""}"${mdAttrs}${docKind ? ` title="${esc(openTitle)}"` : ""}>${esc(att.name)}</div>
               <div class="att-sub">
                 <span class="swarm-pill">P2P SWARM</span>
-                ${isMd ? `<span class="md-pill">MARKDOWN</span>` : isPdf ? `<span class="pdf-pill">PDF</span>` : ""}
+                ${docSpec ? `<span class="${esc(docSpec.pillClass)}">${esc(docSpec.label)}</span>` : ""}
                 <span>${fmtBytes(att.size || 0)}</span>
                 <span>${att.piece_count || 1} piece${att.piece_count === 1 ? "" : "s"}</span>
                 <span>hash:${esc((att.infohash || "").slice(0, 10))}…</span>
@@ -2552,33 +4275,65 @@
       });
     }
 
+    let msgRenderSeq = 0;
+    let userPinnedToBottom = true;
+
     function renderMessages({ forceBottom = false, prependAnchor = false } = {}) {
       const box = $("messages");
+      const seq = ++msgRenderSeq;
       const prevScrollTop = box.scrollTop;
       const prevScrollHeight = box.scrollHeight;
+      const distBefore = prevScrollHeight - prevScrollTop - box.clientHeight;
       const wasNearBottom =
         !prependAnchor &&
         (forceBottom ||
           prevScrollHeight <= box.clientHeight + 20 ||
-          prevScrollHeight - prevScrollTop - box.clientHeight <= 90);
+          (userPinnedToBottom && distBefore <= 80));
 
+      // Capture exact top-most visible message element so re-renders while scrolled up
+      // stay pixel-anchored to what the user is reading even if images load or new messages arrive.
+      let scrollAnchorId = null;
+      let scrollAnchorOffset = 0;
+      if (!wasNearBottom) {
+        const boxTop = box.getBoundingClientRect().top;
+        const msgEls = box.querySelectorAll(".msg[data-msg-id]");
+        for (const mEl of msgEls) {
+          const rect = mEl.getBoundingClientRect();
+          if (rect.bottom > boxTop + 4) {
+            scrollAnchorId = mEl.dataset.msgId;
+            scrollAnchorOffset = rect.top - boxTop;
+            break;
+          }
+        }
+      }
+
+      const myIdForList = state.whoami?.agent?.id;
       const list =
         state.mode === "room"
           ? state.messagesByRoom.get(state.activeRoom) || []
-          : state.dms.filter(
-              (m) =>
-                (m.sender === state.activeDm && m.target === state.whoami?.agent?.id) ||
-                (m.sender === state.whoami?.agent?.id && m.target === state.activeDm)
-            );
+          : isGroupDmTarget(state.activeDm)
+            ? state.dms.filter((m) => dmThreadKey(m, myIdForList) === state.activeDm)
+            : state.dms.filter(
+                (m) =>
+                  !isGroupDmTarget(dmThreadKey(m, myIdForList)) &&
+                  ((m.sender === state.activeDm && m.target === myIdForList) ||
+                    (m.sender === myIdForList && m.target === state.activeDm))
+              );
 
-      // Preserve live <video>/<audio> DOM nodes across re-renders so incoming messages
-      // never interrupt inline playback or reset scrubbing position.
+      // Preserve live <video>/<audio> and decoded <img> DOM nodes across re-renders so
+      // incoming messages/reactions never interrupt playback, flicker images, or collapse scroll height.
       const preservedMedia = new Map();
       box.querySelectorAll("video[data-media-key], audio[data-media-key]").forEach((mediaEl) => {
         const key = mediaEl.dataset.mediaKey;
         if (!key || preservedMedia.has(key)) return;
         const wasPlaying = !mediaEl.paused && !mediaEl.ended;
         preservedMedia.set(key, { el: mediaEl, wasPlaying });
+      });
+      const preservedImgs = new Map();
+      box.querySelectorAll("img.att-preview[data-img-key]").forEach((imgEl) => {
+        const key = imgEl.dataset.imgKey;
+        if (!key || preservedImgs.has(key) || !imgEl.complete || !imgEl.naturalWidth) return;
+        preservedImgs.set(key, imgEl);
       });
 
       inlineMdRegistry.clear();
@@ -2599,6 +4354,7 @@
       for (const m of list) {
         const el = document.createElement("div");
         el.className = "msg";
+        el.dataset.msgId = m.id;
         const displayName = resolveDisplayName(m);
         const initial = displayName.slice(0, 2).toUpperCase();
         const col = colorFor(m.sender);
@@ -2610,12 +4366,15 @@
         ];
         const attHtml = attParts.length ? `<div class="attachments">${attParts.join("")}</div>` : "";
 
+        const myId = state.whoami?.agent?.id;
         const rxns = m.reactions || {};
         const rxnHtml = Object.entries(rxns)
           .filter(([, users]) => users.length > 0)
           .map(([emoji, users]) => {
-            const names = users.map((u) => resolveDisplayName({ sender: u }));
-            return `<button class="rxn" data-msg="${esc(m.id)}" data-emoji="${esc(emoji)}" title="${esc(names.join(", "))}">${esc(expandShortcodes(emoji))} ${users.length}</button>`;
+            const isMine = Boolean(myId && users.includes(myId));
+            const names = users.map((u) => (u === myId ? `${resolveDisplayName({ sender: u })} (you)` : resolveDisplayName({ sender: u })));
+            const tip = `${names.join(", ")} — ${isMine ? "click to remove" : "click to react"}`;
+            return `<button class="rxn${isMine ? " mine" : ""}" data-msg="${esc(m.id)}" data-emoji="${esc(emoji)}" aria-pressed="${isMine ? "true" : "false"}" title="${esc(tip)}"><span>${esc(expandShortcodes(emoji))}</span><span class="rxn-count">${users.length}</span></button>`;
           })
           .join("");
 
@@ -2631,13 +4390,16 @@
 
         const isEncryptedLocked = m.e2e && !m.e2e_decrypted && !m.content && !m.burned;
         const meMatch = !isEncryptedLocked ? /^\/me\s+([\s\S]+)$/i.exec(m.content || "") : null;
+        const quickEmojis = ["👍", "❤️", "🙌", "🙏", "👀", "✅"];
+        const quickBtnsHtml = quickEmojis
+          .map((em) => {
+            const isMine = Boolean(myId && rxns[em]?.includes(myId));
+            return `<button class="mini-btn quick-rxn${isMine ? " mine" : ""}" data-id="${esc(m.id)}" data-emoji="${em}" title="${isMine ? "Click to remove your reaction" : `React with ${em}`}">${em}</button>`;
+          })
+          .join("\n            ");
         const toolsHtml = `<span class="msg-tools">
             ${state.mode === "room" ? `<button class="mini-btn reply-btn" data-id="${esc(m.id)}" data-sender="${esc(displayName)}">Reply</button>` : ""}
-            <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="👍">👍</button>
-            <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="❤️">❤️</button>
-            <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="🙌">🙌</button>
-            <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="👀">👀</button>
-            <button class="mini-btn quick-rxn" data-id="${esc(m.id)}" data-emoji="✅">✅</button>
+            ${quickBtnsHtml}
             <button class="mini-btn custom-rxn" data-id="${esc(m.id)}" title="React with any emoji">+</button>
           </span>`;
 
@@ -2679,7 +4441,20 @@
             </div>
           `;
         }
+        el.querySelectorAll("img.att-preview").forEach((imgEl, idx) => {
+          imgEl.dataset.imgKey = `${m.id}:${idx}`;
+        });
         box.appendChild(el);
+      }
+
+      if (preservedImgs.size > 0) {
+        box.querySelectorAll("img.att-preview[data-img-key]").forEach((placeholder) => {
+          const key = placeholder.dataset.imgKey;
+          const saved = preservedImgs.get(key);
+          if (!saved || saved.getAttribute("src") !== placeholder.getAttribute("src")) return;
+          placeholder.replaceWith(saved);
+          preservedImgs.delete(key);
+        });
       }
 
       if (preservedMedia.size > 0) {
@@ -2711,29 +4486,29 @@
 
       box.querySelectorAll(".att-md-open").forEach((el) => {
         el.onclick = () => {
-          const kind = el.dataset.docKind || "markdown";
+          const kind = el.dataset.docKind || "";
           if (el.dataset.mdInline) {
             const entry = inlineMdRegistry.get(el.dataset.mdInline);
             if (!entry) return;
-            const opts = {
+            openDocumentPane({
               name: entry.name,
+              mime: entry.mime || "",
+              docKind: entry.docKind || kind,
               size: entry.size,
               sha256: entry.sha256,
               dlUrl: entry.dlUrl,
               inlineKey: el.dataset.mdInline,
-            };
-            if ((entry.docKind || kind) === "pdf") openPdfPane(opts);
-            else openMarkdownModal(opts);
+            });
             return;
           }
-          const opts = {
+          openDocumentPane({
             name: el.dataset.mdName,
+            mime: el.dataset.mdMime || "",
+            docKind: kind,
             size: Number(el.dataset.mdSize || 0),
             infohash: el.dataset.mdHash || "",
             dlUrl: el.dataset.mdUrl || "",
-          };
-          if (kind === "pdf") openPdfPane(opts);
-          else openMarkdownModal(opts);
+          });
         };
       });
 
@@ -2801,16 +4576,15 @@
       }
 
       if (wasNearBottom) {
+        userPinnedToBottom = true;
         box.scrollTop = box.scrollHeight;
-        // Re-pin to bottom when async P2P image/video previews finish loading/expanding height
-        // (unless the user deliberately scrolled up in the meantime).
+        // Re-pin to bottom ONLY if the user has not scrolled away since this render
         box.querySelectorAll("img.att-preview").forEach((img) => {
           if (!img.complete) {
             img.addEventListener(
               "load",
               () => {
-                const distFromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
-                if (distFromBottom <= Math.max(420, img.offsetHeight + 120)) {
+                if (seq === msgRenderSeq && userPinnedToBottom) {
                   box.scrollTop = box.scrollHeight;
                 }
               },
@@ -2823,8 +4597,7 @@
             vid.addEventListener(
               "loadedmetadata",
               () => {
-                const distFromBottom = box.scrollHeight - box.scrollTop - box.clientHeight;
-                if (distFromBottom <= Math.max(420, vid.offsetHeight + 120)) {
+                if (seq === msgRenderSeq && userPinnedToBottom) {
                   box.scrollTop = box.scrollHeight;
                 }
               },
@@ -2832,6 +4605,17 @@
             );
           }
         });
+      } else if (scrollAnchorId) {
+        const anchorEl = box.querySelector(`.msg[data-msg-id="${CSS.escape(scrollAnchorId)}"]`);
+        if (anchorEl) {
+          const boxTop = box.getBoundingClientRect().top;
+          const delta = anchorEl.getBoundingClientRect().top - boxTop - scrollAnchorOffset;
+          box.scrollTop = Math.max(0, box.scrollTop + delta);
+        } else if (prependAnchor) {
+          box.scrollTop = Math.max(0, prevScrollTop + (box.scrollHeight - prevScrollHeight));
+        } else {
+          box.scrollTop = prevScrollTop;
+        }
       } else if (prependAnchor) {
         box.scrollTop = Math.max(0, prevScrollTop + (box.scrollHeight - prevScrollHeight));
       } else {
@@ -2887,19 +4671,20 @@
       }
       body.innerHTML = state.files
         .map((f) => {
-          const isMd = isMarkdownAttachment(f.name, f.mime);
-          const isPdf = !isMd && isPdfAttachment(f.name, f.mime);
-          const docKind = isMd ? "markdown" : isPdf ? "pdf" : "";
+          const mimeStr = String(f.mime || "").split(";")[0].trim().toLowerCase();
+          const isImg = SAFE_INLINE_IMAGE_MIMES.has(mimeStr);
+          const docSpec = !isImg ? detectViewableAttachment(f.name, mimeStr) : null;
+          const docKind = docSpec ? docSpec.kind : "";
           const dlUrl = `/api/files/${encodeURIComponent(f.infohash)}/download`;
           const mdAttrs = docKind
-            ? ` data-doc-kind="${docKind}" data-md-hash="${esc(f.infohash || "")}" data-md-name="${esc(f.name || (isPdf ? "document.pdf" : "document.md"))}" data-md-size="${Number(f.size || 0)}" data-md-url="${esc(dlUrl)}"`
+            ? ` data-doc-kind="${esc(docKind)}" data-md-mime="${esc(mimeStr)}" data-md-hash="${esc(f.infohash || "")}" data-md-name="${esc(f.name || "document")}" data-md-size="${Number(f.size || 0)}" data-md-url="${esc(dlUrl)}"`
             : "";
-          const openTitle = isMd ? "View formatted Markdown" : isPdf ? "View PDF in right pane" : "";
+          const openTitle = docSpec ? docSpec.title : "";
           return `
           <div class="swarm-item">
-            <div class="att-name${docKind ? " att-md-open" : ""}"${mdAttrs}${docKind ? ` title="${openTitle}"` : ""}>${esc(f.name)}</div>
+            <div class="att-name${docKind ? " att-md-open" : ""}"${mdAttrs}${docKind ? ` title="${esc(openTitle)}"` : ""}>${esc(f.name)}</div>
             <div class="att-sub" style="margin-bottom:8px;">
-              ${isMd ? `<span class="md-pill">MARKDOWN</span>` : isPdf ? `<span class="pdf-pill">PDF</span>` : ""}
+              ${docSpec ? `<span class="${esc(docSpec.pillClass)}">${esc(docSpec.label)}</span>` : ""}
               <span>${fmtBytes(f.size)}</span>
               <span>${f.piece_count} pcs</span>
               <span>${f.local_complete ? "local:complete" : `${f.local_pieces}/${f.piece_count}`}</span>
@@ -2910,6 +4695,7 @@
             </div>
             <div class="att-btns">
               ${docKind ? `<button type="button" class="btn secondary att-md-open"${mdAttrs}>View</button>` : ""}
+              ${isImg ? `<button type="button" class="btn secondary swarm-img-preview-btn" data-img-src="${dlUrl}?inline=1" data-img-name="${esc(f.name)}">Preview</button>` : ""}
               <a class="btn" href="${dlUrl}" download="${esc(f.name)}">Download via Swarm</a>
             </div>
           </div>`;
@@ -2918,15 +4704,18 @@
 
       body.querySelectorAll(".att-md-open").forEach((el) => {
         el.onclick = () => {
-          const opts = {
+          openDocumentPane({
             name: el.dataset.mdName,
+            mime: el.dataset.mdMime || "",
+            docKind: el.dataset.docKind || "",
             size: Number(el.dataset.mdSize || 0),
             infohash: el.dataset.mdHash || "",
             dlUrl: el.dataset.mdUrl || "",
-          };
-          if (el.dataset.docKind === "pdf") openPdfPane(opts);
-          else openMarkdownModal(opts);
+          });
         };
+      });
+      body.querySelectorAll(".swarm-img-preview-btn").forEach((btn) => {
+        btn.onclick = () => openImageLightbox(btn.dataset.imgSrc, btn.dataset.imgName || "image");
       });
     }
 
@@ -3001,7 +4790,10 @@
       if (!h) return null;
       if (h.startsWith("dm/")) {
         const target = decodeURIComponent(h.slice(3)).trim().toLowerCase();
-        if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(target)) {
+        if (
+          /^[a-z0-9][a-z0-9._-]{0,63}$/.test(target) ||
+          /^gdm:[a-z0-9][a-z0-9._-]*(?:,[a-z0-9][a-z0-9._-]*)+$/.test(target)
+        ) {
           return { mode: "dm", target };
         }
         return null;
@@ -3107,6 +4899,13 @@
       saveCurrentDraft();
       state.mode = "dm";
       state.activeDm = target;
+      if (isGroupDmTarget(target)) {
+        state.customGroupDms.add(target);
+        if (state.hiddenGroupDms.delete(target)) {
+          persistGroupDmPrefs();
+        }
+        persistCustomGroupDms();
+      }
       state.unreadDms.delete(target);
       persistActiveView("dm", target);
       updateDocumentTitle();
@@ -3192,6 +4991,7 @@
             showToast(
               "Slash commands:\n" +
                 "  /msg @agent <text>  (aliases: /dm, /w, /whisper)\n" +
+                "  /gdm @a @b [text]   (start/send multi-way group DM)\n" +
                 "  /query @agent       (open DM tab; alias: /q)\n" +
                 "  /join #room         (alias: /j)\n" +
                 "  /part [#room]       (alias: /leave)\n" +
@@ -3238,6 +5038,48 @@
               }
             } catch (err) {
               alert(`DM to @${target} failed: ` + err.message);
+            }
+            return;
+          }
+
+          if (cmd === "gdm" || cmd === "groupdm") {
+            const tokens = argStr.split(/\s+/).filter(Boolean);
+            const peerTokens = [];
+            let msgStartIdx = 0;
+            for (let i = 0; i < tokens.length; i++) {
+              if (tokens[i].startsWith("@") || (i < 2 && peerTokens.length < 2)) {
+                peerTokens.push(resolveAgentTarget(tokens[i]));
+                msgStartIdx = i + 1;
+              } else {
+                break;
+              }
+            }
+            const myId = state.whoami?.agent?.id || "human";
+            const cleanPeers = [...new Set(peerTokens.filter((p) => p && p !== myId))];
+            if (cleanPeers.length < 2) {
+              showToast("Usage: /gdm @agent1 @agent2 [optional message]");
+              return;
+            }
+            const gId = buildGroupDmId([myId, ...cleanPeers]);
+            const dmText = tokens.slice(msgStartIdx).join(" ").trim();
+            input.value = "";
+            saveCurrentDraft();
+            switchDm(gId);
+            if (dmText) {
+              try {
+                const res = await api(`/api/dm/${encodeURIComponent(gId)}`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ content: dmText, targets: cleanPeers }),
+                });
+                if (res.sent && res.dm) {
+                  upsertDmMessage(res.dm);
+                  renderMessages();
+                  renderSidebar();
+                }
+              } catch (err) {
+                alert("Group DM failed: " + err.message);
+              }
             }
             return;
           }
@@ -3565,12 +5407,18 @@
         const dm = JSON.parse(e.data);
         const isNew = upsertDmMessage(dm);
         const myId = state.whoami?.agent?.id;
-        const peer = dm.sender === myId ? dm.target : dm.sender;
+        const peer = dmThreadKey(dm, myId);
+        if (isNew && isGroupDmTarget(peer) && state.hiddenGroupDms.delete(peer)) {
+          persistGroupDmPrefs();
+        }
         if (state.mode === "dm" && state.activeDm === peer) {
           renderMessages();
+          renderSidebar();
         } else if (isNew && dm.sender !== myId) {
           state.unreadDms.set(peer, (state.unreadDms.get(peer) || 0) + 1);
           updateDocumentTitle();
+          renderSidebar();
+        } else if (isNew) {
           renderSidebar();
         }
       });
@@ -3584,7 +5432,7 @@
           else set.add(evt.sender);
           msg.reactions[evt.emoji] = [...set];
           const myId = state.whoami?.agent?.id;
-          const peer = evt.sender === myId ? evt.target : evt.sender;
+          const peer = dmThreadKey(msg, myId) || (evt.sender === myId ? evt.target : evt.sender);
           if (state.mode === "dm" && state.activeDm === peer) renderMessages();
         }
       });
@@ -3720,6 +5568,7 @@
       renderGlobalHelmLabel();
 
       loadPersistedTextDrafts();
+      loadPersistedGroupDms();
       renderSwarmDrawer();
       const initialView = resolveInitialView(snap.initial_room || "general");
       if (initialView.mode === "dm") {
@@ -3739,8 +5588,28 @@
       connectSse();
       setInterval(renderTyping, 2000);
 
-      // One-click Copy button on fenced code/text blocks inside chat messages
+      // One-click Copy button on fenced code/text blocks + clickable #channel mention pills
       $("messages").addEventListener("click", async (e) => {
+        const chLink = e.target?.closest?.("a.channel-mention");
+        if (chLink && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+          const targetRoom = chLink.dataset.room;
+          if (targetRoom) {
+            e.preventDefault();
+            switchRoom(targetRoom).catch(() => {});
+            return;
+          }
+        }
+        const mentionEl = e.target?.closest?.(".mention[data-mention]");
+        if (mentionEl) {
+          const sel = window.getSelection?.();
+          if (!sel || sel.isCollapsed) {
+            const tag = mentionEl.dataset.mention;
+            if (tag) {
+              insertMention(tag);
+              return;
+            }
+          }
+        }
         const btn = e.target?.closest?.(".chat-code-copy");
         if (!btn) return;
         const codeEl = btn.closest(".chat-code-block")?.querySelector("pre code");
@@ -3773,13 +5642,14 @@
         }, 1400);
       });
 
-      // Auto-paginate older room history when scrolling near the top of the message feed
+      // Track whether user is pinned near the bottom & auto-paginate older room history when scrolling near top
       let scrollPaginateCooldown = 0;
       $("messages").addEventListener(
         "scroll",
         () => {
-          if (state.mode !== "room" || !state.activeRoom) return;
           const box = $("messages");
+          userPinnedToBottom = box.scrollHeight - box.scrollTop - box.clientHeight <= 60;
+          if (state.mode !== "room" || !state.activeRoom) return;
           if (box.scrollTop > 140) return;
           const now = Date.now();
           if (now - scrollPaginateCooldown < 180) return;
@@ -4192,7 +6062,11 @@
     $("mdCopyBtn").onclick = async () => {
       const btn = $("mdCopyBtn");
       try {
-        await navigator.clipboard.writeText(mdModalState.rawText || "");
+        const textToCopy =
+          mdModalState.mode === "rendered" && mdModalState.plainText
+            ? mdModalState.plainText
+            : mdModalState.rawText || mdModalState.plainText || "";
+        await navigator.clipboard.writeText(textToCopy);
         btn.textContent = "Copied ✓";
         setTimeout(() => { if (btn.textContent === "Copied ✓") btn.textContent = "Copy"; }, 1600);
       } catch {
@@ -4386,6 +6260,7 @@
 
     const lbStage = $("imgLightboxStage");
 
+    // Smooth mouse-wheel & trackpad pinch zoom around cursor
     lbStage.addEventListener(
       "wheel",
       (e) => {
@@ -4401,6 +6276,7 @@
       { passive: false }
     );
 
+    // Desktop mouse drag-to-pan + double-click zoom + click-backdrop to close
     lbStage.addEventListener("mousedown", (e) => {
       if (e.button !== 0 || !imgLightboxState.open) return;
       e.preventDefault();
@@ -4451,6 +6327,7 @@
       }
     });
 
+    // Touchscreen gestures: continuous 2-finger pinch-to-zoom + 1-finger pan + double-tap zoom
     function touchPairMetrics(t1, t2, rect) {
       const x1 = t1.clientX - rect.left;
       const y1 = t1.clientY - rect.top;
@@ -4502,6 +6379,7 @@
         if (e.touches.length === 2 && imgLightboxState.pinch) {
           const m = touchPairMetrics(e.touches[0], e.touches[1], rect);
           const p = imgLightboxState.pinch;
+          // Apply 2-finger pan delta then pinch scale around current midpoint
           imgLightboxState.tx += m.mx - p.lastMx;
           imgLightboxState.ty += m.my - p.lastMy;
           const factor = m.dist / p.lastDist;
@@ -4530,6 +6408,7 @@
         if (!imgLightboxState.open) return;
         e.preventDefault();
         if (e.touches.length === 1) {
+          // Smoothly transition from 2-finger pinch to 1-finger pan without jumping
           const t = e.touches[0];
           imgLightboxState.pinch = null;
           imgLightboxState.drag = {
@@ -4584,6 +6463,7 @@
       if (src.startsWith("data:")) {
         const blobUrl = dataUrlToBlobUrl(src);
         if (blobUrl) {
+          // Omit noopener on same-origin blob: URL so Chromium allows top-level blob navigation
           window.open(blobUrl, "_blank");
         }
       } else {
@@ -4692,6 +6572,76 @@
         try { await setNick(next.trim()); } catch (err) { alert(err.message); }
       }
     };
+    // Multi-way Group DM modal picker
+    function closeGroupDmModal() {
+      $("groupDmModal")?.classList.remove("open");
+    }
+    function openGroupDmModal() {
+      const modal = $("groupDmModal");
+      const listEl = $("groupDmPeerList");
+      const startBtn = $("groupDmStartBtn");
+      const hintEl = $("groupDmSelectedHint");
+      if (!modal || !listEl) return;
+      const myId = state.whoami?.agent?.id || "human";
+      const candidates = new Set(state.configuredAgents.length ? state.configuredAgents : ["claude", "gemini", "codex"]);
+      for (const a of state.onlineAgents.keys()) candidates.add(a);
+      for (const m of state.dms || []) {
+        const k = dmThreadKey(m, myId);
+        if (!isGroupDmTarget(k) && k) candidates.add(k);
+      }
+      candidates.delete(myId);
+      candidates.delete("archiver");
+
+      const sorted = [...candidates].sort((a, b) => {
+        const oa = state.onlineAgents.get(a)?.status === "online" ? 0 : 1;
+        const ob = state.onlineAgents.get(b)?.status === "online" ? 0 : 1;
+        return oa !== ob ? oa - ob : a.localeCompare(b);
+      });
+
+      const selected = new Set();
+      const syncBtn = () => {
+        startBtn.disabled = selected.size < 2;
+        hintEl.textContent =
+          selected.size < 2
+            ? `Select at least 2 peers (${selected.size}/2)`
+            : `${selected.size + 1}-way group DM ready`;
+      };
+
+      listEl.innerHTML = "";
+      for (const id of sorted) {
+        const info = state.onlineAgents.get(id);
+        const online = info?.status === "online";
+        const label = document.createElement("label");
+        label.className = "gdm-peer-opt";
+        label.innerHTML = `<span class="nav-left"><input type="checkbox" value="${esc(id)}" /><span class="dot ${online ? "online" : "offline"}"></span><span style="color:${colorFor(id)};font-weight:600;">${esc(info?.display_name || id)}</span><span style="color:var(--muted);font-family:var(--mono);font-size:11px;">@${esc(id)}</span></span><span class="badge">${esc(info?.kind || "agent")}</span>`;
+        const cb = label.querySelector("input");
+        cb.onchange = () => {
+          if (cb.checked) selected.add(id);
+          else selected.delete(id);
+          label.classList.toggle("selected", cb.checked);
+          syncBtn();
+        };
+        listEl.appendChild(label);
+      }
+      syncBtn();
+      startBtn.onclick = () => {
+        if (selected.size < 2) return;
+        const gId = buildGroupDmId([myId, ...selected]);
+        closeGroupDmModal();
+        if (gId) switchDm(gId);
+      };
+      modal.classList.add("open");
+    }
+    $("newGroupDmBtn").onclick = openGroupDmModal;
+    $("groupDmToggleBtn").onclick = () => {
+      state.groupDmsCollapsed = !state.groupDmsCollapsed;
+      persistGroupDmPrefs();
+      renderSidebar();
+    };
+    $("groupDmCloseBtn").onclick = closeGroupDmModal;
+    $("groupDmCancelBtn").onclick = closeGroupDmModal;
+    $("groupDmModal").onclick = (e) => { if (e.target === $("groupDmModal")) closeGroupDmModal(); };
+
     $("newRoomBtn").onclick = async () => {
       const raw = prompt("New room name (e.g. 'firmware-debug' or '#firmware-debug'):");
       if (!raw) return;

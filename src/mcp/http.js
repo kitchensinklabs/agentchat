@@ -25,6 +25,9 @@ export class StreamableHttpMcpHub {
     this.baseConfig = baseConfig;
     this.logger = options.logger ?? null;
     this.resolveAgentOverrides = options.resolveAgentOverrides ?? null;
+    this.preConnectActive = options.preConnectActive ?? true;
+    this._stopped = false;
+    this._preConnectPromise = null;
 
     this.server = null;
     /** @type {Map<string, { sessionId: string, agentId: string, node: AgentChatNode, mcp: McpServer, sseClients: Set<http.ServerResponse> }>} */
@@ -39,6 +42,7 @@ export class StreamableHttpMcpHub {
   }
 
   start() {
+    this._stopped = false;
     return new Promise((resolve, reject) => {
       this.server = http.createServer((req, res) => {
         this._handleHttp(req, res).catch((err) => {
@@ -66,12 +70,83 @@ export class StreamableHttpMcpHub {
           );
         }
         this.logger?.info(`Streamable HTTP MCP Hub listening on ${url}`);
+        this._preConnectPromise = this.preConnectActiveAgents().catch(() => []);
         resolve({ host: this.baseConfig.hubHost, port, url });
       });
     });
   }
 
+  /**
+   * Proactively reconnect previously-active non-revoked agents (those with persisted
+   * `data/state/<id>.json` and an active Hub token) on Hub startup/reload so cloud &
+   * scheduled agents stay subscribed to their DM inboxes 24/7 and never miss a DM or
+   * Group DM while asleep between scheduled polls.
+   */
+  async preConnectActiveAgents() {
+    if (this.preConnectActive === false || !this.baseConfig.dataDir || this._stopped) return [];
+    const stateDir = path.join(path.resolve(this.baseConfig.dataDir), "state");
+    if (!fs.existsSync(stateDir)) return [];
+
+    const liveAuth = this._loadLiveAuthConfig();
+    const { agentTokenEntries, agentsMap, allowHuman } = liveAuth;
+    const hasAgentTokens = Object.keys(agentTokenEntries || {}).length > 0;
+
+    let files = [];
+    try {
+      files = fs.readdirSync(stateDir).filter((f) => f.endsWith(".json"));
+    } catch {
+      return [];
+    }
+
+    const candidates = [];
+    for (const f of files) {
+      const rawId = f.slice(0, -5);
+      let cleanId;
+      try {
+        cleanId = sanitizeSegment(rawId, "agent");
+      } catch {
+        continue;
+      }
+      if (!this._isAgentPermittedOnHub(cleanId, agentsMap, allowHuman).ok) continue;
+      if (hasAgentTokens) {
+        const entry = agentTokenEntries[cleanId];
+        if (!entry || entry.revoked || entry.expired) continue;
+      }
+      const hasConfigEntry = Boolean(agentsMap && agentsMap[cleanId]);
+      let hasCert = false;
+      if (this.baseConfig.tls?.caPath) {
+        const certDir = path.dirname(path.resolve(this.baseConfig.tls.caPath));
+        hasCert =
+          fs.existsSync(path.join(certDir, `${cleanId}.crt`)) &&
+          fs.existsSync(path.join(certDir, `${cleanId}.key`));
+      }
+      if (!hasConfigEntry && !hasCert) continue;
+      candidates.push(cleanId);
+    }
+
+    const connected = [];
+    for (const id of candidates) {
+      if (this._stopped || !this.server) break;
+      try {
+        const node = await this._getOrCreateAgentNode(id);
+        if (this._stopped) {
+          await node.disconnect().catch(() => {});
+          this.nodesByAgent.delete(id);
+          break;
+        }
+        connected.push(id);
+      } catch (err) {
+        this.logger?.warn(`Hub pre-connect skipped for "${id}": ${err.message}`);
+      }
+    }
+    if (connected.length > 0) {
+      this.logger?.info(`Hub pre-connected ${connected.length} active agent(s): ${connected.join(", ")}`);
+    }
+    return connected;
+  }
+
   async stop() {
+    this._stopped = true;
     for (const sessionId of [...this.sessions.keys()]) {
       await this._destroySession(sessionId, { disconnectNode: false });
     }

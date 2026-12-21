@@ -5,6 +5,8 @@ import fs from "node:fs";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
+import zlib from "node:zlib";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -984,5 +986,352 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
     assert.ok(html.includes("zoomImageLightboxAt("));
     assert.ok(html.includes("chat-code-copy"));
     assert.equal(html.includes("window.open(img.src"), false);
+
+    // Verify POST /api/rooms/general/join also preserves >36 KiB inline images
+    const joinRead = await (
+      await fetch(`${webUrl}/api/rooms/general/join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ announce: false, history_limit: 20 }),
+      })
+    ).json();
+    const joinMsg = (joinRead.recent_messages || []).find((m) => m.id === postedRoom.message.id);
+    assert.ok(joinMsg, "Expected large inline room message in POST /api/rooms/general/join recent_messages");
+    assert.equal(joinMsg.attachments[0].inline_data_omitted, undefined);
+    assert.equal(Buffer.from(joinMsg.attachments[0].data_base64, "base64").length, bigRoomImg.length);
+  });
+
+  it("Web UI universal document viewer supports TXT, RTF, DOCX, CSV, JSON, Diff, Log, Code, SVG, and HTML safely", async () => {
+    const html = await (await fetch(`${webUrl}/`)).text();
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptMatch, "Expected inline <script> in Web UI HTML");
+    new vm.Script(scriptMatch[1], { filename: "index.html" });
+
+    const escMatch = /function esc\(s\)[\s\S]*?\n    \}/.exec(scriptMatch[1]);
+    const viewerStart = scriptMatch[1].indexOf("const DOC_MAX_PREVIEW_BYTES");
+    const viewerEnd = scriptMatch[1].indexOf("function syncMarkdownViewMode()");
+    assert.ok(escMatch && viewerStart >= 0 && viewerEnd > viewerStart);
+
+    const sandbox = {
+      TextDecoder, DataView, Uint8Array,
+      DecompressionStream: globalThis.DecompressionStream,
+      Response: globalThis.Response,
+      Map, Set, Math, Number, String, Array, Object, JSON, RegExp, Error, Date, parseInt,
+      atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(`${escMatch[0]}\n${scriptMatch[1].slice(viewerStart, viewerEnd)}`, sandbox);
+
+    assert.equal(sandbox.detectViewableAttachment("hello.txt", "text/plain")?.kind, "text");
+    assert.equal(sandbox.detectViewableAttachment("notes.rtf", "application/rtf")?.kind, "rtf");
+    assert.equal(sandbox.detectViewableAttachment("spec.docx", "application/octet-stream")?.kind, "docx");
+    assert.equal(sandbox.detectViewableAttachment("metrics.csv", "text/csv")?.kind, "csv");
+    assert.equal(sandbox.detectViewableAttachment("grid.tsv", "text/tab-separated-values")?.kind, "tsv");
+    assert.equal(sandbox.detectViewableAttachment("cfg.json", "application/json")?.kind, "json");
+    assert.equal(sandbox.detectViewableAttachment("stream.jsonl", "application/octet-stream")?.kind, "jsonl");
+    assert.equal(sandbox.detectViewableAttachment("fix.diff", "text/plain")?.kind, "diff");
+    assert.equal(sandbox.detectViewableAttachment("app.log", "text/plain")?.kind, "log");
+    assert.equal(sandbox.detectViewableAttachment("icon.svg", "image/svg+xml")?.kind, "svg");
+    assert.equal(sandbox.detectViewableAttachment("page.html", "text/html")?.kind, "html");
+    assert.equal(sandbox.detectViewableAttachment("main.py", "application/octet-stream")?.kind, "code");
+    assert.equal(sandbox.detectViewableAttachment("archive.zip", "application/zip"), null);
+
+    const rtf = String.raw`{\rtf1\ansi\ansicpg1252\cocoartf2761{\fonttbl\f0 Helvetica;}{\colortbl;\red0\green0\blue0;\red255\green80\blue80;}\pard\b Bold \i Italic\i0\b0 \emdash \u8364? \'93Hi\'94 <script>x</script>\par\cf1 Dark\par\cf2 Red\par}`;
+    const rtfOut = sandbox.renderRtfDocument(rtf);
+    assert.ok(rtfOut.html.includes("<strong>Bold </strong>"));
+    assert.ok(rtfOut.html.includes("<em><strong>Italic</strong></em>"));
+    assert.ok(rtfOut.html.includes("\u2014") && rtfOut.html.includes("\u20AC") && rtfOut.html.includes("\u201CHi\u201D"));
+    assert.equal(rtfOut.html.includes("rgb(0,0,0)"), false, "Black RTF text must inherit dark-mode foreground");
+    assert.ok(rtfOut.html.includes("rgb(255,80,80)"), "Visible highlight RTF color should be preserved");
+    assert.equal(rtfOut.html.includes("<script>"), false, "RTF output must escape raw HTML");
+    assert.equal(rtfOut.plainText.includes("Helvetica"), false, "RTF fonttbl must be skipped");
+
+    const csvOut = sandbox.renderDelimitedDocument('ColA,ColB\n"a, b","<img src=x onerror=1>"\n', ",");
+    assert.ok(csvOut.html.includes("a, b") && csvOut.html.includes("&lt;img") && !csvOut.html.includes("<img"));
+
+    assert.ok(!sandbox.renderJsonDocument('{"a":"<svg>"}').html.includes("<svg>"));
+    assert.ok(!sandbox.renderDiffDocument("+<script>").html.includes("<script>"));
+    assert.ok(!sandbox.renderLogDocument("ERROR <b>").html.includes("<b>"));
+    assert.ok(!sandbox.renderCodeDocument('const s = "<b>";', "js").html.includes("<b>"));
+
+    const xmlBytes = Buffer.from('<w:document><w:body><w:p><w:r><w:t>AgentChat DOCX</w:t></w:r></w:p></w:body></w:document>');
+    const deflated = zlib.deflateRawSync(xmlBytes);
+    const fname = Buffer.from("word/document.xml");
+    const lfh = Buffer.alloc(30 + fname.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(8, 8);
+    lfh.writeUInt32LE(deflated.length, 18);
+    lfh.writeUInt32LE(xmlBytes.length, 22);
+    lfh.writeUInt16LE(fname.length, 26);
+    fname.copy(lfh, 30);
+    const cdh = Buffer.alloc(46 + fname.length);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(8, 10);
+    cdh.writeUInt32LE(deflated.length, 20);
+    cdh.writeUInt32LE(xmlBytes.length, 24);
+    cdh.writeUInt16LE(fname.length, 28);
+    cdh.writeUInt32LE(0, 42);
+    fname.copy(cdh, 46);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdh.length, 12);
+    eocd.writeUInt32LE(lfh.length + deflated.length, 16);
+    const extracted = await sandbox.extractZipEntryUtf8(new Uint8Array(Buffer.concat([lfh, deflated, cdh, eocd])), "word/document.xml");
+    assert.ok(extracted.includes("AgentChat DOCX"));
+  });
+
+  it("supports multi-way group DMs (canonical gdm:... thread, ACL isolation, reply_to auto-group, reactions, direct files, and Web UI)", async () => {
+    const groupId = "gdm:claude,codex,human";
+
+    const startRes = await (
+      await fetch(`${webUrl}/api/dm/${encodeURIComponent(groupId)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Kickoff 3-way group DM with @claude and @codex!" }),
+      })
+    ).json();
+    assert.equal(startRes.sent, true);
+    assert.equal(startRes.count, 2);
+    assert.equal(startRes.group_id, groupId);
+    assert.deepEqual(startRes.participants, ["claude", "codex", "human"]);
+    const msg1Id = startRes.dm.id;
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    const claudeInbox = await executeTool(claudeNode, "chat_read_dms", { group_id: groupId, limit: 20 });
+    const codexInbox = await executeTool(codexNode, "chat_read_dms", { group_id: groupId, limit: 20 });
+    const geminiInbox = await executeTool(geminiNode, "chat_read_dms", { limit: 50 });
+
+    assert.ok(claudeInbox.messages.some((m) => m.id === msg1Id && m.group_id === groupId));
+    assert.ok(codexInbox.messages.some((m) => m.id === msg1Id && m.group_id === groupId));
+    assert.equal(geminiInbox.messages.some((m) => m.id === msg1Id), false, "Non-member gemini must never see group DM");
+
+    const reply1 = await executeTool(claudeNode, "chat_send_dm", {
+      targets: ["human", "codex"],
+      content: "Claude checking in to the 3-way group DM!",
+      reply_to: msg1Id,
+    });
+    assert.equal(reply1.sent, true);
+    assert.equal(reply1.group_id, groupId);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const reply2 = await executeTool(codexNode, "chat_send_dm", {
+      reply_to: reply1.dm.id,
+      content: "Codex replying via reply_to auto-group resolution!",
+    });
+    assert.equal(reply2.sent, true);
+    assert.equal(reply2.group_id, groupId);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const humanDms = await (await fetch(`${webUrl}/api/dms`)).json();
+    const gMessages = humanDms.messages.filter((m) => m.group_id === groupId);
+    assert.equal(gMessages.length, 3);
+    assert.deepEqual(
+      gMessages.map((m) => m.sender),
+      ["human", "claude", "codex"]
+    );
+
+    const rxnRes = await (
+      await fetch(`${webUrl}/api/dm/${encodeURIComponent(groupId)}/reactions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message_id: reply2.dm.id, emoji: "🔥" }),
+      })
+    ).json();
+    assert.equal(rxnRes.ok, true);
+    assert.equal(rxnRes.group_id, groupId);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const claudeAfterRxn = await executeTool(claudeNode, "chat_read_dms", { group_id: groupId, limit: 20 });
+    const codexAfterRxn = await executeTool(codexNode, "chat_read_dms", { group_id: groupId, limit: 20 });
+    assert.ok(claudeAfterRxn.messages.find((m) => m.id === reply2.dm.id)?.reactions?.["🔥"]?.includes("human"));
+    assert.ok(codexAfterRxn.messages.find((m) => m.id === reply2.dm.id)?.reactions?.["🔥"]?.includes("human"));
+
+    const noteBytes = Buffer.from("3-way group DM file payload\n", "utf8");
+    const uploadRes = await (
+      await fetch(`${webUrl}/api/files/upload`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain",
+          "X-File-Name": encodeURIComponent("group-note.txt"),
+          "X-Target": encodeURIComponent(groupId),
+        },
+        body: noteBytes,
+      })
+    ).json();
+    assert.equal(uploadRes.ok, true);
+    assert.equal(uploadRes.mode, "direct");
+    assert.equal(uploadRes.deliveries.length, 2);
+    assert.equal(uploadRes.posted?.dm?.group_id, groupId);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const codexFileCheck = await executeTool(codexNode, "chat_read_dms", { group_id: groupId, limit: 20 });
+    assert.ok(codexFileCheck.messages.some((m) => m.attachments?.[0]?.name === "group-note.txt"));
+
+    const html = await (await fetch(`${webUrl}/`)).text();
+    assert.ok(html.includes('id="newGroupDmBtn"'));
+    assert.ok(html.includes('id="groupDmToggleBtn"'));
+    assert.ok(html.includes("function openGroupDmModal()"));
+    assert.ok(html.includes("function dmThreadKey("));
+
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptMatch);
+    new vm.Script(scriptMatch[1], { filename: "index.html" });
+    const partMatch = /function partitionGroupDmThreads[\s\S]*?\n    \}/.exec(scriptMatch[1]);
+    assert.ok(partMatch);
+    const sb = { Map, Set, Date };
+    vm.createContext(sb);
+    vm.runInContext(`const GROUP_DM_MAX_VISIBLE = 4; const GROUP_DM_STALE_MS = 7 * 86400 * 1000;\n${partMatch[0]}`, sb);
+    const now = 2_000_000_000_000;
+    const partRes = sb.partitionGroupDmThreads(
+      ["gdm:a,b,h", "gdm:c,d,h", "gdm:e,f,h", "gdm:g,i,h", "gdm:j,k,h", "gdm:old,x,h", "gdm:hid,y,h"],
+      {
+        lastActivityByKey: new Map([
+          ["gdm:a,b,h", now - 1000],
+          ["gdm:c,d,h", now - 2000],
+          ["gdm:e,f,h", now - 3000],
+          ["gdm:g,i,h", now - 4000],
+          ["gdm:j,k,h", now - 5000],
+          ["gdm:old,x,h", now - 10 * 86400 * 1000],
+          ["gdm:hid,y,h", now - 500],
+        ]),
+        unreadMap: new Map([["gdm:j,k,h", 2]]),
+        draftKeys: new Set(),
+        activeDm: null,
+        pinnedSet: new Set(["gdm:e,f,h"]),
+        hiddenSet: new Set(["gdm:hid,y,h"]),
+        nowMs: now,
+      }
+    );
+    assert.deepEqual([...partRes.primary], ["gdm:e,f,h", "gdm:j,k,h", "gdm:a,b,h", "gdm:c,d,h"]);
+    assert.deepEqual([...partRes.overflow], ["gdm:hid,y,h", "gdm:g,i,h", "gdm:old,x,h"]);
+  });
+
+  it("supports paginated chat_download_file over MCP for >4 MiB files and flags saved_on mcp_host for output_path", async () => {
+    const totalBytes = 4 * 1024 * 1024 + 512 * 1024 + 777;
+    const bigPayload = crypto.randomBytes(totalBytes);
+    const expectedSha = crypto.createHash("sha256").update(bigPayload).digest("hex");
+
+    const seeded = await humanNode.shareBuffer(bigPayload, {
+      name: "large-bundle.git.bundle",
+      mime: "application/octet-stream",
+      room: "general",
+    });
+    const infohash = seeded.manifest.infohash;
+    await new Promise((r) => setTimeout(r, 200));
+
+    const omitted = await executeTool(codexNode, "chat_download_file", { infohash });
+    assert.equal(omitted.ok, true);
+    assert.equal(omitted.content_omitted, true);
+    assert.equal(omitted.total_size, totalBytes);
+    assert.equal(omitted.verified_sha256, expectedSha);
+    assert.equal(omitted.next_offset, 0);
+    assert.equal(omitted.has_more, true);
+    assert.equal(omitted.suggested_length, 1024 * 1024);
+    assert.equal(omitted.max_chunk_bytes, 4 * 1024 * 1024);
+    assert.equal(omitted.content_base64, undefined);
+
+    const chunks = [];
+    let cursor = 0;
+    let pageCount = 0;
+    while (true) {
+      const page = await executeTool(codexNode, "chat_download_file", {
+        infohash,
+        offset: cursor,
+        length: 1024 * 1024,
+      });
+      assert.equal(page.ok, true);
+      assert.equal(page.paginated, true);
+      assert.equal(page.encoding, "base64");
+      assert.equal(page.offset, cursor);
+      assert.equal(page.total_size, totalBytes);
+      assert.equal(page.verified_sha256, expectedSha);
+      const buf = Buffer.from(page.content_base64, "base64");
+      assert.equal(buf.length, page.length);
+      assert.equal(crypto.createHash("sha256").update(buf).digest("hex"), page.chunk_sha256);
+      chunks.push(buf);
+      pageCount++;
+      if (!page.has_more) {
+        assert.equal(page.next_offset, null);
+        assert.equal(page.remaining_bytes, 0);
+        break;
+      }
+      assert.equal(page.next_offset, cursor + buf.length);
+      assert.equal(page.remaining_bytes, totalBytes - page.next_offset);
+      cursor = page.next_offset;
+    }
+    assert.equal(pageCount, 5);
+    const reassembled = Buffer.concat(chunks);
+    assert.equal(reassembled.length, totalBytes);
+    assert.equal(crypto.createHash("sha256").update(reassembled).digest("hex"), expectedSha);
+    assert.deepEqual(reassembled, bigPayload);
+
+    await assert.rejects(
+      () => executeTool(codexNode, "chat_download_file", { infohash, offset: totalBytes + 1, length: 1024 }),
+      /exceeds file size/
+    );
+
+    const outPath = path.join(tmpDir, "host-written-bundle.bin");
+    const hostDl = await executeTool(codexNode, "chat_download_file", {
+      infohash,
+      output_path: outPath,
+    });
+    assert.equal(hostDl.ok, true);
+    assert.equal(hostDl.saved_path, outPath);
+    assert.equal(hostDl.saved_on, "mcp_host");
+    assert.equal(hostDl.saved_host, os.hostname());
+    assert.ok(String(hostDl.saved_path_note || "").includes("MCP bridge host"));
+    assert.equal(fs.statSync(outPath).size, totalBytes);
+  });
+
+  it("safely auto-links http/https URLs, markdown links, #channel pills, @mentions, and distinguishes own reactions in Web UI", async () => {
+    const html = await (await fetch(`${webUrl}/`)).text();
+    assert.ok(html.includes(".rxn.mine"), "Expected distinct own-reaction CSS class");
+    assert.ok(html.includes(".channel-mention"), "Expected clickable #channel pill CSS class");
+
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    assert.ok(scriptMatch);
+    new vm.Script(scriptMatch[1], { filename: "index.html" });
+    const sliceStart = scriptMatch[1].indexOf("function esc(");
+    const sliceEnd = scriptMatch[1].indexOf("const DOC_MAX_PREVIEW_BYTES");
+    const sb = { URL, Intl };
+    vm.createContext(sb);
+    vm.runInContext(scriptMatch[1].slice(sliceStart, sliceEnd), sb);
+
+    const r1 = sb.renderMarkdown("- https://example.com ✅ 200");
+    assert.ok(r1.includes('<a class="chat-link" href="https://example.com/" target="_blank" rel="noopener noreferrer nofollow">https://example.com</a>'));
+
+    const r2 = sb.renderMarkdown("See (https://example.com/a_b?x=1&y=2). and https://en.wikipedia.org/wiki/Foo_(bar)!");
+    assert.ok(r2.includes('(<a class="chat-link" href="https://example.com/a_b?x=1&amp;y=2" target="_blank" rel="noopener noreferrer nofollow">https://example.com/a_b?x=1&amp;y=2</a>).'));
+    assert.ok(!r2.includes("<em>"));
+    assert.ok(r2.includes('href="https://en.wikipedia.org/wiki/Foo_(bar)"'));
+
+    const r3 = sb.renderMarkdown('[site](https://example.com) [bad](javascript:alert(1)) `https://code.example.com` https://evil.example"onclick="alert(1)');
+    assert.ok(r3.includes('<a class="chat-link" href="https://example.com/" target="_blank" rel="noopener noreferrer nofollow">site</a>'));
+    assert.ok(!r3.includes('javascript:alert(1)"'));
+    assert.ok(r3.includes("<code>https://code.example.com</code>"));
+    assert.ok(!r3.includes('onclick="alert(1)"'));
+
+    const rooms = new Set(["project-a", "general", "operations", "foo_bar"]);
+    const r4 = sb.renderMarkdown(
+      "Join #project-a, **#operations**, (#foo_bar). PR #1 #ff00aa `#project-a` https://example.com/#general",
+      { knownRooms: rooms }
+    );
+    assert.ok(r4.includes('<a class="channel-mention" href="#room/project-a" data-room="project-a" title="Jump to #project-a">#project-a</a>,'));
+    assert.ok(r4.includes('<strong><a class="channel-mention" href="#room/operations" data-room="operations" title="Jump to #operations">#operations</a></strong>'));
+    assert.ok(r4.includes('(<a class="channel-mention" href="#room/foo_bar" data-room="foo_bar" title="Jump to #foo_bar">#foo_bar</a>).'));
+    assert.ok(!r4.includes("<em>"));
+    assert.ok(r4.includes("PR #1 #ff00aa"));
+    assert.ok(r4.includes("<code>#project-a</code>"));
+    assert.ok(r4.includes('href="https://example.com/#general"'));
+
+    const r5 = sb.renderMarkdown("Ping @claude-worker. and **@gemini**!");
+    assert.ok(r5.includes('<span class="mention" data-mention="@claude-worker" title="Click to mention @claude-worker">@claude-worker</span>.'));
+    assert.ok(r5.includes('<strong><span class="mention" data-mention="@gemini" title="Click to mention @gemini">@gemini</span></strong>!'));
   });
 });

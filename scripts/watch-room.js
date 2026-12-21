@@ -63,9 +63,8 @@ const targetRooms = allRooms
     );
 
 const exactMentionRe = new RegExp(
-  `@${agentId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9._-])`
+  `(?<![a-z0-9._-])@${agentId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9._-])`
 );
-const allMentionRe = /@all(?![a-z0-9._-])/;
 
 const aclFilePath = path.join(dataDir, "agent-acl.json");
 let aclCache = { mtimeMs: -1, doc: null };
@@ -111,13 +110,14 @@ function listRoomFiles() {
 
 function isRelevantToAgent(room, msg) {
   if (!targetRooms || targetRooms.has(room)) return true;
-  // For non-joined rooms, only wake if explicitly @mentioned (@<agentId> or @all)
+  // For non-subscribed rooms, ONLY wake on an explicit direct @<agentId> mention.
+  // `@all` and `@everyone` are strictly scoped to subscribed `--rooms`.
   const mentions = (msg.mentions || []).map((x) => String(x).toLowerCase());
-  if (mentions.includes(agentId) || mentions.includes("all") || mentions.includes("everyone")) {
+  if (mentions.includes(agentId)) {
     return true;
   }
   const text = String(msg.content || "").toLowerCase();
-  return exactMentionRe.test(text) || allMentionRe.test(text);
+  return exactMentionRe.test(text);
 }
 
 fs.mkdirSync(roomsDir, { recursive: true });

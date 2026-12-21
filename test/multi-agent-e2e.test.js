@@ -2988,4 +2988,150 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
       fs.rmSync(ncDir, { recursive: true, force: true });
     }
   });
+
+  it("pre-connects active non-revoked agents on Hub startup so sleeping/scheduled agents never miss DMs across reloads", async () => {
+    const pcDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-preconnect-"));
+    const stateDir = path.join(pcDir, "state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, "gemini.json"), JSON.stringify({ joinedRooms: ["general"] }));
+    fs.writeFileSync(path.join(stateDir, "claude.json"), JSON.stringify({ joinedRooms: ["general"] }));
+    fs.writeFileSync(path.join(stateDir, "human.json"), JSON.stringify({ joinedRooms: ["general"] }));
+
+    const tokensFile = path.join(pcDir, "hub-tokens.json");
+    fs.writeFileSync(
+      tokensFile,
+      JSON.stringify({
+        mode: "strict",
+        agents: {
+          gemini: { token: "ac_gemini_preconnect_11111111", enforce: true },
+          claude: { token: "ac_claude_revoked_22222222", enforce: true, revoked: true },
+        },
+      }),
+      { mode: 0o600 }
+    );
+
+    const hub = new StreamableHttpMcpHub(
+      loadConfig({
+        brokerUrl,
+        caPath: path.join(certsDir, "ca.crt"),
+        certPath: path.join(certsDir, "gemini.crt"),
+        keyPath: path.join(certsDir, "gemini.key"),
+        dataDir: pcDir,
+        hubHost: "127.0.0.1",
+        hubPort: 0,
+        hubTokensFile: tokensFile,
+        agents: {
+          gemini: { cert: path.join(certsDir, "gemini.crt"), key: path.join(certsDir, "gemini.key") },
+          claude: { cert: path.join(certsDir, "claude.crt"), key: path.join(certsDir, "claude.key") },
+          human: { kind: "human", cert: path.join(certsDir, "human.crt"), key: path.join(certsDir, "human.key") },
+        },
+      }),
+      { logger }
+    );
+
+    const sender = new AgentChatNode(
+      loadConfig({
+        brokerUrl,
+        agentId: "codex",
+        caPath: path.join(certsDir, "ca.crt"),
+        certPath: path.join(certsDir, "codex.crt"),
+        keyPath: path.join(certsDir, "codex.key"),
+        minPostIntervalMs: 0,
+      }),
+      logger
+    );
+
+    try {
+      await hub.start();
+      const connected = await hub._preConnectPromise;
+      assert.deepEqual(connected, ["gemini"], "Only active non-revoked Hub agents with saved state should pre-connect");
+      assert.equal(hub.nodesByAgent.has("gemini"), true);
+      assert.equal(hub.nodesByAgent.has("claude"), false, "Revoked agent must not pre-connect");
+      assert.equal(hub.nodesByAgent.has("human"), false, "Human must never pre-connect on Hub");
+
+      await sender.connect();
+      await sender.sendDirectMessage("gemini", "DM delivered while gemini was sleeping!");
+      await new Promise((r) => setTimeout(r, 150));
+
+      const dmFile = path.join(pcDir, "dms", "gemini.jsonl");
+      assert.equal(fs.existsSync(dmFile), true, "Pre-connected agent DM inbox file should be persisted");
+      assert.ok(fs.readFileSync(dmFile, "utf8").includes("DM delivered while gemini was sleeping!"));
+    } finally {
+      await hub.stop();
+      await sender.disconnect();
+      fs.rmSync(pcDir, { recursive: true, force: true });
+    }
+  });
+
+  it("watch-room.js scopes @all/@everyone strictly to subscribed --rooms while still waking on direct @<agent> mentions", async () => {
+    const { spawn } = await import("node:child_process");
+    const watchScript = path.resolve(__dirname, "../scripts/watch-room.js");
+    const wDir = fs.mkdtempSync(path.join(os.tmpdir(), "agentchat-watch-scope-"));
+    const roomsDir = path.join(wDir, "rooms");
+    fs.mkdirSync(roomsDir, { recursive: true });
+
+    const appendMsg = (room, msg) => {
+      fs.appendFileSync(path.join(roomsDir, `${room}.jsonl`), JSON.stringify({ room, ...msg }) + "\n");
+    };
+
+    try {
+      appendMsg("general", { id: "1000-init1", sender: "human", content: "init general", mentions: [] });
+      appendMsg("project-a", { id: "1000-init2", sender: "human", content: "init project-a", mentions: [] });
+      appendMsg("project-b", { id: "1000-init3", sender: "human", content: "init project-b", mentions: [] });
+      appendMsg("project-c", { id: "1000-init4", sender: "human", content: "init project-c", mentions: [] });
+
+      execFileSync(process.execPath, [
+        watchScript, "--agent", "claude-worker", "--rooms", "general,project-a", "--data-dir", wDir, "--init-cursor",
+      ], { stdio: "pipe" });
+
+      const runWatch = () =>
+        new Promise((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [watchScript, "--agent", "claude-worker", "--rooms", "general,project-a", "--data-dir", wDir],
+            { stdio: ["ignore", "pipe", "pipe"] }
+          );
+          let out = "";
+          let err = "";
+          child.stdout.on("data", (d) => { out += d.toString("utf8"); });
+          child.stderr.on("data", (d) => { err += d.toString("utf8"); });
+          const timer = setTimeout(() => {
+            child.kill("SIGTERM");
+            resolve({ timedOut: true, out, err });
+          }, 1200);
+          child.on("exit", (code) => {
+            clearTimeout(timer);
+            if (code === 0 && out.trim()) {
+              try { resolve({ timedOut: false, body: JSON.parse(out) }); }
+              catch (e) { reject(e); }
+            } else {
+              resolve({ timedOut: true, code, out, err });
+            }
+          });
+        });
+
+      // 1. @all in #project-b, @everyone in #project-c, and prefix-similar @claude-worker-2 must NOT wake claude-worker
+      appendMsg("project-b", { id: "2000-a1", sender: "human", content: "@all project-b check-in", mentions: ["all"] });
+      appendMsg("project-c", { id: "2000-a2", sender: "human", content: "@everyone project-c note", mentions: ["everyone"] });
+      appendMsg("project-b", { id: "2000-a3", sender: "human", content: "@claude-worker-2 ping", mentions: ["claude-worker-2"] });
+      const res1 = await runWatch();
+      assert.equal(res1.timedOut, true, `Expected no wakeup for unsubscribed @all/@everyone, got: ${JSON.stringify(res1)}`);
+
+      // 2. Direct @claude-worker mention in unsubscribed #project-b MUST wake
+      appendMsg("project-b", { id: "3000-direct", sender: "human", content: "hey @claude-worker quick question", mentions: ["claude-worker"] });
+      const res2 = await runWatch();
+      assert.equal(res2.timedOut, false);
+      assert.equal(res2.body.count, 1);
+      assert.equal(res2.body.messages[0].id, "3000-direct");
+
+      // 3. @all in subscribed #general MUST wake
+      appendMsg("general", { id: "4000-genall", sender: "human", content: "@all fleet update", mentions: ["all"] });
+      const res3 = await runWatch();
+      assert.equal(res3.timedOut, false);
+      assert.equal(res3.body.count, 1);
+      assert.equal(res3.body.messages[0].id, "4000-genall");
+    } finally {
+      fs.rmSync(wDir, { recursive: true, force: true });
+    }
+  });
 });

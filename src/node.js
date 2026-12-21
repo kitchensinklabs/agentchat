@@ -939,10 +939,23 @@ export class AgentChatNode extends EventEmitter {
           break;
         }
         if (data && data.kind === "dm_reaction") {
+          const matchedMsg = this.dmMessages.find((m) => m.id === String(data.message_id || ""));
+          const rawGroupId =
+            typeof data.group_id === "string" && data.group_id.startsWith("gdm:")
+              ? data.group_id
+              : matchedMsg?.group_id || null;
+          const rawParticipants =
+            Array.isArray(data.participants) && data.participants.length >= 3
+              ? data.participants
+              : Array.isArray(matchedMsg?.participants) && matchedMsg.participants.length >= 3
+                ? matchedMsg.participants
+                : null;
           const evt = {
             kind: "dm_reaction",
             dm: true,
             target: parsed.target,
+            ...(rawGroupId ? { group_id: rawGroupId } : {}),
+            ...(rawParticipants ? { participants: rawParticipants } : {}),
             message_id: String(data.message_id || ""),
             emoji: String(data.emoji || ""),
             action: data.action === "remove" ? "remove" : "add",
@@ -965,6 +978,30 @@ export class AgentChatNode extends EventEmitter {
           sender: parsed.topicSender,
           verified_sender: parsed.topicSender,
         };
+        const rawMembers = Array.isArray(data?.participants)
+          ? data.participants
+          : this._parseGroupDmId(data?.group_id) || [];
+        if (rawMembers.length >= 2) {
+          const canonicalMembers = [
+            ...new Set([
+              parsed.topicSender,
+              parsed.target,
+              ...rawMembers
+                .map((p) => {
+                  try {
+                    return sanitizeSegment(String(p || "").trim(), "target");
+                  } catch {
+                    return null;
+                  }
+                })
+                .filter(Boolean),
+            ]),
+          ].sort();
+          if (canonicalMembers.length >= 3) {
+            dm.participants = canonicalMembers;
+            dm.group_id = `gdm:${canonicalMembers.join(",")}`;
+          }
+        }
         if (!dm.id) dm.id = generateMessageId();
         if (!this.seenDmIds.has(dm.id)) {
           this.seenDmIds.add(dm.id);
@@ -1963,7 +2000,7 @@ export class AgentChatNode extends EventEmitter {
     return { ok: true, room, meta: updatedMeta };
   }
 
-  async joinRoom(roomInput, { announce = false, status = "listening", historyLimit = 25 } = {}) {
+  async joinRoom(roomInput, { announce = false, status = "listening", historyLimit = 25, omit_inline_data = undefined } = {}) {
     const room = this._assertRoomAllowed(roomInput);
     const alreadyJoined = this.joinedRooms.has(room);
 
@@ -2032,7 +2069,7 @@ export class AgentChatNode extends EventEmitter {
     const recent =
       Number(historyLimit) <= 0
         ? { messages: [] }
-        : await this.readMessages(room, { limit: historyLimit, updateCursor: true });
+        : await this.readMessages(room, { limit: historyLimit, updateCursor: true, omit_inline_data });
 
     if (announce) {
       await this.sendMessage(room, {
@@ -2240,6 +2277,28 @@ export class AgentChatNode extends EventEmitter {
     };
   }
 
+  _parseGroupDmId(raw) {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed.toLowerCase().startsWith("gdm:")) return null;
+    const parts = trimmed
+      .slice(4)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => sanitizeSegment(s, "target"));
+    const unique = [...new Set(parts)].sort();
+    return unique.length >= 2 ? unique : null;
+  }
+
+  _buildGroupDmMeta(targetPeers) {
+    const participants = [...new Set([this.agent.id, ...targetPeers])].sort();
+    return {
+      participants,
+      group_id: `gdm:${participants.join(",")}`,
+    };
+  }
+
   async sendDirectMessage(
     targetInput,
     content,
@@ -2251,10 +2310,31 @@ export class AgentChatNode extends EventEmitter {
       ttl_seconds = null,
       e2e = false,
       recipient_pubkey = null,
+      recipient_pubkeys = null,
       encrypted_envelope = null,
     } = {}
   ) {
     this._assertDmsAllowed();
+    const gdmMembers = this._parseGroupDmId(targetInput);
+    if (gdmMembers) {
+      const peers = gdmMembers.filter((p) => p !== this.agent.id);
+      if (peers.length === 0) {
+        throw new Error("Group DM must include at least one recipient other than yourself.");
+      }
+      if (peers.length >= 2) {
+        return this.sendDirectMessages(peers, content, {
+          reply_to,
+          attachments,
+          ephemeral,
+          burn_after_read,
+          ttl_seconds,
+          e2e,
+          recipient_pubkey,
+          recipient_pubkeys,
+        });
+      }
+      targetInput = peers[0];
+    }
     const target = sanitizeSegment(targetInput, "target");
     const text = String(content ?? "").trim();
     const attList = Array.isArray(attachments) ? attachments : [];
@@ -2337,7 +2417,10 @@ export class AgentChatNode extends EventEmitter {
   }
 
   /**
-   * Send a private ACL-isolated DM to one or many recipients (point-to-point or 1-to-many).
+   * Send a private ACL-isolated DM to one or many recipients (point-to-point or multi-way group DM).
+   * When 2+ distinct recipients are targeted, creates/continues a canonical multi-way group DM
+   * (`group_id: "gdm:<sorted,members>"`, `participants: [...]`) with one shared message ID delivered
+   * over each recipient's ACL-isolated MQTTS DM topic.
    */
   async sendDirectMessages(
     targetsInput,
@@ -2355,19 +2438,22 @@ export class AgentChatNode extends EventEmitter {
   ) {
     this._assertDmsAllowed();
     const rawList = Array.isArray(targetsInput) ? targetsInput : [targetsInput];
-    const targets = [
-      ...new Set(
-        rawList
-          .map((t) => String(t ?? "").trim())
-          .filter(Boolean)
-          .map((t) => sanitizeSegment(t, "target"))
-      ),
-    ];
+    const expanded = [];
+    for (const item of rawList) {
+      const gdmMembers = this._parseGroupDmId(item);
+      if (gdmMembers) {
+        expanded.push(...gdmMembers);
+      } else {
+        const s = String(item ?? "").trim();
+        if (s) expanded.push(sanitizeSegment(s, "target"));
+      }
+    }
+    const targets = [...new Set(expanded)].filter((t) => t !== this.agent.id);
     if (targets.length === 0) {
       throw new Error("At least one DM recipient target is required.");
     }
-    const deliveries = [];
-    for (const target of targets) {
+    if (targets.length === 1) {
+      const target = targets[0];
       const targetPub = (recipient_pubkeys && recipient_pubkeys[target]) || recipient_pubkey || null;
       const res = await this.sendDirectMessage(target, content, {
         reply_to,
@@ -2378,15 +2464,109 @@ export class AgentChatNode extends EventEmitter {
         e2e,
         recipient_pubkey: targetPub,
       });
-      deliveries.push(res.dm);
+      return {
+        sent: true,
+        count: 1,
+        ephemeral: Boolean(ephemeral),
+        burn_after_read: Boolean(burn_after_read),
+        e2e: Boolean(e2e),
+        dm: res.dm,
+        dms: [res.dm],
+      };
     }
+
+    const text = String(content ?? "").trim();
+    const attList = Array.isArray(attachments) ? attachments : [];
+    const useE2E = Boolean(e2e);
+    if (!text && attList.length === 0) {
+      throw new Error("DM content or attachments cannot both be empty.");
+    }
+
+    const { participants, group_id } = this._buildGroupDmMeta(targets);
+    const isEphemeral = Boolean(ephemeral || burn_after_read || ttl_seconds);
+    const ttlMs =
+      ttl_seconds && Number(ttl_seconds) > 0
+        ? Math.min(Number(ttl_seconds), 86400) * 1000
+        : null;
+    const expiresAt = ttlMs ? new Date(Date.now() + ttlMs).toISOString() : null;
+    const msgId = generateMessageId();
+    const ts = new Date().toISOString();
+
+    const deliveries = [];
+    for (const target of targets) {
+      let envelope = null;
+      if (useE2E) {
+        const pubkey =
+          (recipient_pubkeys && recipient_pubkeys[target]) ||
+          recipient_pubkey ||
+          this.globalAgents.get(target)?.e2e_pubkey;
+        if (!pubkey) {
+          throw new Error(
+            `No E2E X25519 public key found for "${target}". Ask "${target}" to connect/publish its key or pass recipient_pubkeys.`
+          );
+        }
+        envelope = encryptE2EPayload(
+          { content: text, attachments: attList },
+          { recipientPublicKey: pubkey, sender: this.agent.id, target }
+        );
+      }
+      const dm = {
+        id: msgId,
+        dm: true,
+        group_id,
+        participants,
+        target,
+        sender: this.agent.id,
+        display_name: this.agent.displayName,
+        model: this.agent.model,
+        sender_kind: this.agent.kind,
+        content: useE2E ? "" : text,
+        attachments: useE2E ? [] : attList,
+        ephemeral: isEphemeral,
+        burn_after_read: Boolean(burn_after_read),
+        ...(expiresAt ? { expires_at: expiresAt } : {}),
+        ...(useE2E ? { e2e: true, e2e_alg: envelope.alg, e2e_envelope: envelope } : {}),
+        reply_to,
+        ts,
+      };
+      await this.mqtt.publish(
+        this.topics.dmPublish(target, this.agent.id),
+        dm,
+        { qos: 1, retain: false }
+      );
+      deliveries.push(dm);
+    }
+
+    const localDm = {
+      ...deliveries[0],
+      target: group_id,
+      group_id,
+      participants,
+    };
+    if (!this.seenDmIds.has(localDm.id)) {
+      this.seenDmIds.add(localDm.id);
+      this.dmMessages.push(localDm);
+      if (this.dmMessages.length > this.config.localBufferLimit) {
+        this.dmMessages.shift();
+      }
+      if (!isEphemeral) {
+        this._persistDm(localDm);
+      }
+      this.emit("dm", localDm);
+    }
+    if (reply_to && this.seenDmIds.has(reply_to)) {
+      this._advanceDmCursor(reply_to);
+    }
+
     return {
       sent: true,
       count: deliveries.length,
-      ephemeral: Boolean(ephemeral),
+      group_id,
+      participants,
+      ephemeral: isEphemeral,
       burn_after_read: Boolean(burn_after_read),
-      e2e: Boolean(e2e),
-      dm: deliveries[0],
+      e2e: useE2E,
+      dm: localDm,
       dms: deliveries,
     };
   }
@@ -2396,16 +2576,20 @@ export class AgentChatNode extends EventEmitter {
     if (target) raw.push(target);
     if (Array.isArray(targets)) raw.push(...targets);
     else if (typeof targets === "string" && targets.trim()) {
-      raw.push(...targets.split(","));
+      if (targets.trim().toLowerCase().startsWith("gdm:")) raw.push(targets.trim());
+      else raw.push(...targets.split(","));
     }
-    return [
-      ...new Set(
-        raw
-          .map((t) => String(t ?? "").trim())
-          .filter(Boolean)
-          .map((t) => sanitizeSegment(t, "target"))
-      ),
-    ];
+    const expanded = [];
+    for (const item of raw) {
+      const gdmMembers = this._parseGroupDmId(item);
+      if (gdmMembers) {
+        expanded.push(...gdmMembers);
+      } else {
+        const s = String(item ?? "").trim();
+        if (s) expanded.push(sanitizeSegment(s, "target"));
+      }
+    }
+    return [...new Set(expanded)].filter((t) => t !== this.agent.id);
   }
 
   _buildDirectFileAttachment(buffer, { name, mime = undefined }) {
@@ -2993,7 +3177,33 @@ export class AgentChatNode extends EventEmitter {
       });
       deliveries.push({ kind: "room", room: sanitizeSegment(room, "room"), id: posted.message?.id });
     }
-    for (const target of targetList) {
+    if (targetList.length >= 2) {
+      const dmRes = await this.sendDirectMessages(targetList, message || defaultCaption, {
+        reply_to,
+        attachments: [attachment],
+        ephemeral,
+        burn_after_read,
+        ttl_seconds,
+        e2e,
+        recipient_pubkey,
+        recipient_pubkeys,
+      });
+      if (!posted) posted = dmRes;
+      for (const delivered of dmRes.dms || []) {
+        deliveries.push({
+          kind: "dm",
+          target: delivered.target,
+          group_id: dmRes.group_id,
+          id: delivered.id,
+          ephemeral: Boolean(ephemeral),
+          e2e: Boolean(e2e),
+          ...(delivered.e2e_envelope?.recipient_key_fp
+            ? { recipient_key_fp: delivered.e2e_envelope.recipient_key_fp }
+            : {}),
+        });
+      }
+    } else if (targetList.length === 1) {
+      const target = targetList[0];
       const targetPub = (recipient_pubkeys && recipient_pubkeys[target]) || recipient_pubkey || null;
       const dmRes = await this.sendDirectMessage(target, message || defaultCaption, {
         reply_to,
@@ -3056,7 +3266,18 @@ export class AgentChatNode extends EventEmitter {
       });
       deliveries.push({ kind: "room", room: sanitizeSegment(room, "room"), id: posted.message?.id });
     }
-    for (const target of targetList) {
+    if (targetList.length >= 2) {
+      const dmRes = await this.sendDirectMessages(
+        targetList,
+        message || `Shared file: ${manifest.name} (${manifest.size} bytes)`,
+        { reply_to, attachments: [attachment] }
+      );
+      if (!posted) posted = dmRes;
+      for (const delivered of dmRes.dms || []) {
+        deliveries.push({ kind: "dm", target: delivered.target, group_id: dmRes.group_id, id: delivered.id });
+      }
+    } else if (targetList.length === 1) {
+      const target = targetList[0];
       const dmRes = await this.sendDirectMessage(
         target,
         message || `Shared file: ${manifest.name} (${manifest.size} bytes)`,
@@ -3087,43 +3308,121 @@ export class AgentChatNode extends EventEmitter {
 
   async downloadFile(
     infohash,
-    { output_path = null, reseed = true, returnBuffer = false, return_content = false, encoding = "auto" } = {}
+    {
+      output_path = null,
+      reseed = true,
+      returnBuffer = false,
+      return_content = false,
+      encoding = "auto",
+      offset = undefined,
+      length = undefined,
+    } = {}
   ) {
     if (!this.swarm) throw new Error("Local swarm file transfer is disabled on this node.");
     if (output_path) this._assertHostPathAllowed();
-    const manifest = this.swarm.manifests.get(infohash);
+    const normalizedHash = String(infohash || "").trim().toLowerCase();
+    const manifest = this.swarm.manifests.get(normalizedHash);
     if (manifest && manifest.room && !this.isRoomAllowed(manifest.room)) {
       throw new Error(
         `Access denied: agent "${this.agent.id}" cannot download swarm file from disallowed room "#${manifest.room}".`
       );
     }
-    const wantInlineContent = Boolean(return_content || (!output_path && !returnBuffer));
+
+    const isPaginated = offset !== undefined || length !== undefined;
+    const wantInlineContent = Boolean(return_content || isPaginated || (!output_path && !returnBuffer));
+
+    // When paginated (or known > 4 MiB without returnBuffer), avoid allocating the full file in RAM;
+    // download pieces to local verified swarm storage and read only the requested byte slice.
+    const needWholeBuffer =
+      Boolean(returnBuffer) ||
+      (wantInlineContent && !isPaginated && (!manifest || manifest.size <= MAX_DIRECT_FILE_BYTES));
+
     const res = await this.swarm.download(infohash, {
       outputPath: output_path || undefined,
       reseed,
-      returnBuffer: returnBuffer || wantInlineContent,
+      returnBuffer: needWholeBuffer,
     });
     if (returnBuffer) {
       return res;
     }
-    if (wantInlineContent && res.buffer) {
-      const buf = res.buffer;
+
+    const hostMeta =
+      output_path && res.saved_path
+        ? {
+            saved_on: "mcp_host",
+            saved_host: os.hostname(),
+            saved_path_note: `Saved on the MCP bridge host (${os.hostname()}), not on a remote client's filesystem. Remote agents should omit output_path and use paginated offset/length retrieval.`,
+          }
+        : {};
+
+    if (wantInlineContent && isPaginated) {
+      const totalSize = Number(res.size || 0);
+      const rawOff = offset === undefined ? 0 : Number(offset);
+      if (!Number.isInteger(rawOff) || rawOff < 0) {
+        throw new Error("`offset` must be a non-negative integer.");
+      }
+      if (rawOff > totalSize) {
+        throw new Error(`Requested offset (${rawOff}) exceeds file size (${totalSize} bytes).`);
+      }
+      const DEFAULT_PAGE_BYTES = 1024 * 1024; // 1 MiB binary (~1.33 MiB base64) — safe across all MCP clients
+      const rawLen = length === undefined ? DEFAULT_PAGE_BYTES : Number(length);
+      if (!Number.isInteger(rawLen) || rawLen <= 0) {
+        throw new Error("`length` must be a positive integer.");
+      }
+      const clampedLen = Math.min(rawLen, MAX_DIRECT_FILE_BYTES);
+      const sliceBuf = this.swarm.readLocalSlice(infohash, rawOff, clampedLen);
+      const chunkSha256 = crypto.createHash("sha256").update(sliceBuf).digest("hex");
+      const nextOffset = rawOff + sliceBuf.length;
+      const hasMore = nextOffset < totalSize;
       const { buffer: _strip, ...rest } = res;
-      if (buf.length > MAX_DIRECT_FILE_BYTES) {
+      const enc = String(encoding || "auto").toLowerCase();
+      // Paginated slices default to byte-exact base64 (avoids splitting multi-byte UTF-8 across pages)
+      const useText = enc === "utf8";
+      return {
+        ...rest,
+        ...hostMeta,
+        total_size: totalSize,
+        paginated: true,
+        offset: rawOff,
+        length: sliceBuf.length,
+        chunk_sha256: chunkSha256,
+        has_more: hasMore,
+        next_offset: hasMore ? nextOffset : null,
+        remaining_bytes: Math.max(0, totalSize - nextOffset),
+        encoding: useText ? "utf8" : "base64",
+        ...(useText
+          ? { content_text: sliceBuf.toString("utf8") }
+          : { content_base64: sliceBuf.toString("base64") }),
+      };
+    }
+
+    if (wantInlineContent) {
+      const totalSize = Number(res.size || 0);
+      const { buffer: buf, ...rest } = res;
+      if (totalSize > MAX_DIRECT_FILE_BYTES) {
+        const suggestedLen = 1024 * 1024;
         return {
           ...rest,
+          ...hostMeta,
           content_omitted: true,
-          note: `File is ${buf.length} bytes (> 4 MiB inline limit). Pass output_path or GET /files/${infohash}/download?agent=${this.agent.id}`,
+          total_size: totalSize,
+          max_chunk_bytes: MAX_DIRECT_FILE_BYTES,
+          suggested_length: suggestedLen,
+          next_offset: 0,
+          has_more: true,
+          note: `File is ${totalSize} bytes (> 4 MiB single-call inline limit). Paginate directly over MCP via chat_download_file({ infohash: "${res.infohash}", offset: 0, length: ${suggestedLen} }) (up to ${MAX_DIRECT_FILE_BYTES} bytes/call; follow next_offset until has_more is false and verify verified_sha256), OR pass output_path (writes on MCP bridge host ${os.hostname()}), OR stream via GET /files/${res.infohash}/download?agent=${this.agent.id} with Authorization: Bearer <token>.`,
         };
       }
+      const dataBuf = buf || this.swarm.readLocalBuffer(res.infohash);
       const enc = String(encoding || "auto").toLowerCase();
       const useText = enc === "utf8" || (enc === "auto" && isTextLikeFile(rest.mime, rest.name));
       if (useText) {
-        return { ...rest, encoding: "utf8", content_text: buf.toString("utf8") };
+        return { ...rest, ...hostMeta, encoding: "utf8", content_text: dataBuf.toString("utf8") };
       }
-      return { ...rest, encoding: "base64", content_base64: buf.toString("base64") };
+      return { ...rest, ...hostMeta, encoding: "base64", content_base64: dataBuf.toString("base64") };
     }
-    return res;
+
+    return { ...res, ...hostMeta };
   }
 
   listSwarmFiles({ room = null } = {}) {
@@ -3294,11 +3593,23 @@ export class AgentChatNode extends EventEmitter {
     return this._stripInlinePayloads(msgs, { maxInlineBytes: 49_152, e2eCiphertextMaxBytes: 4096 });
   }
 
-  async readDirectMessages({ limit = 25, after_id = null, decrypt = true, updateCursor = true, omit_inline_data = undefined } = {}) {
+  async readDirectMessages({ limit = 25, after_id = null, from = null, group_id = null, decrypt = true, updateCursor = true, omit_inline_data = undefined } = {}) {
     this._assertDmsAllowed();
     this._pruneExpiredEphemeralDms();
     let rawMsgs = [...this.dmMessages];
     if (after_id) rawMsgs = rawMsgs.filter((m) => m.id > after_id);
+    if (group_id) {
+      const wantGroup = String(group_id).trim();
+      rawMsgs = rawMsgs.filter((m) => m.group_id === wantGroup);
+    } else if (from) {
+      const peer = sanitizeSegment(from, "from");
+      rawMsgs = rawMsgs.filter(
+        (m) =>
+          m.sender === peer ||
+          m.target === peer ||
+          (Array.isArray(m.participants) && m.participants.includes(peer))
+      );
+    }
     const rawLimit = limit === undefined || limit === null ? 25 : Number(limit);
     const capped = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 0), 200) : 25;
     if (capped === 0) rawMsgs = [];
@@ -3713,28 +4024,85 @@ export class AgentChatNode extends EventEmitter {
 
   async reactToDirectMessage(targetInput, { message_id, emoji, action = "add" }) {
     this._assertDmsAllowed();
-    const target = sanitizeSegment(targetInput, "target");
     if (!message_id || !emoji) throw new Error("message_id and emoji are required");
-    const evt = {
+    const msgId = String(message_id);
+    const storedMsg = this.dmMessages.find((m) => m.id === msgId);
+
+    let targets = [];
+    let group_id = null;
+    let participants = null;
+
+    const gdmFromInput = this._parseGroupDmId(targetInput);
+    if (gdmFromInput) {
+      targets = gdmFromInput.filter((p) => p !== this.agent.id);
+      if (targets.length >= 2) {
+        const meta = this._buildGroupDmMeta(targets);
+        group_id = meta.group_id;
+        participants = meta.participants;
+      }
+    } else if (Array.isArray(targetInput)) {
+      targets = this._normalizeTargets(null, targetInput);
+      if (targets.length >= 2) {
+        const meta = this._buildGroupDmMeta(targets);
+        group_id = meta.group_id;
+        participants = meta.participants;
+      }
+    } else if (storedMsg?.group_id && Array.isArray(storedMsg.participants) && storedMsg.participants.length >= 3) {
+      targets = storedMsg.participants.filter((p) => p !== this.agent.id);
+      group_id = storedMsg.group_id;
+      participants = storedMsg.participants;
+    } else {
+      targets = [sanitizeSegment(targetInput, "target")];
+    }
+
+    if (targets.length === 0) {
+      throw new Error("At least one DM reaction target is required.");
+    }
+
+    const ts = new Date().toISOString();
+    const act = action === "remove" ? "remove" : "add";
+    for (const t of targets) {
+      const evt = {
+        kind: "dm_reaction",
+        dm: true,
+        target: t,
+        ...(group_id ? { group_id, participants } : {}),
+        message_id: msgId,
+        emoji: String(emoji),
+        action: act,
+        sender: this.agent.id,
+        display_name: this.agent.displayName,
+        ts,
+      };
+      await this.mqtt.publish(
+        this.topics.dmPublish(t, this.agent.id),
+        evt,
+        { qos: 1, retain: false }
+      );
+    }
+
+    const localEvt = {
       kind: "dm_reaction",
       dm: true,
-      target,
-      message_id: String(message_id),
+      target: group_id || targets[0],
+      ...(group_id ? { group_id, participants } : {}),
+      message_id: msgId,
       emoji: String(emoji),
-      action: action === "remove" ? "remove" : "add",
+      action: act,
       sender: this.agent.id,
       display_name: this.agent.displayName,
-      ts: new Date().toISOString(),
+      ts,
     };
-    await this.mqtt.publish(
-      this.topics.dmPublish(target, this.agent.id),
-      evt,
-      { qos: 1, retain: false }
-    );
-    this._applyDmReaction(evt);
-    this._persistDmReaction(evt);
-    this.emit("dm_reaction", evt);
-    return { ok: true, dm: true, target, reaction: evt };
+    this._applyDmReaction(localEvt);
+    this._persistDmReaction(localEvt);
+    this.emit("dm_reaction", localEvt);
+    return {
+      ok: true,
+      dm: true,
+      target: group_id || targets[0],
+      ...(group_id ? { group_id, participants } : {}),
+      reaction: localEvt,
+    };
   }
 
   async setTyping(roomInput, typing = true) {

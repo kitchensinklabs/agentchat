@@ -283,7 +283,15 @@ export class OAuthMcpGateway {
     res.end(JSON.stringify(payload));
   }
 
-  _sendHtml(res, status, html, extraHeaders = {}) {
+  _sendHtml(res, status, html, extraHeaders = {}, { allowHttpsFormRedirect = false } = {}) {
+    // Note: Chromium applies CSP `form-action` to every 302 redirect hop after a POST form submit,
+    // so OAuth consent pages must allow `https:` redirect chains (while redirect_uri is strictly
+    // validated server-side against allowed_redirect_hosts).
+    const formAction = allowHttpsFormRedirect
+      ? this.allowLoopbackHttpRedirect
+        ? "'self' https: http://127.0.0.1 http://localhost"
+        : "'self' https:"
+      : "'self'";
     res.writeHead(status, {
       "Content-Type": "text/html; charset=utf-8",
       "X-Content-Type-Options": "nosniff",
@@ -291,7 +299,7 @@ export class OAuthMcpGateway {
       "Pragma": "no-cache",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action ${formAction}`,
       ...extraHeaders,
     });
     res.end(html);
@@ -1136,7 +1144,13 @@ export class OAuthMcpGateway {
     ];
     if (isSecure) cookieParts.push("Secure");
 
-    this._sendHtml(res, 200, this._renderConsentPage(tx), { "Set-Cookie": cookieParts.join("; ") });
+    this._sendHtml(
+      res,
+      200,
+      this._renderConsentPage(tx),
+      { "Set-Cookie": cookieParts.join("; ") },
+      { allowHttpsFormRedirect: true }
+    );
   }
 
   async _handleAuthorizePost(req, res, ip, now) {
@@ -1193,7 +1207,7 @@ export class OAuthMcpGateway {
     }
 
     if (decision !== "approve") {
-      this._sendHtml(res, 400, this._renderConsentPage(tx, "Unknown form action."));
+      this._sendHtml(res, 400, this._renderConsentPage(tx, "Unknown form action."), {}, { allowHttpsFormRedirect: true });
       return;
     }
 
@@ -1201,7 +1215,7 @@ export class OAuthMcpGateway {
     if (!consumed.ok) {
       this._recordAuthFailure(ip, now);
       this.logger?.warn(`OAuth authorize rejected invalid pairing code from IP=${ip}`);
-      this._sendHtml(res, 403, this._renderConsentPage(tx, consumed.reason));
+      this._sendHtml(res, 403, this._renderConsentPage(tx, consumed.reason), {}, { allowHttpsFormRedirect: true });
       return;
     }
 

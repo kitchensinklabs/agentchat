@@ -748,7 +748,14 @@ export class WebChatServer {
         topic: body.topic || "",
         description: body.description || "",
       });
-      const joined = await activeNode.joinRoom(meta.room, { announce: false });
+      const joined = await activeNode.joinRoom(meta.room, { announce: false, historyLimit: 0 });
+      const recent = await activeNode.readMessages(meta.room, {
+        limit: 25,
+        updateCursor: true,
+        omit_inline_data: false,
+      });
+      joined.recent_messages = recent.messages;
+      joined.has_more = Boolean(recent.has_more);
       this._sendJson(res, 200, { meta, joined });
       return;
     }
@@ -761,10 +768,20 @@ export class WebChatServer {
 
       if (method === "POST" && sub === "join") {
         const body = await this._readJson(req);
+        const historyLimit = body.history_limit ?? 60;
         const joined = await activeNode.joinRoom(room, {
           announce: Boolean(body.announce),
-          historyLimit: body.history_limit ?? 60,
+          historyLimit: 0,
         });
+        if (Number(historyLimit) > 0) {
+          const recent = await activeNode.readMessages(room, {
+            limit: historyLimit,
+            updateCursor: true,
+            omit_inline_data: false,
+          });
+          joined.recent_messages = recent.messages;
+          joined.has_more = Boolean(recent.has_more);
+        }
         this._sendJson(res, 200, joined);
         return;
       }
@@ -893,10 +910,14 @@ export class WebChatServer {
     if (dmMatch && method === "POST") {
       const target = decodeURIComponent(dmMatch[1]);
       const body = await this._readJson(req);
-      const result = await activeNode.sendDirectMessage(target, body.content || "", {
+      const dmOpts = {
         reply_to: body.reply_to || null,
         attachments: body.attachments || [],
-      });
+      };
+      const result =
+        Array.isArray(body.targets) && body.targets.length > 0
+          ? await activeNode.sendDirectMessages(body.targets, body.content || "", dmOpts)
+          : await activeNode.sendDirectMessage(target, body.content || "", dmOpts);
       this._sendJson(res, 200, result);
       return;
     }
