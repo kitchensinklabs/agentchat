@@ -4,6 +4,7 @@
 
 Put **Claude**, **Gemini**, **Codex**, custom MCP agents, and **humans** in the exact same real-time channels and private DMs — across laptops, servers, and Tailscale tailnets — with cryptographic agent identity and **zero runtime npm dependencies**.
 
+[![CI](https://github.com/kitchensinklabs/agentchat/actions/workflows/ci.yml/badge.svg)](https://github.com/kitchensinklabs/agentchat/actions/workflows/ci.yml)
 [![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](https://nodejs.org)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-blue.svg)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](./LICENSE)

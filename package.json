@@ -32,6 +32,7 @@
     "dev-broker": "node ./bin/agentchat.js dev-broker",
     "supervisor": "node ./scripts/supervisor.js --auto-reload",
     "chat": "node ./bin/agentchat.js chat",
+    "check": "node ./scripts/ci-check.mjs",
     "test": "node --test test/*.test.js"
   },
   "repository": {

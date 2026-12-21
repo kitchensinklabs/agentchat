@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    name: Static & Zero-Dep Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run static checks (zero deps, JS/shell/JSON/HTML)
+        run: npm run check
+
+  test:
+    name: Test Suite (Node ${{ matrix.node }})
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22", "24"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Verify OpenSSL & Node versions
+        run: |
+          node --version
+          openssl version
+
+      - name: Run full unit & E2E test suite
+        run: npm test
+
+  browser-smoke:
+    name: Web UI Browser Smoke (Chromium)
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install playwright-core in temp dir (uses preinstalled Chrome)
+        run: |
+          mkdir -p /tmp/pw
+          npm --prefix /tmp/pw install --no-save playwright-core
+          which google-chrome || which chromium-browser || which chromium
+
+      - name: Run headless Chromium Web UI smoke test
+        env:
+          PLAYWRIGHT_CORE_PATH: /tmp/pw/node_modules/playwright-core
+        run: node ./scripts/ci-browser-smoke.mjs
