@@ -772,7 +772,7 @@ export class WebChatServer {
     return evt;
   }
 
-  _markAllRead(node) {
+  _markAllRead(node, { sourceClientId = null, clearAllDisplays = false } = {}) {
     if (!node) return null;
     this._seedInitialBaselines(node);
     const myId = node.agent.id;
@@ -808,8 +808,14 @@ export class WebChatServer {
 
     if (changed) this._saveReadState(node);
     const snap = this._getReadStateSnapshot(node);
+    const cleanClientId =
+      typeof sourceClientId === "string" && sourceClientId.trim()
+        ? sourceClientId.trim().slice(0, 64)
+        : null;
     const evt = {
       action: "mark_all_read",
+      source_client_id: cleanClientId || undefined,
+      clear_all_displays: Boolean(clearAllDisplays),
       rooms: snap.rooms,
       dms: snap.dms,
       unread_rooms: snap.unread_rooms,
@@ -817,6 +823,74 @@ export class WebChatServer {
     };
     this._broadcast("read_state", evt, myId);
     return evt;
+  }
+
+  async _collectInitialDmsAndThreads(activeNode, { globalLimit = 50, perGroupLimit = 10 } = {}) {
+    const myId = activeNode?.agent?.id || "human";
+    const base = await activeNode.readDirectMessages({
+      limit: globalLimit,
+      omit_inline_data: false,
+    });
+    const byId = new Map();
+    for (const m of base.messages || []) {
+      if (m?.id) byId.set(m.id, m);
+    }
+
+    const groupLastTs = new Map();
+    const recordGroup = (dm) => {
+      const k = dmThreadKeyFor(dm, myId);
+      if (!k || !k.startsWith("gdm:")) return;
+      const t = dm?.ts ? Date.parse(dm.ts) : 0;
+      const idMatch = /^(\d{10,16})-/.exec(String(dm?.id || ""));
+      const tsMs = Number.isFinite(t) && t > 0 ? t : idMatch ? Number(idMatch[1]) : 0;
+      if (tsMs >= (groupLastTs.get(k) || 0)) groupLastTs.set(k, tsMs);
+    };
+
+    for (const dm of activeNode?.dmMessages || []) recordGroup(dm);
+
+    // Also discover older persisted group DMs beyond the in-memory DM buffer
+    const dataDir = this._resolveDataDir(activeNode);
+    if (dataDir) {
+      const dmLogPath = path.join(dataDir, "dms", `${myId}.jsonl`);
+      try {
+        const raw = fs.readFileSync(dmLogPath, "utf8");
+        if (raw.includes("gdm:")) {
+          for (const line of raw.split("\n")) {
+            if (!line || !line.includes("gdm:")) continue;
+            try {
+              recordGroup(JSON.parse(line));
+            } catch {
+              // ignore malformed line
+            }
+          }
+        }
+      } catch {
+        // missing file is normal for fresh agents
+      }
+    }
+
+    // Ensure every known group DM thread has recent messages hydrated even if 1:1 DMs filled the latest 50
+    for (const gId of groupLastTs.keys()) {
+      try {
+        const gRes = await activeNode.readDirectMessages({
+          group_id: gId,
+          limit: perGroupLimit,
+          updateCursor: false,
+          omit_inline_data: false,
+        });
+        for (const m of gRes.messages || []) {
+          if (m?.id && !byId.has(m.id)) byId.set(m.id, m);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    const messages = [...byId.values()].sort((a, b) => compareMessageIds(a.id, b.id));
+    const group_dms = [...groupLastTs.entries()]
+      .map(([id, last_ts]) => ({ id, last_ts }))
+      .sort((a, b) => b.last_ts - a.last_ts || a.id.localeCompare(b.id));
+    return { messages, group_dms };
   }
 
   _customojiDirs(node = this.node) {
@@ -1229,7 +1303,7 @@ export class WebChatServer {
     // Initial full state snapshot
     if (method === "GET" && pathname === "/api/state") {
       const rooms = await activeNode.listRooms();
-      const dms = await activeNode.readDirectMessages({ limit: 50, omit_inline_data: false });
+      const { messages: dmMessages, group_dms } = await this._collectInitialDmsAndThreads(activeNode);
       this._sendJson(
         res,
         200,
@@ -1249,7 +1323,8 @@ export class WebChatServer {
               ])
           ),
           rooms,
-          dms: dms.messages,
+          dms: dmMessages,
+          group_dms,
           files: activeNode.listSwarmFiles(),
           customoji: this._listCustomoji(activeNode),
           read_state: this._getReadStateSnapshot(activeNode, rooms),
@@ -1283,7 +1358,10 @@ export class WebChatServer {
     if (method === "POST" && pathname === "/api/read-state") {
       const body = await this._readJson(req);
       if (body?.action === "mark_all_read") {
-        const result = this._markAllRead(activeNode);
+        const result = this._markAllRead(activeNode, {
+          sourceClientId: body?.client_id || null,
+          clearAllDisplays: Boolean(body?.clear_all_displays),
+        });
         this._sendJson(res, 200, { ok: true, ...result }, this._securityHeaders(req));
         return;
       }
@@ -1528,7 +1606,15 @@ export class WebChatServer {
 
     // DMs
     if (method === "GET" && pathname === "/api/dms") {
-      const data = await activeNode.readDirectMessages({ limit: 100, omit_inline_data: false });
+      const groupId = url.searchParams.get("group_id") || null;
+      const from = url.searchParams.get("from") || null;
+      const limit = Number(url.searchParams.get("limit")) || 100;
+      const data = await activeNode.readDirectMessages({
+        limit,
+        group_id: groupId,
+        from: groupId ? null : from,
+        omit_inline_data: false,
+      });
       this._sendJson(res, 200, data);
       return;
     }

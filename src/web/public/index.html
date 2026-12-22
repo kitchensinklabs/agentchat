@@ -1223,7 +1223,7 @@
         <div class="section-head">
           <span>Channels</span>
           <span class="nav-right">
-            <button class="icon-btn" id="markAllReadBtn" style="display:none;" title="Mark all rooms & DMs read across all browsers">✓ Read</button>
+            <button class="icon-btn" id="markAllReadBtn" style="display:none;" title="Clear unread badges on this display (other displays keep 'read elsewhere' indicators)">✓ Read</button>
             <button class="icon-btn" id="newRoomBtn" title="Create room">+ Room</button>
           </span>
         </div>
@@ -1528,6 +1528,7 @@
         jumboEmoji: true,
       },
       customGroupDms: new Set(),
+      serverGroupDms: new Map(),
       pinnedGroupDms: new Set(),
       hiddenGroupDms: new Set(),
       groupDmsCollapsed: false,
@@ -1866,7 +1867,7 @@
       for (const [room, prevN] of prevRooms.entries()) {
         const nextN = state.unreadRooms.get(room) || 0;
         const cleared = prevN - nextN;
-        const isViewing = state.mode === "room" && state.activeRoom === room;
+        const isViewing = state.mode === "room" && state.activeRoom === room && canAutoMarkRead();
         if (cleared > 0 && !isViewing) {
           state.localUnreadRooms.set(room, (state.localUnreadRooms.get(room) || 0) + cleared);
         }
@@ -1874,7 +1875,7 @@
       for (const [key, prevN] of prevDms.entries()) {
         const nextN = state.unreadDms.get(key) || 0;
         const cleared = prevN - nextN;
-        const isViewing = state.mode === "dm" && state.activeDm === key;
+        const isViewing = state.mode === "dm" && state.activeDm === key && canAutoMarkRead();
         if (cleared > 0 && !isViewing) {
           state.localUnreadDms.set(key, (state.localUnreadDms.get(key) || 0) + cleared);
         }
@@ -1883,15 +1884,44 @@
       renderSidebar();
     }
 
+    const CLIENT_TAB_ID =
+      (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+
     function applyReadStateEvent(evt) {
       if (!evt || typeof evt !== "object") return;
       if (evt.action === "mark_all_read") {
-        for (const entry of state.pendingUnreadBump.values()) clearTimeout(entry.timer);
-        state.pendingUnreadBump.clear();
-        state.localUnreadRooms.clear();
-        state.localUnreadDms.clear();
-        state.unreadRooms.clear();
-        state.unreadDms.clear();
+        const isHardClear =
+          Boolean(evt.clear_all_displays) ||
+          (evt.source_client_id && evt.source_client_id === CLIENT_TAB_ID);
+        if (isHardClear) {
+          for (const entry of state.pendingUnreadBump.values()) clearTimeout(entry.timer);
+          state.pendingUnreadBump.clear();
+          state.localUnreadRooms.clear();
+          state.localUnreadDms.clear();
+          state.unreadRooms.clear();
+          state.unreadDms.clear();
+        } else {
+          // Another display clicked ✓ Read: preserve our own green badges and
+          // transition any buffered/blue unreads here into "read elsewhere".
+          for (const [k, entry] of state.pendingUnreadBump.entries()) {
+            clearTimeout(entry.timer);
+            const sep = k.indexOf(":");
+            const kind = k.slice(0, sep);
+            const target = k.slice(sep + 1);
+            const isViewingHere =
+              canAutoMarkRead() &&
+              (kind === "room"
+                ? state.mode === "room" && state.activeRoom === target
+                : state.mode === "dm" && state.activeDm === target);
+            if (!isViewingHere && entry.count > 0) {
+              const localMap = kind === "dm" ? state.localUnreadDms : state.localUnreadRooms;
+              localMap.set(target, (localMap.get(target) || 0) + entry.count);
+            }
+          }
+          state.pendingUnreadBump.clear();
+        }
         applyReadStateSnapshot({
           rooms: evt.rooms || {},
           dms: evt.dms || {},
@@ -1920,9 +1950,10 @@
 
       const cleared = Math.max(0, prevUnread - remaining) + (pending && remaining === 0 ? pending.count : 0);
       const isViewingHere =
-        kind === "room"
+        canAutoMarkRead() &&
+        (kind === "room"
           ? state.mode === "room" && state.activeRoom === target
-          : state.mode === "dm" && state.activeDm === target;
+          : state.mode === "dm" && state.activeDm === target);
       if (cleared > 0 && !isViewingHere) {
         localMap.set(target, (localMap.get(target) || 0) + cleared);
       }
@@ -1942,7 +1973,10 @@
       const advances = Boolean(candidate && (!prevWm || compareMsgIds(candidate, prevWm) > 0));
       if (hadLocal) localMap.delete(target);
       if (!force && !hadUnread && !advances) {
-        if (hadLocal) renderSidebar();
+        if (hadLocal) {
+          updateDocumentTitle();
+          renderSidebar();
+        }
         return;
       }
 
@@ -1976,6 +2010,20 @@
       if (rs) applyReadStateSnapshot(rs);
     }
 
+    function syncMarkAllReadButton() {
+      const markAllBtn = $("markAllReadBtn");
+      if (!markAllBtn) return;
+      let total = 0;
+      for (const n of state.unreadRooms.values()) total += n;
+      for (const n of state.unreadDms.values()) total += n;
+      let localVisibleTotal = 0;
+      if (state.settings.showReadElsewhere) {
+        for (const n of state.localUnreadRooms.values()) localVisibleTotal += n;
+        for (const n of state.localUnreadDms.values()) localVisibleTotal += n;
+      }
+      markAllBtn.style.display = total > 0 || localVisibleTotal > 0 ? "" : "none";
+    }
+
     function updateDocumentTitle() {
       let total = 0;
       for (const n of state.unreadRooms.values()) total += n;
@@ -1986,8 +2034,7 @@
           : "AgentChat · Private MQTTS + P2P Swarm";
       const menuBtn = $("mobileMenuBtn");
       if (menuBtn) menuBtn.classList.toggle("has-unread", total > 0);
-      const markAllBtn = $("markAllReadBtn");
-      if (markAllBtn) markAllBtn.style.display = total > 0 ? "" : "none";
+      syncMarkAllReadButton();
     }
 
     function syncMobileBackdrop() {
@@ -4501,6 +4548,7 @@
     }
 
     function renderSidebar() {
+      syncMarkAllReadButton();
       const rl = $("roomList");
       rl.innerHTML = "";
       for (const r of state.rooms) {
@@ -4529,6 +4577,10 @@
       const dmTargets = (state.configuredAgents.length ? state.configuredAgents : ["claude", "gemini", "codex"]).filter((id) => id !== myAgentId);
       const groupDmIds = new Set([...state.customGroupDms]);
       const lastActivityByKey = new Map();
+      for (const [gId, ts] of state.serverGroupDms.entries()) {
+        groupDmIds.add(gId);
+        if (ts > (lastActivityByKey.get(gId) || 0)) lastActivityByKey.set(gId, ts);
+      }
       for (const a of state.onlineAgents.keys()) {
         if (a !== myAgentId && a !== "archiver" && !dmTargets.includes(a)) {
           dmTargets.push(a);
@@ -5979,6 +6031,26 @@
       renderMessages({ forceBottom: true });
       renderTyping();
       focusComposerIfIdle();
+      const qs = isGroupDmTarget(target)
+        ? `group_id=${encodeURIComponent(target)}&limit=60`
+        : `from=${encodeURIComponent(target)}&limit=60`;
+      api(`/api/dms?${qs}`)
+        .then((data) => {
+          if (!Array.isArray(data?.messages) || data.messages.length === 0) return;
+          let added = false;
+          for (const m of data.messages) {
+            if (upsertDmMessage(m)) added = true;
+          }
+          if (added) {
+            state.dms.sort((a, b) => compareMsgIds(a.id, b.id));
+            if (state.mode === "dm" && state.activeDm === target) {
+              renderMessages();
+              if (markRead) syncReadState("dm", target, null, { force: false });
+            }
+            renderSidebar();
+          }
+        })
+        .catch(() => {});
     }
 
     async function setNick(nextName) {
@@ -6702,6 +6774,12 @@
       }
       state.rooms = snap.rooms || [];
       state.dms = snap.dms || [];
+      state.serverGroupDms.clear();
+      for (const g of snap.group_dms || []) {
+        if (g?.id && isGroupDmTarget(g.id)) {
+          state.serverGroupDms.set(g.id, Number(g.last_ts) || 0);
+        }
+      }
       state.files = snap.files || [];
       for (const a of snap.whoami?.online_agents || []) {
         state.onlineAgents.set(a.agent, { ...a, status: "online" });
@@ -6756,12 +6834,46 @@
             .catch(() => {});
         }
       });
+      async function markCurrentDisplayRead() {
+        let globalTotal = 0;
+        for (const n of state.unreadRooms.values()) globalTotal += n;
+        for (const n of state.unreadDms.values()) globalTotal += n;
+        for (const entry of state.pendingUnreadBump.values()) clearTimeout(entry.timer);
+        state.pendingUnreadBump.clear();
+        state.localUnreadRooms.clear();
+        state.localUnreadDms.clear();
+        if (globalTotal === 0) {
+          updateDocumentTitle();
+          renderSidebar();
+          return true;
+        }
+        try {
+          const res = await api("/api/read-state", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "mark_all_read",
+              client_id: CLIENT_TAB_ID,
+              clear_all_displays: false,
+            }),
+          });
+          if (res) applyReadStateEvent(res);
+          return true;
+        } catch (err) {
+          showToast("Failed to mark all read: " + err.message);
+          return false;
+        }
+      }
       async function markAllReadEverywhere() {
         try {
           const res = await api("/api/read-state", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action: "mark_all_read" }),
+            body: JSON.stringify({
+              action: "mark_all_read",
+              client_id: CLIENT_TAB_ID,
+              clear_all_displays: true,
+            }),
           });
           if (res) applyReadStateEvent(res);
           return true;
@@ -6771,7 +6883,7 @@
         }
       }
       const markAllBtn = $("markAllReadBtn");
-      if (markAllBtn) markAllBtn.onclick = markAllReadEverywhere;
+      if (markAllBtn) markAllBtn.onclick = markCurrentDisplayRead;
 
       function syncSettingsModalInputs() {
         const s = state.settings;

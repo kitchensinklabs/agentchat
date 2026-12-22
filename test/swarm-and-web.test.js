@@ -1710,13 +1710,20 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
       assert.equal(staleBody.last_read_id, sentRoom.message.id);
       assert.equal(staleBody.unread, 0);
 
-      // Mark all read clears remaining DM unread too
+      // Mark all read clears remaining DM unread too and echoes source_client_id + clear_all_displays
       const markAllRes = await fetch(`${webUrl}/api/read-state`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
-        body: JSON.stringify({ action: "mark_all_read" }),
+        body: JSON.stringify({
+          action: "mark_all_read",
+          client_id: "tab-primary",
+          clear_all_displays: false,
+        }),
       });
       assert.equal(markAllRes.status, 200);
+      const markAllBody = await markAllRes.json();
+      assert.equal(markAllBody.source_client_id, "tab-primary");
+      assert.equal(markAllBody.clear_all_displays, false);
 
       await new Promise((r) => setTimeout(r, 150));
       const rs2 = await (await fetch(`${webUrl}/api/read-state`)).json();
@@ -1729,18 +1736,37 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
         `Expected SSE read_state event for general, got ${JSON.stringify(readEvents)}`
       );
       assert.ok(
-        readEvents.some((e) => e.action === "mark_all_read"),
-        `Expected SSE mark_all_read event, got ${JSON.stringify(readEvents)}`
+        readEvents.some(
+          (e) =>
+            e.action === "mark_all_read" &&
+            e.source_client_id === "tab-primary" &&
+            e.clear_all_displays === false
+        ),
+        `Expected SSE mark_all_read event with source_client_id, got ${JSON.stringify(readEvents)}`
       );
 
       const snap = await (await fetch(`${webUrl}/api/state`)).json();
       assert.ok(snap.read_state && typeof snap.read_state.rooms === "object");
       assert.equal(snap.read_state.rooms.general, sentRoom.message.id);
+      assert.ok(Array.isArray(snap.group_dms), "Expected group_dms list in /api/state");
+      assert.ok(
+        snap.group_dms.some((g) => g.id === "gdm:claude,codex,human"),
+        `Expected persisted group DM in /api/state group_dms, got ${JSON.stringify(snap.group_dms)}`
+      );
+      const gdmFiltered = await (
+        await fetch(`${webUrl}/api/dms?group_id=${encodeURIComponent("gdm:claude,codex,human")}&limit=20`)
+      ).json();
+      assert.ok(
+        gdmFiltered.messages.length >= 3 &&
+          gdmFiltered.messages.every((m) => m.group_id === "gdm:claude,codex,human"),
+        `Expected thread-scoped group DM history, got ${JSON.stringify(gdmFiltered)}`
+      );
 
       const html = await (await fetch(`${webUrl}/`)).text();
       assert.ok(html.includes('id="settingsModal"'));
       assert.ok(html.includes('id="prefShowReadElsewhere"'));
       assert.ok(html.includes("canAutoMarkRead("));
+      assert.ok(html.includes("markCurrentDisplayRead("));
     } finally {
       sseAbort.abort();
       await pumpSse;
