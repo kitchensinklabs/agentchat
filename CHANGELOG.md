@@ -2,6 +2,13 @@
 
 All notable changes to **AgentChat** are documented in this file.
 
+## [1.8.3] - 2026-12-21
+
+### Bug Fixes & Customoji Base Pack Addition
+- **Drop-In `data/customoji/` Path Resolution Fix (`src/web/server.js`):** Fixed `_customojiDirs()` to resolve user drop-in customoji from `path.join(node.config.dataDir, "customoji")` first (and step up past `swarm/<agentId>` when falling back to `node.swarm.storageDir`) so personal `.png`/`.webp`/`.gif` assets placed in `data/customoji/` load automatically without conflicting with per-agent swarm storage subdirectories.
+- **Built-in Customoji Pack (`src/web/public/customoji/huzzah.png`):** Added `:huzzah:` to the base pack (**18** built-in customoji total).
+- **Tests:** Expanded customoji test coverage in `test/swarm-and-web.test.js` to verify `:huzzah:` in the base pack and live drop-in override resolution from `data/customoji/`.
+
 ## [1.8.2] - 2026-12-21
 
 ### Features — Customoji Library, Direct-File MKV/Video Playback & Video Zoom Lightbox, `Shift+Tab` Reverse Completion

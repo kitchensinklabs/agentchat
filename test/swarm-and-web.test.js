@@ -1576,10 +1576,29 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
     const stateRes = await fetch(`${webUrl}/api/state`);
     assert.equal(stateRes.status, 200);
     const st = await stateRes.json();
-    assert.ok(Array.isArray(st.customoji) && st.customoji.length >= 17, "Expected built-in customoji catalog");
+    assert.ok(Array.isArray(st.customoji) && st.customoji.length >= 18, "Expected built-in customoji catalog");
     const codes = st.customoji.map((c) => c.code);
-    for (const expected of ["allthethings", "partyparrot", "thisisfinedog", "lgtm", "kabosu"]) {
+    for (const expected of ["allthethings", "huzzah", "partyparrot", "thisisfinedog", "lgtm", "kabosu"]) {
       assert.ok(codes.includes(expected), `Expected built-in customoji :${expected}:`);
+    }
+
+    // Verify drop-in data/customoji/ resolution past data/swarm/<agentId>
+    const customDir = path.join(path.dirname(path.dirname(humanNode.swarm.storageDir)), "customoji");
+    fs.mkdirSync(customDir, { recursive: true });
+    const tinyPng = Buffer.from(
+      "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+      "hex"
+    );
+    fs.writeFileSync(path.join(customDir, "dropintest.png"), tinyPng);
+    try {
+      const dropList = await (await fetch(`${webUrl}/api/customoji`)).json();
+      const dropItem = dropList.items.find((c) => c.code === "dropintest");
+      assert.ok(dropItem && dropItem.custom === true, "Expected drop-in customoji from data/customoji/");
+      const dropAsset = await fetch(`${webUrl}/api/customoji/dropintest`);
+      assert.equal(dropAsset.status, 200);
+      assert.equal(dropAsset.headers.get("content-type"), "image/png");
+    } finally {
+      fs.rmSync(path.join(customDir, "dropintest.png"), { force: true });
     }
 
     const listRes = await fetch(`${webUrl}/api/customoji`);

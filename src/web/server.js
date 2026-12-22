@@ -507,8 +507,12 @@ export class WebChatServer {
     const dirs = [];
     if (this.customojiDir) {
       dirs.push({ dir: this.customojiDir, custom: true });
+    } else if (node?.config?.dataDir) {
+      dirs.push({ dir: path.join(node.config.dataDir, "customoji"), custom: true });
     } else if (node?.swarm?.storageDir) {
-      dirs.push({ dir: path.join(path.dirname(node.swarm.storageDir), "customoji"), custom: true });
+      const parent = path.dirname(node.swarm.storageDir);
+      const baseDataDir = path.basename(parent) === "swarm" ? path.dirname(parent) : parent;
+      dirs.push({ dir: path.join(baseDataDir, "customoji"), custom: true });
     }
     dirs.push({ dir: PUBLIC_CUSTOMOJI_DIR, custom: false });
     return dirs;
