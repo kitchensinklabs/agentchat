@@ -1808,8 +1808,129 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
       const html = await (await fetch(`${webUrl}/`)).text();
       assert.ok(html.includes('id="settingsModal"'));
       assert.ok(html.includes('id="prefShowReadElsewhere"'));
+      assert.ok(html.includes('id="prefDefaultE2eDms"'));
+      assert.ok(html.includes('id="prefDefaultE2eMode"'));
       assert.ok(html.includes("canAutoMarkRead("));
       assert.ok(html.includes("markCurrentDisplayRead("));
+      assert.ok(html.includes("sender-name${mentionCls}"));
+    } finally {
+      sseAbort.abort();
+      await pumpSse;
+    }
+  });
+
+  it("enforces require_e2e_dms config policy across 1:1 DMs, Group DMs, Web UI /api/state, and fails closed on keyless peers", async () => {
+    const prevEnv = process.env.AGENTCHAT_REQUIRE_E2E_DMS;
+    try {
+      process.env.AGENTCHAT_REQUIRE_E2E_DMS = "1";
+      assert.equal(loadConfig({}).requireE2eDms, true);
+    } finally {
+      if (prevEnv === undefined) delete process.env.AGENTCHAT_REQUIRE_E2E_DMS;
+      else process.env.AGENTCHAT_REQUIRE_E2E_DMS = prevEnv;
+    }
+    assert.equal(loadConfig({ require_e2e_dms: true }).requireE2eDms, true);
+    assert.equal(loadConfig({}).requireE2eDms, false);
+
+    const prevPolicy = humanNode.config.requireE2eDms;
+    humanNode.config.requireE2eDms = true;
+    try {
+      const snap = await (await fetch(`${webUrl}/api/state`)).json();
+      assert.equal(snap.e2e_policy?.require_e2e_dms, true);
+      assert.equal(snap.whoami?.e2e?.require_e2e_dms, true);
+
+      // Even with e2e: false, outbound DM auto-upgrades to E2E encryption
+      const forcedRes = await fetch(`${webUrl}/api/dm/gemini`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ content: "auto-upgraded-e2e-dm", e2e: false }),
+      });
+      assert.equal(forcedRes.status, 200);
+      const forcedBody = await forcedRes.json();
+      assert.equal(forcedBody.e2e, true);
+      assert.equal(forcedBody.dm?.e2e, true);
+      assert.equal(forcedBody.dm?.e2e_decrypted, true);
+      assert.equal(forcedBody.dm?.content, "auto-upgraded-e2e-dm");
+      const rawStored = humanNode.dmMessages.find((m) => m.id === forcedBody.dm.id);
+      assert.ok(rawStored && rawStored.content === "" && rawStored.e2e_envelope?.ciphertext);
+
+      await new Promise((r) => setTimeout(r, 150));
+      const gemDms = await executeTool(geminiNode, "chat_read_dms", { from: "human", limit: 10 });
+      const recv = gemDms.messages.find((m) => m.id === forcedBody.dm.id);
+      assert.ok(recv && recv.e2e === true && recv.e2e_decrypted === true);
+      assert.equal(recv.content, "auto-upgraded-e2e-dm");
+
+      // Group DM auto-upgrades to E2E and fails closed atomically if any recipient lacks a pubkey
+      const gdmOk = await humanNode.sendDirectMessages(["claude", "codex"], "auto-e2e-group-dm", { e2e: false });
+      assert.equal(gdmOk.e2e, true);
+      assert.equal(gdmOk.dm?.e2e, true);
+
+      await assert.rejects(
+        () => humanNode.sendDirectMessages(["claude", "keyless_ghost"], "should-fail-closed", { e2e: false }),
+        /No E2E X25519 public key found for "keyless_ghost"/
+      );
+    } finally {
+      humanNode.config.requireE2eDms = prevPolicy;
+    }
+
+    // Verify server-synced per-human preferences (/api/prefs + SSE + /api/state) and 2-column scoped Settings UI
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${webUrl}/api/events`, { signal: sseAbort.signal });
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    const prefEvents = [];
+    let sseBuf = "";
+    const pumpSse = (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuf += decoder.decode(value, { stream: true });
+          const frames = sseBuf.split("\n\n");
+          sseBuf = frames.pop() || "";
+          for (const frame of frames) {
+            const evtMatch = /^event:\s*(.+)$/m.exec(frame);
+            const dataMatch = /^data:\s*(.+)$/m.exec(frame);
+            if (evtMatch?.[1] === "prefs" && dataMatch?.[1]) {
+              prefEvents.push(JSON.parse(dataMatch[1]));
+            }
+          }
+        }
+      } catch {
+        // aborted on cleanup
+      }
+    })();
+
+    try {
+      const savePrefs = await fetch(`${webUrl}/api/prefs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ hour24: true, defaultE2eDms: true, showReadElsewhere: false }),
+      });
+      assert.equal(savePrefs.status, 200);
+      const savedBody = await savePrefs.json();
+      assert.equal(savedBody.ok, true);
+      assert.equal(savedBody.prefs.hour24, true);
+      assert.equal(savedBody.prefs.defaultE2eDms, true);
+      assert.equal(savedBody.prefs.showReadElsewhere, false);
+
+      await new Promise((r) => setTimeout(r, 150));
+      assert.ok(
+        prefEvents.some((e) => e.prefs?.hour24 === true && e.prefs?.defaultE2eDms === true),
+        `Expected SSE prefs broadcast, got ${JSON.stringify(prefEvents)}`
+      );
+
+      const getPrefs = await (await fetch(`${webUrl}/api/prefs`)).json();
+      assert.equal(getPrefs.prefs.hour24, true);
+      assert.equal(getPrefs.prefs.defaultE2eDms, true);
+
+      const st = await (await fetch(`${webUrl}/api/state`)).json();
+      assert.equal(st.prefs?.hour24, true);
+      assert.equal(st.prefs?.defaultE2eDms, true);
+
+      const html = await (await fetch(`${webUrl}/`)).text();
+      assert.ok(html.includes('id="settingsScopeAccountBtn"'));
+      assert.ok(html.includes('id="settingsScopeLocalBtn"'));
+      assert.ok(html.includes("grid-template-columns: repeat(2, minmax(0, 1fr))"));
     } finally {
       sseAbort.abort();
       await pumpSse;

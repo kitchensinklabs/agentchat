@@ -264,9 +264,38 @@ function dmThreadKeyFor(dm, myId) {
   return dm.sender === myId ? String(dm.target || dm.recipient || "") : String(dm.sender || "");
 }
 
+const DEFAULT_WEB_PREFS = Object.freeze({
+  showReadElsewhere: true,
+  autoReadIdleSec: 60,
+  showTabUnreadCount: true,
+  enterToSend: true,
+  hour24: false,
+  jumboEmoji: true,
+  defaultE2eDms: false,
+  defaultE2eMode: "self",
+});
+
+function sanitizeWebPrefsPatch(input) {
+  if (!input || typeof input !== "object") return {};
+  const out = {};
+  if (typeof input.showReadElsewhere === "boolean") out.showReadElsewhere = input.showReadElsewhere;
+  if ([0, 30, 60, 120].includes(Number(input.autoReadIdleSec))) {
+    out.autoReadIdleSec = Number(input.autoReadIdleSec);
+  }
+  if (typeof input.showTabUnreadCount === "boolean") out.showTabUnreadCount = input.showTabUnreadCount;
+  if (typeof input.enterToSend === "boolean") out.enterToSend = input.enterToSend;
+  if (typeof input.hour24 === "boolean") out.hour24 = input.hour24;
+  if (typeof input.jumboEmoji === "boolean") out.jumboEmoji = input.jumboEmoji;
+  if (typeof input.defaultE2eDms === "boolean") out.defaultE2eDms = input.defaultE2eDms;
+  if (input.defaultE2eMode === "self" || input.defaultE2eMode === "sealed") {
+    out.defaultE2eMode = input.defaultE2eMode;
+  }
+  return out;
+}
+
 /**
- * Self-hosted real-time Web Chat UI server for humans to interact with Muse,
- * Neon, and Claude over MQTTS + out-of-band P2P Local Swarm file transfer.
+ * Self-hosted real-time Web Chat UI server for humans to interact with AI agents
+ * over MQTTS + out-of-band P2P Local Swarm file transfer.
  */
 export class WebChatServer {
   /**
@@ -296,6 +325,7 @@ export class WebChatServer {
     this.maxSseClients = options.maxSseClients ?? MAX_SSE_CLIENTS;
     this.customojiDir = options.customojiDir ?? null;
     this.readStateFile = options.readStateFile ?? null;
+    this.prefsFile = options.prefsFile ?? null;
     this.resolveNodeForAgent =
       typeof options.resolveNodeForAgent === "function" ? options.resolveNodeForAgent : null;
     this.logger = options.logger ?? null;
@@ -330,6 +360,8 @@ export class WebChatServer {
     this._nodeListeners = new Map();
     /** @type {{ version: number, agents: Record<string, { rooms: Record<string, string>, dms: Record<string, string> }> } | null} */
     this._readState = null;
+    /** @type {{ version: number, agents: Record<string, Record<string, any>> } | null} */
+    this._prefsStore = null;
     /** @type {Map<string, { rooms: Map<string, string>, dms: Map<string, string> }>} */
     this._initialBaselines = new Map();
   }
@@ -560,6 +592,75 @@ export class WebChatServer {
       return path.basename(parent) === "swarm" ? path.dirname(parent) : parent;
     }
     return null;
+  }
+
+  _resolvePrefsFile(node = this.node) {
+    if (this.prefsFile) return path.resolve(this.prefsFile);
+    const dataDir = this._resolveDataDir(node);
+    return dataDir ? path.join(dataDir, "web-prefs.json") : null;
+  }
+
+  _loadPrefsStore(node = this.node) {
+    if (this._prefsStore) return this._prefsStore;
+    const empty = { version: 1, agents: {} };
+    const filePath = this._resolvePrefsFile(node);
+    if (!filePath) {
+      this._prefsStore = empty;
+      return this._prefsStore;
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (raw && typeof raw === "object" && raw.agents && typeof raw.agents === "object") {
+        const cleanAgents = {};
+        for (const [id, p] of Object.entries(raw.agents)) {
+          cleanAgents[id] = sanitizeWebPrefsPatch(p);
+        }
+        this._prefsStore = { version: 1, agents: cleanAgents };
+        return this._prefsStore;
+      }
+    } catch {
+      // Missing or unreadable file — start fresh
+    }
+    this._prefsStore = empty;
+    return this._prefsStore;
+  }
+
+  _savePrefsStore(node = this.node) {
+    const filePath = this._resolvePrefsFile(node);
+    if (!filePath || !this._prefsStore) return;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this._prefsStore, null, 2) + "\n", { mode: 0o600 });
+      fs.renameSync(tmp, filePath);
+      try {
+        fs.chmodSync(filePath, 0o600);
+      } catch {
+        // ignore chmod failures on non-POSIX filesystems
+      }
+    } catch (err) {
+      this.logger?.warn?.(`Failed to persist web prefs: ${err?.message || err}`);
+    }
+  }
+
+  _getAgentPrefs(node = this.node) {
+    const store = this._loadPrefsStore(node);
+    const id = String(node?.agent?.id || "human");
+    const saved = store.agents[id] || {};
+    return { ...DEFAULT_WEB_PREFS, ...saved };
+  }
+
+  _updateAgentPrefs(node, patch) {
+    const store = this._loadPrefsStore(node);
+    const id = String(node?.agent?.id || "human");
+    const cleanPatch = sanitizeWebPrefsPatch(patch);
+    const prev = store.agents[id] || {};
+    const nextSaved = { ...prev, ...cleanPatch };
+    store.agents[id] = nextSaved;
+    this._savePrefsStore(node);
+    const merged = { ...DEFAULT_WEB_PREFS, ...nextSaved };
+    this._broadcast("prefs", { prefs: merged }, id);
+    return merged;
   }
 
   _resolveReadStateFile(node = this.node) {
@@ -1438,6 +1539,9 @@ export class WebChatServer {
         200,
         {
           whoami: activeNode.getWhoAmI(),
+          e2e_policy: {
+            require_e2e_dms: Boolean(activeNode?.config?.requireE2eDms),
+          },
           e2e_peers: Object.fromEntries(
             [...activeNode.globalAgents.entries()]
               .filter(([, a]) => a && (a.e2e_pubkey || a.e2e_key_fp))
@@ -1458,6 +1562,7 @@ export class WebChatServer {
           files_deferred: deferFiles,
           customoji: this._listCustomoji(activeNode),
           read_state: this._getReadStateSnapshot(activeNode, rooms),
+          prefs: this._getAgentPrefs(activeNode),
           initial_room: this.initialRoom,
           global_helm: activeNode.getGlobalHelm(),
           configured_agents: this.configuredAgents,
@@ -1555,6 +1660,25 @@ export class WebChatServer {
       } else {
         res.end(bytes);
       }
+      return;
+    }
+
+    // Per-human synced account preferences (persisted in data/web-prefs.json + live SSE sync)
+    if (method === "GET" && pathname === "/api/prefs") {
+      this._sendJson(
+        res,
+        200,
+        { prefs: this._getAgentPrefs(activeNode) },
+        this._securityHeaders(req)
+      );
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/prefs") {
+      const body = await this._readJson(req);
+      const patch = body?.prefs && typeof body.prefs === "object" ? body.prefs : body;
+      const prefs = this._updateAgentPrefs(activeNode, patch);
+      this._sendJson(res, 200, { ok: true, prefs }, this._securityHeaders(req));
       return;
     }
 

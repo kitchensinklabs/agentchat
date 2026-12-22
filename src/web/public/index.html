@@ -189,23 +189,68 @@
     }
 
     /* Settings modal */
-    .settings-modal { max-width: 470px; }
-    .settings-body {
-      overflow-y: auto; padding: 10px 16px 14px; display: flex; flex-direction: column; gap: 14px;
+    .settings-modal { width: min(860px, 94vw); max-width: 860px; max-height: 88vh; }
+    .settings-scope-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 8px 18px 10px; border-bottom: 1px solid var(--border); background: rgba(15, 23, 42, 0.35);
     }
-    .settings-section { display: flex; flex-direction: column; gap: 8px; }
+    .settings-scope-tabs {
+      display: inline-flex; gap: 4px; padding: 3px; border-radius: 9px;
+      background: rgba(10, 15, 28, 0.7); border: 1px solid var(--border);
+    }
+    .settings-scope-btn {
+      border: none; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600;
+      padding: 5px 11px; border-radius: 6px; cursor: pointer; font-family: inherit;
+      display: inline-flex; align-items: center; gap: 6px; transition: background 0.12s ease, color 0.12s ease;
+    }
+    .settings-scope-btn:hover { color: var(--text); }
+    .settings-scope-btn.active {
+      background: rgba(96, 165, 250, 0.18); color: var(--text);
+      box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.38);
+    }
+    .settings-scope-count {
+      font-size: 10px; font-family: var(--mono); padding: 1px 5px; border-radius: 999px;
+      background: rgba(251, 191, 36, 0.2); color: #fcd34d; font-weight: 700;
+    }
+    .settings-scope-hint { font-size: 11.5px; color: var(--muted); }
+    .settings-body {
+      overflow-y: auto; padding: 14px 18px 16px;
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; align-items: start;
+    }
+    .settings-section {
+      display: flex; flex-direction: column; gap: 8px;
+      padding: 11px 12px; border-radius: 10px;
+      background: rgba(15, 23, 42, 0.38); border: 1px solid rgba(255, 255, 255, 0.05);
+    }
     .settings-section-title {
       font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
-      color: var(--muted); padding-bottom: 4px; border-bottom: 1px solid var(--border);
+      color: var(--muted); padding-bottom: 5px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
     }
     .settings-row {
-      display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      padding: 6px 8px; border-radius: 8px; background: rgba(15, 23, 42, 0.45);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 7px 8px; border-radius: 8px; background: rgba(15, 23, 42, 0.55);
       border: 1px solid rgba(255, 255, 255, 0.04);
     }
+    .settings-row.locked { opacity: 0.72; }
     .settings-row-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-    .settings-row-label { font-size: 13px; color: var(--text); font-weight: 500; }
-    .settings-row-desc { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+    .settings-row-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .settings-row-label { font-size: 12.8px; color: var(--text); font-weight: 500; }
+    .settings-row-desc { font-size: 11.2px; color: var(--muted); line-height: 1.35; }
+    .settings-override-tag {
+      font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+      background: rgba(251, 191, 36, 0.16); color: #fcd34d;
+      border: 1px solid rgba(251, 191, 36, 0.35);
+      display: inline-flex; align-items: center; gap: 4px;
+    }
+    .settings-override-tag.account-only {
+      background: rgba(96, 165, 250, 0.14); color: #93c5fd;
+      border-color: rgba(96, 165, 250, 0.35);
+    }
+    .settings-override-tag button {
+      border: none; background: transparent; color: inherit; font-size: 10px; font-weight: 700;
+      text-decoration: underline; cursor: pointer; padding: 0; font-family: inherit;
+    }
     .settings-toggle {
       width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; flex: 0 0 auto;
     }
@@ -215,6 +260,11 @@
       cursor: pointer; flex: 0 0 auto;
     }
     .settings-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    @media (max-width: 720px) {
+      .settings-modal { width: 96vw; max-height: 92vh; }
+      .settings-body { grid-template-columns: 1fr; padding: 10px 14px 14px; }
+      .settings-scope-bar { padding: 8px 14px; }
+    }
 
     /* Main area */
     .main {
@@ -288,8 +338,12 @@
       justify-content: center; font-weight: 800; font-size: 13px; color: #090d14;
       flex-shrink: 0; margin-top: 2px;
     }
+    .avatar.mentionable { cursor: pointer; transition: filter 0.12s ease, transform 0.12s ease; }
+    .avatar.mentionable:hover { filter: brightness(1.12); transform: translateY(-1px); }
     .msg-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
     .sender-name { font-weight: 700; font-size: 14px; }
+    .sender-name.mentionable, .action-sender.mentionable { cursor: pointer; }
+    .sender-name.mentionable:hover, .action-sender.mentionable:hover { text-decoration: underline; text-underline-offset: 2px; }
     .model-tag {
       font-size: 10px; font-family: var(--mono); color: var(--muted);
       background: var(--bg-card); padding: 1px 6px; border-radius: 4px;
@@ -1415,21 +1469,27 @@
         <h3>&#9881; Settings</h3>
         <button type="button" class="md-close-btn" id="settingsCloseBtn" aria-label="Close settings" title="Close (Esc)">&times;</button>
       </div>
-      <div class="gdm-modal-sub">Preferences are saved locally per browser &amp; identity and apply immediately.</div>
+      <div class="settings-scope-bar">
+        <div class="settings-scope-tabs" role="tablist" aria-label="Settings scope">
+          <button type="button" class="settings-scope-btn active" id="settingsScopeAccountBtn" role="tab" aria-selected="true">🌐 All Browsers (Account)</button>
+          <button type="button" class="settings-scope-btn" id="settingsScopeLocalBtn" role="tab" aria-selected="false">💻 This Browser Only <span class="settings-scope-count" id="settingsLocalCount" style="display:none;">0</span></button>
+        </div>
+        <span class="settings-scope-hint" id="settingsScopeHint">Changes sync live to all of your connected browsers.</span>
+      </div>
       <div class="settings-body">
         <div class="settings-section">
           <div class="settings-section-title">Read Indicators</div>
           <label class="settings-row">
             <span class="settings-row-info">
-              <span class="settings-row-label">Show green &ldquo;read elsewhere&rdquo; pills</span>
-              <span class="settings-row-desc">Show a calm green count for messages you already read on another browser but haven&rsquo;t opened here yet. Never bumps the tab title.</span>
+              <span class="settings-row-head"><span class="settings-row-label">Show green &ldquo;read elsewhere&rdquo; pills</span><span data-override-badge="showReadElsewhere"></span></span>
+              <span class="settings-row-desc">Calm green count for messages read on another browser. Never bumps the tab title.</span>
             </span>
             <input type="checkbox" class="settings-toggle" id="prefShowReadElsewhere" />
           </label>
           <label class="settings-row">
             <span class="settings-row-info">
-              <span class="settings-row-label">Auto-read idle timeout</span>
-              <span class="settings-row-desc">Stop auto-marking active-channel messages read after this browser sits idle (prevents an unattended screen from clearing unreads).</span>
+              <span class="settings-row-head"><span class="settings-row-label">Auto-read idle timeout</span><span data-override-badge="autoReadIdleSec"></span></span>
+              <span class="settings-row-desc">Stop auto-marking active messages read after this browser sits idle.</span>
             </span>
             <select class="settings-select" id="prefAutoReadIdleSec">
               <option value="30">30 sec</option>
@@ -1440,10 +1500,34 @@
           </label>
           <label class="settings-row">
             <span class="settings-row-info">
-              <span class="settings-row-label">Show unread count in tab title</span>
-              <span class="settings-row-desc">Prefix browser tab title with <code>(N)</code> when you have globally unread messages.</span>
+              <span class="settings-row-head"><span class="settings-row-label">Show unread count in tab title</span><span data-override-badge="showTabUnreadCount"></span></span>
+              <span class="settings-row-desc">Prefix browser tab title with <code>(N)</code> for globally unread messages.</span>
             </span>
             <input type="checkbox" class="settings-toggle" id="prefShowTabUnread" />
+          </label>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-title">
+            <span>Direct Messages &amp; Privacy</span>
+            <span class="settings-override-tag account-only" id="e2eScopeTag">Account-wide</span>
+          </div>
+          <label class="settings-row" id="rowDefaultE2eDms">
+            <span class="settings-row-info">
+              <span class="settings-row-head"><span class="settings-row-label">Default DMs to E2E encryption</span></span>
+              <span class="settings-row-desc" id="prefDefaultE2eDmsDesc">Automatically enable X25519 + AES-256-GCM end-to-end encryption when opening 1:1 or Group DMs.</span>
+            </span>
+            <input type="checkbox" class="settings-toggle" id="prefDefaultE2eDms" />
+          </label>
+          <label class="settings-row" id="rowDefaultE2eMode">
+            <span class="settings-row-info">
+              <span class="settings-row-head"><span class="settings-row-label">Default E2E sender copy</span></span>
+              <span class="settings-row-desc">Keep an encrypted copy for your own history, or seal strictly to recipients.</span>
+            </span>
+            <select class="settings-select" id="prefDefaultE2eMode">
+              <option value="self">Encrypt to self</option>
+              <option value="sealed">Recipient only</option>
+            </select>
           </label>
         </div>
 
@@ -1451,14 +1535,14 @@
           <div class="settings-section-title">Composer &amp; Display</div>
           <label class="settings-row">
             <span class="settings-row-info">
-              <span class="settings-row-label">Press <code>Enter</code> to send</span>
-              <span class="settings-row-desc">When off, <code>Enter</code> inserts a newline and <code>Ctrl/Cmd+Enter</code> sends.</span>
+              <span class="settings-row-head"><span class="settings-row-label">Press <code>Enter</code> to send</span><span data-override-badge="enterToSend"></span></span>
+              <span class="settings-row-desc">When off, <code>Enter</code> adds a newline and <code>Ctrl/Cmd+Enter</code> sends.</span>
             </span>
             <input type="checkbox" class="settings-toggle" id="prefEnterToSend" />
           </label>
           <label class="settings-row">
             <span class="settings-row-info">
-              <span class="settings-row-label">Timestamp format</span>
+              <span class="settings-row-head"><span class="settings-row-label">Timestamp format</span><span data-override-badge="hour24"></span></span>
               <span class="settings-row-desc">Choose 12-hour or 24-hour message timestamps.</span>
             </span>
             <select class="settings-select" id="prefHour24">
@@ -1468,7 +1552,7 @@
           </label>
           <label class="settings-row">
             <span class="settings-row-info">
-              <span class="settings-row-label">Jumbo solo emoji &amp; customoji</span>
+              <span class="settings-row-head"><span class="settings-row-label">Jumbo solo emoji &amp; customoji</span><span data-override-badge="jumboEmoji"></span></span>
               <span class="settings-row-desc">Render standalone emoji/sticker lines at larger sticker size.</span>
             </span>
             <input type="checkbox" class="settings-toggle" id="prefJumboEmoji" />
@@ -1476,11 +1560,13 @@
         </div>
 
         <div class="settings-section">
-          <div class="settings-section-title">Layout &amp; Shortcuts</div>
+          <div class="settings-section-title">Layout &amp; Actions</div>
           <div class="settings-actions">
             <button type="button" class="btn secondary" id="settingsResetLayoutBtn">Reset pane widths</button>
             <button type="button" class="btn secondary" id="settingsMarkAllReadBtn">Mark all read everywhere</button>
+            <button type="button" class="btn secondary" id="settingsResetLocalOverridesBtn" style="display:none;">Reset browser overrides</button>
           </div>
+          <span class="settings-row-desc" style="margin-top:4px;">Precedence: Instance policy &rarr; Account default (synced) &rarr; This-browser override.</span>
         </div>
       </div>
       <div class="gdm-modal-foot">
@@ -1552,6 +1638,7 @@
       customojiCompact: new Map(),
       onlineAgents: new Map(),
       e2ePeers: new Map(),
+      e2ePolicy: { require_e2e_dms: false },
       typingByRoom: new Map(),
       replyTo: null,
       mentionAc: { open: false, trigger: "@", matches: [], index: 0, start: 0, end: 0 },
@@ -1575,7 +1662,12 @@
         enterToSend: true,
         hour24: false,
         jumboEmoji: true,
+        defaultE2eDms: false,
+        defaultE2eMode: "self",
       },
+      accountPrefs: null,
+      localOverrides: {},
+      settingsScope: "account",
       customGroupDms: new Set(),
       serverGroupDms: new Map(),
       pinnedGroupDms: new Set(),
@@ -1734,35 +1826,144 @@
       enterToSend: true,
       hour24: false,
       jumboEmoji: true,
+      defaultE2eDms: false,
+      defaultE2eMode: "self",
     };
+    const LOCAL_OVERRIDABLE_PREFS = new Set([
+      "showReadElsewhere",
+      "autoReadIdleSec",
+      "showTabUnreadCount",
+      "enterToSend",
+      "hour24",
+      "jumboEmoji",
+    ]);
 
-    function settingsStorageKey() {
+    function localOverridesStorageKey() {
       const id = state.whoami?.agent?.id;
-      return id && id !== "human" ? `agentchat_settings:${id}` : "agentchat_settings";
+      return id && id !== "human" ? `agentchat_local_overrides:${id}` : "agentchat_local_overrides";
     }
 
-    function loadSettings() {
-      state.settings = { ...DEFAULT_SETTINGS };
-      try {
-        const raw = localStorage.getItem(settingsStorageKey());
-        if (!raw) return;
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object") return;
-        if (typeof parsed.showReadElsewhere === "boolean") state.settings.showReadElsewhere = parsed.showReadElsewhere;
-        if ([0, 30, 60, 120].includes(Number(parsed.autoReadIdleSec))) {
-          state.settings.autoReadIdleSec = Number(parsed.autoReadIdleSec);
+    function sanitizePrefsObject(parsed, { localOnly = false } = {}) {
+      const out = {};
+      if (!parsed || typeof parsed !== "object") return out;
+      if (typeof parsed.showReadElsewhere === "boolean") out.showReadElsewhere = parsed.showReadElsewhere;
+      if ([0, 30, 60, 120].includes(Number(parsed.autoReadIdleSec))) {
+        out.autoReadIdleSec = Number(parsed.autoReadIdleSec);
+      }
+      if (typeof parsed.showTabUnreadCount === "boolean") out.showTabUnreadCount = parsed.showTabUnreadCount;
+      if (typeof parsed.enterToSend === "boolean") out.enterToSend = parsed.enterToSend;
+      if (typeof parsed.hour24 === "boolean") out.hour24 = parsed.hour24;
+      if (typeof parsed.jumboEmoji === "boolean") out.jumboEmoji = parsed.jumboEmoji;
+      if (!localOnly) {
+        if (typeof parsed.defaultE2eDms === "boolean") out.defaultE2eDms = parsed.defaultE2eDms;
+        if (parsed.defaultE2eMode === "self" || parsed.defaultE2eMode === "sealed") {
+          out.defaultE2eMode = parsed.defaultE2eMode;
         }
-        if (typeof parsed.showTabUnreadCount === "boolean") state.settings.showTabUnreadCount = parsed.showTabUnreadCount;
-        if (typeof parsed.enterToSend === "boolean") state.settings.enterToSend = parsed.enterToSend;
-        if (typeof parsed.hour24 === "boolean") state.settings.hour24 = parsed.hour24;
-        if (typeof parsed.jumboEmoji === "boolean") state.settings.jumboEmoji = parsed.jumboEmoji;
+      }
+      return out;
+    }
+
+    function recomputeEffectiveSettings() {
+      const acct = { ...DEFAULT_SETTINGS, ...(state.accountPrefs || {}) };
+      const local = sanitizePrefsObject(state.localOverrides, { localOnly: true });
+      state.localOverrides = local;
+      state.settings = { ...acct, ...local };
+    }
+
+    function loadSettings(serverPrefs = null) {
+      if (serverPrefs && typeof serverPrefs === "object") {
+        state.accountPrefs = { ...DEFAULT_SETTINGS, ...sanitizePrefsObject(serverPrefs) };
+      } else if (!state.accountPrefs) {
+        state.accountPrefs = { ...DEFAULT_SETTINGS };
+      }
+      state.localOverrides = {};
+      try {
+        const raw = localStorage.getItem(localOverridesStorageKey());
+        if (raw) {
+          state.localOverrides = sanitizePrefsObject(JSON.parse(raw), { localOnly: true });
+        }
+      } catch {}
+      recomputeEffectiveSettings();
+    }
+
+    function saveLocalOverrides() {
+      try {
+        const keys = Object.keys(state.localOverrides || {});
+        if (keys.length === 0) {
+          localStorage.removeItem(localOverridesStorageKey());
+        } else {
+          localStorage.setItem(localOverridesStorageKey(), JSON.stringify(state.localOverrides));
+        }
       } catch {}
     }
 
-    function saveSettings() {
+    function applyPreferenceSideEffects(changedKey = null) {
+      if (!changedKey || changedKey === "showReadElsewhere" || changedKey === "showTabUnreadCount") {
+        updateDocumentTitle();
+        renderSidebar();
+      }
+      if (!changedKey || changedKey === "hour24" || changedKey === "jumboEmoji") {
+        renderMessages();
+      }
+      if (!changedKey || changedKey === "defaultE2eDms" || changedKey === "defaultE2eMode") {
+        if (state.mode === "dm") {
+          const enforced = Boolean(state.e2ePolicy?.require_e2e_dms);
+          state.dmPrivacy.e2e = enforced || Boolean(state.settings.defaultE2eDms);
+          if (!state.dmPrivacy.burn_after_read) {
+            state.dmPrivacy.encrypt_to_self = state.settings.defaultE2eMode !== "sealed";
+          }
+          renderDmPrivacyBar();
+        }
+      }
+    }
+
+    let refreshSettingsModalUi = () => {};
+
+    async function updatePreference(key, value) {
+      const isLocalScope = state.settingsScope === "local" && LOCAL_OVERRIDABLE_PREFS.has(key);
+      if (isLocalScope) {
+        state.localOverrides[key] = value;
+        saveLocalOverrides();
+        recomputeEffectiveSettings();
+        applyPreferenceSideEffects(key);
+        refreshSettingsModalUi();
+        return;
+      }
+      state.accountPrefs = { ...DEFAULT_SETTINGS, ...(state.accountPrefs || {}), [key]: value };
+      recomputeEffectiveSettings();
+      applyPreferenceSideEffects(key);
+      refreshSettingsModalUi();
       try {
-        localStorage.setItem(settingsStorageKey(), JSON.stringify(state.settings));
-      } catch {}
+        const res = await api("/api/prefs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ [key]: value }),
+        });
+        if (res?.prefs) {
+          state.accountPrefs = { ...DEFAULT_SETTINGS, ...sanitizePrefsObject(res.prefs) };
+          recomputeEffectiveSettings();
+          refreshSettingsModalUi();
+        }
+      } catch (err) {
+        showToast("Failed to save account setting: " + err.message);
+      }
+    }
+
+    function clearLocalOverride(key) {
+      if (!Object.prototype.hasOwnProperty.call(state.localOverrides, key)) return;
+      delete state.localOverrides[key];
+      saveLocalOverrides();
+      recomputeEffectiveSettings();
+      applyPreferenceSideEffects(key);
+      refreshSettingsModalUi();
+    }
+
+    function clearAllLocalOverrides() {
+      state.localOverrides = {};
+      saveLocalOverrides();
+      recomputeEffectiveSettings();
+      applyPreferenceSideEffects(null);
+      refreshSettingsModalUi();
     }
 
     const MSG_ID_EPOCH_RE = /^(\d+)-(.*)$/;
@@ -2245,6 +2446,7 @@
       anchor: "⚓", compass: "🧭", owl: "🦉", eagle: "🦅", feather: "🪶",
       sailboat: "⛵", boat: "⛵", ferry: "⛴️", speedboat: "🚤", canoe: "🛶", ocean: "🌊", waves: "🌊", water_wave: "🌊", ocean_wave: "🌊", pirate: "🏴‍☠️", pirate_flag: "🏴‍☠️", black_flag: "🏴", white_flag: "🏳️", checkered_flag: "🏁", red_flag: "🚩", helm: "☸️",
       hug: "🤗", hugging: "🤗",
+      four_leaf_clover: "🍀", clover: "🍀", lucky: "🍀", good_luck: "🍀", shamrock: "☘️",
     };
 
     function compactShortcodeKey(code) {
@@ -4962,15 +5164,17 @@
     }
 
     function resetDmPrivacy() {
-      state.dmPrivacy.e2e = false;
-      state.dmPrivacy.encrypt_to_self = true;
+      const enforced = Boolean(state.e2ePolicy?.require_e2e_dms);
+      const defaultSelf = state.settings?.defaultE2eMode !== "sealed";
+      state.dmPrivacy.e2e = enforced || Boolean(state.settings?.defaultE2eDms);
+      state.dmPrivacy.encrypt_to_self = defaultSelf;
       state.dmPrivacy.ephemeral = false;
       state.dmPrivacy.ephemeralUser = false;
       state.dmPrivacy.burn_after_read = false;
       state.dmPrivacy.ttl_seconds = 900;
       const e2eSel = $("dmE2eModeSelect");
       if (e2eSel) {
-        e2eSel.value = "self";
+        e2eSel.value = defaultSelf ? "self" : "sealed";
         e2eSel.disabled = false;
       }
       const ttlSel = $("dmTtlSelect");
@@ -4990,6 +5194,8 @@
       }
       bar.classList.add("show");
       const p = state.dmPrivacy;
+      const enforcedE2e = Boolean(state.e2ePolicy?.require_e2e_dms);
+      if (enforcedE2e) p.e2e = true;
       const e2eBtn = $("toggleE2eBtn");
       const e2eSel = $("dmE2eModeSelect");
       const ephBtn = $("toggleEphemeralBtn");
@@ -5000,6 +5206,11 @@
       if (e2eBtn) {
         e2eBtn.classList.toggle("active", p.e2e);
         e2eBtn.setAttribute("aria-pressed", String(p.e2e));
+        e2eBtn.disabled = enforcedE2e;
+        e2eBtn.textContent = enforcedE2e ? "🔒 E2E (required)" : "🔒 E2E";
+        e2eBtn.title = enforcedE2e
+          ? "E2E encryption is enforced for all DMs by server policy (require_e2e_dms)"
+          : "Encrypt DM & direct file attachments end-to-end (X25519 + AES-256-GCM)";
       }
       if (e2eSel) {
         e2eSel.style.display = p.e2e ? "inline-block" : "none";
@@ -5550,14 +5761,25 @@
             <button class="mini-btn custom-rxn" data-id="${esc(m.id)}" title="React with any emoji">+</button>
           </span>`;
 
+        const canMentionSender = Boolean(m.sender && m.sender !== myId && m.sender !== "system" && m.sender !== "archiver");
+        const senderHandle =
+          m.sender === "human"
+            ? displayName.toLowerCase().replace(/[^a-z0-9._-]/g, "") || "human"
+            : String(m.sender || "");
+        const senderMentionAttrs =
+          canMentionSender && senderHandle
+            ? ` data-mention="@${esc(senderHandle)}" title="Click to mention @${esc(senderHandle)}"`
+            : "";
+        const mentionCls = canMentionSender && senderHandle ? " mentionable" : "";
+
         if (meMatch) {
           el.className = "msg action-msg";
           el.innerHTML = `
-            <div class="avatar" style="background:${col}">${esc(initial)}</div>
+            <div class="avatar${mentionCls}"${senderMentionAttrs} style="background:${col}">${esc(initial)}</div>
             <div>
               ${replyBanner}
               <div class="action-line">
-                <span class="action-text"><span style="color:${col};font-weight:700;font-style:normal;">* ${esc(displayName)}</span> ${renderMarkdown(meMatch[1])}</span>
+                <span class="action-text"><span class="action-sender${mentionCls}"${senderMentionAttrs} style="color:${col};font-weight:700;font-style:normal;">* ${esc(displayName)}</span> ${renderMarkdown(meMatch[1])}</span>
                 ${secBadges}
                 <span class="ts">${fmtTime(m.ts)}</span>
                 ${toolsHtml}
@@ -5572,10 +5794,10 @@
             : renderMarkdown(m.content || "", { jumboEmoji: Boolean(state.settings.jumboEmoji) });
 
           el.innerHTML = `
-            <div class="avatar" style="background:${col}">${esc(initial)}</div>
+            <div class="avatar${mentionCls}"${senderMentionAttrs} style="background:${col}">${esc(initial)}</div>
             <div>
               <div class="msg-head">
-                <span class="sender-name" style="color:${col}">${esc(displayName)}</span>
+                <span class="sender-name${mentionCls}"${senderMentionAttrs} style="color:${col}">${esc(displayName)}</span>
                 ${m.model ? `<span class="model-tag">${esc(m.model)}</span>` : ""}
                 ${secBadges}
                 <span class="ts">${fmtTime(m.ts)}</span>
@@ -6693,6 +6915,33 @@
       es.addEventListener("read_state", (e) => {
         applyReadStateEvent(JSON.parse(e.data));
       });
+      es.addEventListener("prefs", (e) => {
+        const data = JSON.parse(e.data);
+        if (data?.prefs && typeof data.prefs === "object") {
+          const prev = { ...state.settings };
+          state.accountPrefs = { ...DEFAULT_SETTINGS, ...sanitizePrefsObject(data.prefs) };
+          recomputeEffectiveSettings();
+          if (
+            prev.showReadElsewhere !== state.settings.showReadElsewhere ||
+            prev.showTabUnreadCount !== state.settings.showTabUnreadCount
+          ) {
+            updateDocumentTitle();
+            renderSidebar();
+          }
+          if (prev.hour24 !== state.settings.hour24 || prev.jumboEmoji !== state.settings.jumboEmoji) {
+            renderMessages();
+          }
+          if (
+            prev.defaultE2eDms !== state.settings.defaultE2eDms ||
+            prev.defaultE2eMode !== state.settings.defaultE2eMode
+          ) {
+            applyPreferenceSideEffects("defaultE2eDms");
+          }
+          if ($("settingsModal")?.classList.contains("open")) {
+            refreshSettingsModalUi();
+          }
+        }
+      });
       es.addEventListener("message", (e) => {
         const msg = JSON.parse(e.data);
         appendRoomMessage(msg.room, msg);
@@ -6896,6 +7145,9 @@
       for (const [id, info] of Object.entries(snap.e2e_peers || {})) {
         state.e2ePeers.set(id, info);
       }
+      state.e2ePolicy = {
+        require_e2e_dms: Boolean(snap.e2e_policy?.require_e2e_dms || snap.whoami?.e2e?.require_e2e_dms),
+      };
       $("tlsBadge").textContent = snap.whoami?.tls?.encrypted ? "MQTTS · TLS" : "MQTT";
       const savedNick = (() => { try { return localStorage.getItem(nickStorageKey()); } catch { return null; } })();
       if (savedNick && savedNick !== snap.whoami?.agent?.displayName) {
@@ -6907,7 +7159,7 @@
       $("brokerInfo").textContent = `${myName}${myName.toLowerCase() !== myId ? " (@" + myId + ")" : ""} @ ${snap.whoami?.broker_url || ""}`;
       renderGlobalHelmLabel();
 
-      loadSettings();
+      loadSettings(snap.prefs || null);
       loadPersistedTextDrafts();
       loadPersistedGroupDms();
       if (snap.read_state) {
@@ -7002,14 +7254,93 @@
       if (markAllBtn) markAllBtn.onclick = markCurrentDisplayRead;
 
       function syncSettingsModalInputs() {
-        const s = state.settings;
-        if ($("prefShowReadElsewhere")) $("prefShowReadElsewhere").checked = Boolean(s.showReadElsewhere);
-        if ($("prefAutoReadIdleSec")) $("prefAutoReadIdleSec").value = String(s.autoReadIdleSec);
-        if ($("prefShowTabUnread")) $("prefShowTabUnread").checked = Boolean(s.showTabUnreadCount);
-        if ($("prefEnterToSend")) $("prefEnterToSend").checked = Boolean(s.enterToSend);
-        if ($("prefHour24")) $("prefHour24").value = s.hour24 ? "24" : "12";
-        if ($("prefJumboEmoji")) $("prefJumboEmoji").checked = Boolean(s.jumboEmoji);
+        const isLocal = state.settingsScope === "local";
+        const acct = { ...DEFAULT_SETTINGS, ...(state.accountPrefs || {}) };
+        const view = isLocal ? state.settings : acct;
+        const enforcedE2e = Boolean(state.e2ePolicy?.require_e2e_dms);
+        const overrideCount = Object.keys(state.localOverrides || {}).length;
+
+        $("settingsScopeAccountBtn")?.classList.toggle("active", !isLocal);
+        $("settingsScopeAccountBtn")?.setAttribute("aria-selected", String(!isLocal));
+        $("settingsScopeLocalBtn")?.classList.toggle("active", isLocal);
+        $("settingsScopeLocalBtn")?.setAttribute("aria-selected", String(isLocal));
+
+        const countEl = $("settingsLocalCount");
+        if (countEl) {
+          countEl.textContent = String(overrideCount);
+          countEl.style.display = overrideCount > 0 ? "" : "none";
+        }
+        const hintEl = $("settingsScopeHint");
+        if (hintEl) {
+          hintEl.textContent = isLocal
+            ? "Overrides apply only to this browser (stored in localStorage)."
+            : "Changes sync live to all of your connected browsers.";
+        }
+
+        if ($("prefShowReadElsewhere")) $("prefShowReadElsewhere").checked = Boolean(view.showReadElsewhere);
+        if ($("prefAutoReadIdleSec")) $("prefAutoReadIdleSec").value = String(view.autoReadIdleSec);
+        if ($("prefShowTabUnread")) $("prefShowTabUnread").checked = Boolean(view.showTabUnreadCount);
+        if ($("prefEnterToSend")) $("prefEnterToSend").checked = Boolean(view.enterToSend);
+        if ($("prefHour24")) $("prefHour24").value = view.hour24 ? "24" : "12";
+        if ($("prefJumboEmoji")) $("prefJumboEmoji").checked = Boolean(view.jumboEmoji);
+
+        if ($("prefDefaultE2eDms")) {
+          $("prefDefaultE2eDms").checked = enforcedE2e || Boolean(acct.defaultE2eDms);
+          $("prefDefaultE2eDms").disabled = enforcedE2e || isLocal;
+        }
+        if ($("prefDefaultE2eMode")) {
+          $("prefDefaultE2eMode").value = acct.defaultE2eMode === "sealed" ? "sealed" : "self";
+          $("prefDefaultE2eMode").disabled = isLocal;
+        }
+        $("rowDefaultE2eDms")?.classList.toggle("locked", isLocal && !enforcedE2e);
+        $("rowDefaultE2eMode")?.classList.toggle("locked", isLocal);
+        const e2eTag = $("e2eScopeTag");
+        if (e2eTag) {
+          if (enforcedE2e) {
+            e2eTag.innerHTML = "Server enforced";
+          } else if (isLocal) {
+            e2eTag.innerHTML = `Account-wide only · <button type="button" id="jumpE2eAccountBtn">Edit</button>`;
+            $("jumpE2eAccountBtn")?.addEventListener("click", () => {
+              state.settingsScope = "account";
+              syncSettingsModalInputs();
+            });
+          } else {
+            e2eTag.textContent = "Account-wide";
+          }
+        }
+        if ($("prefDefaultE2eDmsDesc")) {
+          $("prefDefaultE2eDmsDesc").textContent = enforcedE2e
+            ? "Enforced for all DMs by server config (require_e2e_dms)."
+            : isLocal
+              ? "E2E defaults always apply across all browsers so you never accidentally send plaintext on another screen."
+              : "Automatically enable X25519 + AES-256-GCM end-to-end encryption when opening 1:1 or Group DMs.";
+        }
+
+        document.querySelectorAll("[data-override-badge]").forEach((slot) => {
+          const key = slot.getAttribute("data-override-badge");
+          const hasOverride = Object.prototype.hasOwnProperty.call(state.localOverrides || {}, key);
+          if (hasOverride) {
+            const label = isLocal ? "Custom here" : "Overridden here";
+            slot.innerHTML = `<span class="settings-override-tag">${label} · <button type="button" data-reset-override="${esc(key)}">Reset</button></span>`;
+          } else {
+            slot.innerHTML = "";
+          }
+        });
+        document.querySelectorAll("[data-reset-override]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            clearLocalOverride(btn.getAttribute("data-reset-override"));
+          });
+        });
+
+        const resetOverridesBtn = $("settingsResetLocalOverridesBtn");
+        if (resetOverridesBtn) {
+          resetOverridesBtn.style.display = overrideCount > 0 ? "" : "none";
+          resetOverridesBtn.textContent = `Reset browser overrides (${overrideCount})`;
+        }
       }
+      refreshSettingsModalUi = syncSettingsModalInputs;
       function openSettingsModal() {
         syncSettingsModalInputs();
         $("settingsModal")?.classList.add("open");
@@ -7023,33 +7354,42 @@
       $("settingsModal")?.addEventListener("click", (e) => {
         if (e.target === $("settingsModal")) closeSettingsModal();
       });
+      $("settingsScopeAccountBtn")?.addEventListener("click", () => {
+        state.settingsScope = "account";
+        syncSettingsModalInputs();
+      });
+      $("settingsScopeLocalBtn")?.addEventListener("click", () => {
+        state.settingsScope = "local";
+        syncSettingsModalInputs();
+      });
       $("prefShowReadElsewhere")?.addEventListener("change", (e) => {
-        state.settings.showReadElsewhere = Boolean(e.target.checked);
-        saveSettings();
-        renderSidebar();
+        updatePreference("showReadElsewhere", Boolean(e.target.checked));
       });
       $("prefAutoReadIdleSec")?.addEventListener("change", (e) => {
-        state.settings.autoReadIdleSec = Number(e.target.value);
-        saveSettings();
+        updatePreference("autoReadIdleSec", Number(e.target.value));
       });
       $("prefShowTabUnread")?.addEventListener("change", (e) => {
-        state.settings.showTabUnreadCount = Boolean(e.target.checked);
-        saveSettings();
-        updateDocumentTitle();
+        updatePreference("showTabUnreadCount", Boolean(e.target.checked));
       });
       $("prefEnterToSend")?.addEventListener("change", (e) => {
-        state.settings.enterToSend = Boolean(e.target.checked);
-        saveSettings();
+        updatePreference("enterToSend", Boolean(e.target.checked));
       });
       $("prefHour24")?.addEventListener("change", (e) => {
-        state.settings.hour24 = e.target.value === "24";
-        saveSettings();
-        renderMessages();
+        updatePreference("hour24", e.target.value === "24");
       });
       $("prefJumboEmoji")?.addEventListener("change", (e) => {
-        state.settings.jumboEmoji = Boolean(e.target.checked);
-        saveSettings();
-        renderMessages();
+        updatePreference("jumboEmoji", Boolean(e.target.checked));
+      });
+      $("prefDefaultE2eDms")?.addEventListener("change", (e) => {
+        if (state.e2ePolicy?.require_e2e_dms) return;
+        updatePreference("defaultE2eDms", Boolean(e.target.checked));
+      });
+      $("prefDefaultE2eMode")?.addEventListener("change", (e) => {
+        updatePreference("defaultE2eMode", e.target.value === "sealed" ? "sealed" : "self");
+      });
+      $("settingsResetLocalOverridesBtn")?.addEventListener("click", () => {
+        clearAllLocalOverrides();
+        showToast("This browser now inherits all account defaults");
       });
       $("settingsResetLayoutBtn")?.addEventListener("click", () => {
         applySidebarWidth(SIDEBAR_DEFAULT_W, { persist: true });
@@ -7084,7 +7424,7 @@
             return;
           }
         }
-        const mentionEl = e.target?.closest?.(".mention[data-mention]");
+        const mentionEl = e.target?.closest?.("[data-mention]");
         if (mentionEl) {
           const sel = window.getSelection?.();
           if (!sel || sel.isCollapsed) {
@@ -7231,6 +7571,7 @@
     // UI Bindings
     $("sendBtn").onclick = sendCurrentMessage;
     $("toggleE2eBtn").onclick = () => {
+      if (state.e2ePolicy?.require_e2e_dms) return;
       state.dmPrivacy.e2e = !state.dmPrivacy.e2e;
       renderDmPrivacyBar();
       $("msgInput")?.focus();

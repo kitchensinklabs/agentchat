@@ -1894,6 +1894,7 @@ export class AgentChatNode extends EventEmitter {
         fingerprint: this.e2e?.fingerprint || null,
         external: Boolean(this.e2e?.external),
         can_decrypt_locally: Boolean(this.e2e?.privateKey),
+        require_e2e_dms: Boolean(this.config?.requireE2eDms),
       },
       swarm: this.swarm
         ? {
@@ -2362,7 +2363,7 @@ export class AgentChatNode extends EventEmitter {
     const target = sanitizeSegment(targetInput, "target");
     const text = String(content ?? "").trim();
     const attList = Array.isArray(attachments) ? attachments : [];
-    const useE2E = Boolean(e2e || encrypted_envelope);
+    const useE2E = Boolean(this.config?.requireE2eDms || e2e || encrypted_envelope);
 
     if (!encrypted_envelope && !text && attList.length === 0) {
       throw new Error("DM content or attachments cannot both be empty.");
@@ -2506,7 +2507,7 @@ export class AgentChatNode extends EventEmitter {
         count: 1,
         ephemeral: Boolean(ephemeral),
         burn_after_read: Boolean(burn_after_read),
-        e2e: Boolean(e2e),
+        e2e: Boolean(res.e2e),
         dm: res.dm,
         dms: [res.dm],
       };
@@ -2514,7 +2515,7 @@ export class AgentChatNode extends EventEmitter {
 
     const text = String(content ?? "").trim();
     const attList = Array.isArray(attachments) ? attachments : [];
-    const useE2E = Boolean(e2e);
+    const useE2E = Boolean(this.config?.requireE2eDms || e2e);
     if (!text && attList.length === 0) {
       throw new Error("DM content or attachments cannot both be empty.");
     }
@@ -2529,10 +2530,10 @@ export class AgentChatNode extends EventEmitter {
     const msgId = generateMessageId();
     const ts = new Date().toISOString();
 
-    const deliveries = [];
-    for (const target of targets) {
-      let envelope = null;
-      if (useE2E) {
+    // Validate & encrypt all recipient envelopes before publishing so a missing key fails atomically
+    const envelopesByTarget = new Map();
+    if (useE2E) {
+      for (const target of targets) {
         const pubkey =
           (recipient_pubkeys && recipient_pubkeys[target]) ||
           recipient_pubkey ||
@@ -2542,11 +2543,19 @@ export class AgentChatNode extends EventEmitter {
             `No E2E X25519 public key found for "${target}". Ask "${target}" to connect/publish its key or pass recipient_pubkeys.`
           );
         }
-        envelope = encryptE2EPayload(
-          { content: text, attachments: attList },
-          { recipientPublicKey: pubkey, sender: this.agent.id, target }
+        envelopesByTarget.set(
+          target,
+          encryptE2EPayload(
+            { content: text, attachments: attList },
+            { recipientPublicKey: pubkey, sender: this.agent.id, target }
+          )
         );
       }
+    }
+
+    const deliveries = [];
+    for (const target of targets) {
+      const envelope = useE2E ? envelopesByTarget.get(target) : null;
       const dm = {
         id: msgId,
         dm: true,

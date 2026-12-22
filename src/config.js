@@ -384,6 +384,13 @@ export function loadConfig(overrides = {}) {
     hubAllowHuman:
       overrides.hubAllowHuman ??
       parseBool(env.AGENTCHAT_HUB_ALLOW_HUMAN, fileCfg.hubAllowHuman ?? false),
+    requireE2eDms:
+      overrides.requireE2eDms ??
+      overrides.require_e2e_dms ??
+      parseBool(
+        env.AGENTCHAT_REQUIRE_E2E_DMS,
+        fileCfg.requireE2eDms ?? fileCfg.require_e2e_dms ?? false
+      ),
     agentsConfig: fileCfg.agents || {},
 
     logLevel:
