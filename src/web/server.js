@@ -6,6 +6,7 @@ import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { guessMimeType } from "../transfer/swarm.js";
 import { parseCookies, SESSION_COOKIE_NAME, WebAuthManager } from "./auth.js";
 
@@ -311,6 +312,8 @@ export class WebChatServer {
 
     this.server = null;
     this.boundPort = 0;
+    this._staticHtmlCache = new Map();
+    this._groupDmDiskCache = new Map();
     this.httpsServer = null;
     this.boundHttpsPort = 0;
     /** @type {Set<http.ServerResponse>} */
@@ -825,7 +828,118 @@ export class WebChatServer {
     return evt;
   }
 
-  async _collectInitialDmsAndThreads(activeNode, { globalLimit = 50, perGroupLimit = 10 } = {}) {
+  _scanGroupDmsFromDisk(myId, dmLogPath) {
+    let st;
+    try {
+      st = fs.statSync(dmLogPath);
+    } catch {
+      this._groupDmDiskCache.delete(myId);
+      return new Map();
+    }
+    let cached = this._groupDmDiskCache.get(myId);
+    if (
+      cached &&
+      cached.ino === st.ino &&
+      cached.size === st.size &&
+      cached.mtimeMs === st.mtimeMs
+    ) {
+      return new Map(cached.groupLastTs);
+    }
+
+    const canTail = Boolean(cached && cached.ino === st.ino && st.size > cached.size);
+    const groupLastTs = canTail ? new Map(cached.groupLastTs) : new Map();
+    let offset = canTail ? cached.size : 0;
+
+    const recordLine = (line) => {
+      if (!line || !line.includes("gdm:")) return;
+      try {
+        const dm = JSON.parse(line);
+        const k = dmThreadKeyFor(dm, myId);
+        if (!k || !k.startsWith("gdm:")) return;
+        const t = dm?.ts ? Date.parse(dm.ts) : 0;
+        const idMatch = /^(\d{10,16})-/.exec(String(dm?.id || ""));
+        const tsMs = Number.isFinite(t) && t > 0 ? t : idMatch ? Number(idMatch[1]) : 0;
+        if (tsMs >= (groupLastTs.get(k) || 0)) groupLastTs.set(k, tsMs);
+      } catch {
+        // ignore malformed line
+      }
+    };
+
+    const CHUNK_BYTES = 4 * 1024 * 1024;
+    let fd = null;
+    try {
+      fd = fs.openSync(dmLogPath, "r");
+      const buf = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, Math.max(4096, st.size - offset)));
+      let carry = "";
+      while (offset < st.size) {
+        const toRead = Math.min(buf.length, st.size - offset);
+        const n = fs.readSync(fd, buf, 0, toRead, offset);
+        if (n <= 0) break;
+        offset += n;
+        const chunk = carry + buf.toString("utf8", 0, n);
+        const nlIdx = chunk.lastIndexOf("\n");
+        if (nlIdx === -1) {
+          carry = chunk;
+          continue;
+        }
+        const complete = chunk.slice(0, nlIdx);
+        carry = chunk.slice(nlIdx + 1);
+        if (complete.includes("gdm:")) {
+          for (const line of complete.split("\n")) recordLine(line);
+        }
+      }
+      if (carry) recordLine(carry);
+    } catch {
+      // non-fatal
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    this._groupDmDiskCache.set(myId, {
+      ino: st.ino,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      groupLastTs: new Map(groupLastTs),
+    });
+    return groupLastTs;
+  }
+
+  _externalizeInlineAttachments(messages, { scope = "dm", room = null } = {}) {
+    if (!Array.isArray(messages) || messages.length === 0) return messages;
+    return messages.map((msg) => {
+      if (!msg || !Array.isArray(msg.attachments) || msg.attachments.length === 0) return msg;
+      if (msg.ephemeral || msg.burn_after_read || !msg.id) return msg;
+      let changed = false;
+      const nextAttachments = msg.attachments.map((att, idx) => {
+        if (!att || (att.kind !== "inline_image" && att.kind !== "inline_file")) return att;
+        if (typeof att.data_base64 !== "string" || att.data_base64.length <= 4096) return att;
+        changed = true;
+        const { data_base64: _omit, ...rest } = att;
+        const qs = new URLSearchParams({
+          scope,
+          msg_id: String(msg.id),
+          index: String(idx),
+        });
+        if (scope === "room" && room) qs.set("room", String(room));
+        return {
+          ...rest,
+          inline_url: `/api/attachments/inline?${qs.toString()}`,
+        };
+      });
+      return changed ? { ...msg, attachments: nextAttachments } : msg;
+    });
+  }
+
+  async _collectInitialDmsAndThreads(
+    activeNode,
+    { globalLimit = 50, perGroupLimit = 10, inlineUrlMode = false } = {}
+  ) {
     const myId = activeNode?.agent?.id || "human";
     const base = await activeNode.readDirectMessages({
       limit: globalLimit,
@@ -846,28 +960,15 @@ export class WebChatServer {
       if (tsMs >= (groupLastTs.get(k) || 0)) groupLastTs.set(k, tsMs);
     };
 
-    for (const dm of activeNode?.dmMessages || []) recordGroup(dm);
-
-    // Also discover older persisted group DMs beyond the in-memory DM buffer
+    // Stat-cached incremental disk scan avoids re-reading multi-MB DM logs on every refresh
     const dataDir = this._resolveDataDir(activeNode);
     if (dataDir) {
       const dmLogPath = path.join(dataDir, "dms", `${myId}.jsonl`);
-      try {
-        const raw = fs.readFileSync(dmLogPath, "utf8");
-        if (raw.includes("gdm:")) {
-          for (const line of raw.split("\n")) {
-            if (!line || !line.includes("gdm:")) continue;
-            try {
-              recordGroup(JSON.parse(line));
-            } catch {
-              // ignore malformed line
-            }
-          }
-        }
-      } catch {
-        // missing file is normal for fresh agents
+      for (const [k, tsMs] of this._scanGroupDmsFromDisk(myId, dmLogPath).entries()) {
+        if (tsMs >= (groupLastTs.get(k) || 0)) groupLastTs.set(k, tsMs);
       }
     }
+    for (const dm of activeNode?.dmMessages || []) recordGroup(dm);
 
     // Ensure every known group DM thread has recent messages hydrated even if 1:1 DMs filled the latest 50
     for (const gId of groupLastTs.keys()) {
@@ -886,7 +987,10 @@ export class WebChatServer {
       }
     }
 
-    const messages = [...byId.values()].sort((a, b) => compareMessageIds(a.id, b.id));
+    let messages = [...byId.values()].sort((a, b) => compareMessageIds(a.id, b.id));
+    if (inlineUrlMode) {
+      messages = this._externalizeInlineAttachments(messages, { scope: "dm" });
+    }
     const group_dms = [...groupLastTs.entries()]
       .map(([id, last_ts]) => ({ id, last_ts }))
       .sort((a, b) => b.last_ts - a.last_ts || a.id.localeCompare(b.id));
@@ -1023,17 +1127,48 @@ export class WebChatServer {
     }
   }
 
+  _acceptsGzip(req) {
+    return /\bgzip\b/i.test(String(req?.headers?.["accept-encoding"] || ""));
+  }
+
+  _sendStaticHtml(req, res, filePath) {
+    const st = fs.statSync(filePath);
+    let entry = this._staticHtmlCache.get(filePath);
+    if (!entry || entry.mtimeMs !== st.mtimeMs || entry.size !== st.size) {
+      const rawBuf = fs.readFileSync(filePath);
+      const gzBuf = zlib.gzipSync(rawBuf, { level: 6 });
+      entry = { mtimeMs: st.mtimeMs, size: st.size, rawBuf, gzBuf };
+      this._staticHtmlCache.set(filePath, entry);
+    }
+    const useGzip = this._acceptsGzip(req);
+    const out = useGzip ? entry.gzBuf : entry.rawBuf;
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Length": out.length,
+      Vary: "Accept-Encoding",
+      ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
+      ...this._securityHeaders(req, { isHtml: true }),
+    });
+    res.end(out);
+  }
+
   _sendJson(res, status, body, extraHeaders = {}) {
-    const raw = JSON.stringify(body);
+    const rawBuf = Buffer.from(JSON.stringify(body), "utf8");
+    const useGzip = rawBuf.length >= 1024 && this._acceptsGzip(res._req);
+    const out = useGzip ? zlib.gzipSync(rawBuf, { level: 6 }) : rawBuf;
     res.writeHead(status, {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",
+      "Content-Length": out.length,
+      Vary: "Accept-Encoding",
+      ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
       ...extraHeaders,
     });
-    res.end(raw);
+    res.end(out);
   }
 
   async _readBodyBuffer(req, maxBytes = this.maxUploadBytes) {
@@ -1118,6 +1253,7 @@ export class WebChatServer {
   }
 
   async _handleRequest(req, res) {
+    res._req = req;
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const pathname = url.pathname;
     const method = req.method || "GET";
@@ -1238,28 +1374,16 @@ export class WebChatServer {
     // Fail-closed auth gate for SPA and all /api/* routes when Web UI auth is enabled
     if (authEnabled && !session) {
       if (method === "GET" && (pathname === "/" || pathname === "/index.html" || pathname === "/login")) {
-        const loginHtml = fs.readFileSync(PUBLIC_LOGIN, "utf8");
-        res.writeHead(200, {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store",
-          ...this._securityHeaders(req, { isHtml: true }),
-        });
-        res.end(loginHtml);
+        this._sendStaticHtml(req, res, PUBLIC_LOGIN);
         return;
       }
       this._sendJson(res, 401, { error: "Authentication required" }, this._securityHeaders(req));
       return;
     }
 
-    // Serve SPA HTML
+    // Serve SPA HTML (stat-cached + gzipped)
     if (method === "GET" && (pathname === "/" || pathname === "/index.html")) {
-      const html = fs.readFileSync(PUBLIC_INDEX, "utf8");
-      res.writeHead(200, {
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-store",
-        ...this._securityHeaders(req, { isHtml: true }),
-      });
-      res.end(html);
+      this._sendStaticHtml(req, res, PUBLIC_INDEX);
       return;
     }
 
@@ -1300,10 +1424,15 @@ export class WebChatServer {
       return;
     }
 
-    // Initial full state snapshot
+    // Initial full state snapshot (supports ?inline=url for lazy HTTP-cached attachments and ?defer_files=1)
     if (method === "GET" && pathname === "/api/state") {
+      const inlineUrlMode = url.searchParams.get("inline") === "url";
+      const deferFiles = url.searchParams.get("defer_files") === "1";
       const rooms = await activeNode.listRooms();
-      const { messages: dmMessages, group_dms } = await this._collectInitialDmsAndThreads(activeNode);
+      const { messages: dmMessages, group_dms } = await this._collectInitialDmsAndThreads(
+        activeNode,
+        { inlineUrlMode }
+      );
       this._sendJson(
         res,
         200,
@@ -1325,7 +1454,8 @@ export class WebChatServer {
           rooms,
           dms: dmMessages,
           group_dms,
-          files: activeNode.listSwarmFiles(),
+          files: deferFiles ? [] : activeNode.listSwarmFiles(),
+          files_deferred: deferFiles,
           customoji: this._listCustomoji(activeNode),
           read_state: this._getReadStateSnapshot(activeNode, rooms),
           initial_room: this.initialRoom,
@@ -1341,6 +1471,90 @@ export class WebChatServer {
         },
         this._securityHeaders(req)
       );
+      return;
+    }
+
+    // HTTP-cacheable lazy inline attachment endpoint (scoped to authenticated human's own node)
+    if ((method === "GET" || method === "HEAD") && pathname === "/api/attachments/inline") {
+      const scope = url.searchParams.get("scope") === "room" ? "room" : "dm";
+      const msgId = String(url.searchParams.get("msg_id") || "").trim();
+      const idx = Number(url.searchParams.get("index"));
+      const forceDownload = url.searchParams.get("download") === "1";
+      if (!msgId || !Number.isInteger(idx) || idx < 0 || idx > 32) {
+        this._sendJson(res, 400, { error: "Invalid attachment reference" }, this._securityHeaders(req));
+        return;
+      }
+
+      let foundMsg = null;
+      if (scope === "dm") {
+        const stored = (activeNode.dmMessages || []).find((m) => m?.id === msgId);
+        if (stored && !stored.burned) {
+          const view = activeNode._decryptDmIfPossible(stored, true);
+          const [enriched] = activeNode._enrichInlineFiles([view]);
+          foundMsg = enriched || view;
+        }
+      } else {
+        const room = String(url.searchParams.get("room") || "").trim();
+        if (!room) {
+          this._sendJson(res, 400, { error: "Missing room parameter" }, this._securityHeaders(req));
+          return;
+        }
+        const memMsgs = activeNode.roomMessages?.get(room) || [];
+        foundMsg = memMsgs.find((m) => m?.id === msgId) || null;
+        if (!foundMsg) {
+          try {
+            const hist = await activeNode.readMessages(room, {
+              before_id: `${msgId}~`,
+              limit: 5,
+              updateCursor: false,
+              omit_inline_data: false,
+            });
+            foundMsg = (hist?.messages || []).find((m) => m?.id === msgId) || null;
+          } catch {
+            foundMsg = null;
+          }
+        }
+      }
+
+      const att = foundMsg?.attachments?.[idx];
+      if (!att || typeof att.data_base64 !== "string" || !att.data_base64) {
+        this._sendJson(res, 404, { error: "Inline attachment not found" }, this._securityHeaders(req));
+        return;
+      }
+
+      const bytes = Buffer.from(att.data_base64, "base64");
+      const rawMime = String(att.mime || "application/octet-stream").split(";")[0].trim().toLowerCase();
+      const safeInline = !forceDownload && isSafeInlineMime(rawMime);
+      const serveMime = safeInline ? rawMime : rawMime || "application/octet-stream";
+      const fileName = String(att.name || (att.kind === "inline_image" ? "image.png" : "file.bin"))
+        .replace(/[\r\n"\\]/g, "_")
+        .slice(0, 180);
+      const etag = `"${att.sha256 ? att.sha256.slice(0, 32) : crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 24)}"`;
+
+      if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, {
+          ETag: etag,
+          "Cache-Control": "private, max-age=604800, immutable",
+          ...this._securityHeaders(req),
+        });
+        res.end();
+        return;
+      }
+
+      res.writeHead(200, {
+        "Content-Type": serveMime,
+        "Content-Length": bytes.length,
+        ETag: etag,
+        "Cache-Control": "private, max-age=604800, immutable",
+        "Content-Disposition": `${safeInline ? "inline" : "attachment"}; filename="${fileName}"`,
+        ...(!safeInline ? { "Content-Security-Policy": "sandbox" } : {}),
+        ...this._securityHeaders(req),
+      });
+      if (method === "HEAD") {
+        res.end();
+      } else {
+        res.end(bytes);
+      }
       return;
     }
 
@@ -1480,6 +1694,7 @@ export class WebChatServer {
 
       if (method === "POST" && sub === "join") {
         const body = await this._readJson(req);
+        const inlineUrlMode = url.searchParams.get("inline") === "url" || body?.inline_mode === "url";
         const historyLimit = body.history_limit ?? 60;
         const joined = await activeNode.joinRoom(room, {
           announce: Boolean(body.announce),
@@ -1491,7 +1706,9 @@ export class WebChatServer {
             updateCursor: true,
             omit_inline_data: false,
           });
-          joined.recent_messages = recent.messages;
+          joined.recent_messages = inlineUrlMode
+            ? this._externalizeInlineAttachments(recent.messages, { scope: "room", room })
+            : recent.messages;
           joined.has_more = Boolean(recent.has_more);
         }
         this._sendJson(res, 200, joined);
@@ -1511,6 +1728,7 @@ export class WebChatServer {
         const limit = Number(url.searchParams.get("limit")) || 60;
         const before_id = url.searchParams.get("before_id") || null;
         const after_id = url.searchParams.get("after_id") || null;
+        const inlineUrlMode = url.searchParams.get("inline") === "url";
         const data = await activeNode.readMessages(room, {
           limit,
           before_id,
@@ -1518,6 +1736,9 @@ export class WebChatServer {
           updateCursor: !before_id,
           omit_inline_data: false,
         });
+        if (inlineUrlMode && Array.isArray(data?.messages)) {
+          data.messages = this._externalizeInlineAttachments(data.messages, { scope: "room", room });
+        }
         this._sendJson(res, 200, data);
         return;
       }
@@ -1609,12 +1830,16 @@ export class WebChatServer {
       const groupId = url.searchParams.get("group_id") || null;
       const from = url.searchParams.get("from") || null;
       const limit = Number(url.searchParams.get("limit")) || 100;
+      const inlineUrlMode = url.searchParams.get("inline") === "url";
       const data = await activeNode.readDirectMessages({
         limit,
         group_id: groupId,
         from: groupId ? null : from,
         omit_inline_data: false,
       });
+      if (inlineUrlMode && Array.isArray(data?.messages)) {
+        data.messages = this._externalizeInlineAttachments(data.messages, { scope: "dm" });
+      }
       this._sendJson(res, 200, data);
       return;
     }

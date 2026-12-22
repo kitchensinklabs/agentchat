@@ -999,6 +999,49 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
     assert.ok(joinMsg, "Expected large inline room message in POST /api/rooms/general/join recent_messages");
     assert.equal(joinMsg.attachments[0].inline_data_omitted, undefined);
     assert.equal(Buffer.from(joinMsg.attachments[0].data_base64, "base64").length, bigRoomImg.length);
+
+    // Verify progressive-load mode (?inline=url&defer_files=1), HTTP-cached /api/attachments/inline, and gzip
+    const slimStateRes = await fetch(`${webUrl}/api/state?inline=url&defer_files=1`);
+    assert.equal(slimStateRes.status, 200);
+    const slimState = await slimStateRes.json();
+    assert.equal(slimState.files_deferred, true);
+    assert.deepEqual(slimState.files, []);
+    const slimDm = slimState.dms.find((m) => m.id === dmFileRes.posted.dm.id);
+    assert.ok(slimDm);
+    assert.equal(slimDm.attachments[0].data_base64, undefined);
+    assert.ok(String(slimDm.attachments[0].inline_url || "").startsWith("/api/attachments/inline?"));
+
+    const lazyAttRes = await fetch(`${webUrl}${slimDm.attachments[0].inline_url}`);
+    assert.equal(lazyAttRes.status, 200);
+    assert.equal(lazyAttRes.headers.get("content-type"), "image/png");
+    assert.ok(String(lazyAttRes.headers.get("cache-control") || "").includes("immutable"));
+    const attEtag = lazyAttRes.headers.get("etag");
+    assert.ok(attEtag);
+    assert.equal((await lazyAttRes.arrayBuffer()).byteLength, bigDmImg.length);
+
+    const lazy304 = await fetch(`${webUrl}${slimDm.attachments[0].inline_url}`, {
+      headers: { "If-None-Match": attEtag },
+    });
+    assert.equal(lazy304.status, 304);
+
+    const lazyDl = await fetch(`${webUrl}${slimDm.attachments[0].inline_url}&download=1`);
+    assert.equal(lazyDl.status, 200);
+    assert.ok(String(lazyDl.headers.get("content-disposition") || "").startsWith("attachment;"));
+    assert.equal(lazyDl.headers.get("content-security-policy"), "sandbox");
+
+    const slimJoin = await (
+      await fetch(`${webUrl}/api/rooms/general/join?inline=url`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ announce: false, history_limit: 20 }),
+      })
+    ).json();
+    const slimRoomMsg = (slimJoin.recent_messages || []).find((m) => m.id === postedRoom.message.id);
+    assert.ok(slimRoomMsg?.attachments?.[0]?.inline_url);
+    assert.equal(slimRoomMsg.attachments[0].data_base64, undefined);
+    const lazyRoomAtt = await fetch(`${webUrl}${slimRoomMsg.attachments[0].inline_url}`);
+    assert.equal(lazyRoomAtt.status, 200);
+    assert.equal((await lazyRoomAtt.arrayBuffer()).byteLength, bigRoomImg.length);
   });
 
   it("Web UI universal document viewer supports TXT, RTF, DOCX, CSV, JSON, Diff, Log, Code, SVG, and HTML safely", async () => {

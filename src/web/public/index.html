@@ -1187,6 +1187,43 @@
       .md-head { padding: 10px 12px; }
       .md-body { padding: 14px 14px 26px; }
     }
+
+    @keyframes skelPulse {
+      0%, 100% { opacity: 0.42; }
+      50% { opacity: 0.82; }
+    }
+    .skel-row {
+      height: 26px;
+      margin: 4px 2px;
+      border-radius: 7px;
+      background: linear-gradient(90deg, rgba(255,255,255,0.04), rgba(255,255,255,0.08), rgba(255,255,255,0.04));
+      animation: skelPulse 1.35s ease-in-out infinite;
+    }
+    .skel-msg {
+      display: flex;
+      gap: 10px;
+      padding: 10px 4px;
+      animation: skelPulse 1.35s ease-in-out infinite;
+    }
+    .skel-avatar {
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      background: rgba(255,255,255,0.08);
+      flex: 0 0 30px;
+    }
+    .skel-lines {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding-top: 2px;
+    }
+    .skel-line {
+      height: 11px;
+      border-radius: 5px;
+      background: rgba(255,255,255,0.07);
+    }
   </style>
 </head>
 <body>
@@ -1227,7 +1264,12 @@
             <button class="icon-btn" id="newRoomBtn" title="Create room">+ Room</button>
           </span>
         </div>
-        <div id="roomList"></div>
+        <div id="roomList">
+          <div class="skel-row" style="width:72%;"></div>
+          <div class="skel-row" style="width:58%;"></div>
+          <div class="skel-row" style="width:81%;"></div>
+          <div class="skel-row" style="width:64%;"></div>
+        </div>
 
         <div class="section-head" style="margin-top: 12px;">
           <button type="button" class="section-toggle" id="groupDmToggleBtn" aria-expanded="true" title="Collapse or expand Group DMs">▾ Group DMs</button>
@@ -1241,7 +1283,10 @@
         <div class="section-head" style="margin-top: 12px;">
           <span>Direct Messages</span>
         </div>
-        <div id="dmList"></div>
+        <div id="dmList">
+          <div class="skel-row" style="width:66%;"></div>
+          <div class="skel-row" style="width:54%;"></div>
+        </div>
 
         <div class="section-head" style="margin-top: 12px;">
           <span>Mesh Peers (LWT)</span>
@@ -1273,7 +1318,11 @@
 
       <div class="channel-members" id="channelMembers"></div>
 
-      <section class="messages" id="messages"></section>
+      <section class="messages" id="messages">
+        <div class="skel-msg"><div class="skel-avatar"></div><div class="skel-lines"><div class="skel-line" style="width:22%;"></div><div class="skel-line" style="width:78%;"></div><div class="skel-line" style="width:52%;"></div></div></div>
+        <div class="skel-msg"><div class="skel-avatar"></div><div class="skel-lines"><div class="skel-line" style="width:18%;"></div><div class="skel-line" style="width:64%;"></div></div></div>
+        <div class="skel-msg"><div class="skel-avatar"></div><div class="skel-lines"><div class="skel-line" style="width:26%;"></div><div class="skel-line" style="width:84%;"></div><div class="skel-line" style="width:41%;"></div></div></div>
+      </section>
       <div class="typing-bar" id="typingBar"></div>
 
       <footer class="composer-wrap">
@@ -5164,10 +5213,16 @@
     }
 
     function renderAttachmentHtml(att) {
-      if (att.kind === "inline_image" && att.data_base64) {
+      if (att.kind === "inline_image" && (att.data_base64 || att.inline_url)) {
         const mime = String(att.mime || "image/png").split(";")[0].trim().toLowerCase();
-        const safeImgUrl = safeBase64DataUrl(mime, att.data_base64, { imagesOnly: true });
-        const dlDataUrl = safeImgUrl || safeBase64DataUrl("application/octet-stream", att.data_base64);
+        const safeImgUrl = att.inline_url
+          ? SAFE_INLINE_IMAGE_MIMES.has(mime)
+            ? att.inline_url
+            : null
+          : safeBase64DataUrl(mime, att.data_base64, { imagesOnly: true });
+        const dlDataUrl = att.inline_url
+          ? `${att.inline_url}${att.inline_url.includes("?") ? "&" : "?"}download=1`
+          : safeImgUrl || safeBase64DataUrl("application/octet-stream", att.data_base64);
         const name = att.name || "pasted-image.png";
         return `
           <div class="att-card">
@@ -5185,12 +5240,17 @@
                 ${dlDataUrl ? `<a class="btn secondary" href="${esc(dlDataUrl)}" download="${esc(name)}">Save</a>` : ""}
               </div>
             </div>
-            ${safeImgUrl ? `<img class="att-preview att-clickable" src="${esc(safeImgUrl)}" alt="${esc(name)}" style="cursor:pointer;" />` : ""}
+            ${safeImgUrl ? `<img class="att-preview att-clickable" src="${esc(safeImgUrl)}" alt="${esc(name)}" loading="lazy" decoding="async" style="cursor:pointer;" />` : ""}
           </div>`;
       }
-      if (att.kind === "inline_file" && att.data_base64) {
+      if (att.kind === "inline_file" && (att.data_base64 || att.inline_url)) {
         const mime = String(att.mime || "application/octet-stream").split(";")[0].trim().toLowerCase();
-        const safeImgUrl = safeBase64DataUrl(mime, att.data_base64, { imagesOnly: true });
+        const hasInlineUrl = Boolean(att.inline_url && !att.data_base64);
+        const safeImgUrl = hasInlineUrl
+          ? SAFE_INLINE_IMAGE_MIMES.has(mime)
+            ? att.inline_url
+            : null
+          : safeBase64DataUrl(mime, att.data_base64, { imagesOnly: true });
         const name = att.name || "file.bin";
         const lowerName = String(name).toLowerCase();
         const isVideo =
@@ -5199,33 +5259,46 @@
           !safeImgUrl && !isVideo && (mime.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|flac|aac)$/.test(lowerName));
         const mediaCacheKey =
           isVideo || isAudio
-            ? `${att.sha256 || `${name}:${att.size || 0}:${String(att.data_base64).slice(0, 24)}`}`
+            ? `${att.sha256 || `${name}:${att.size || 0}:${hasInlineUrl ? att.inline_url : String(att.data_base64).slice(0, 24)}`}`
             : "";
-        const mediaEntry = isVideo || isAudio ? getInlineMediaBlob(mediaCacheKey, att.data_base64, mime) : null;
-        const dlHref = mediaEntry ? mediaEntry.dlUrl : safeBase64DataUrl("application/octet-stream", att.data_base64);
+        const mediaEntry =
+          !hasInlineUrl && (isVideo || isAudio)
+            ? getInlineMediaBlob(mediaCacheKey, att.data_base64, mime)
+            : null;
+        const mediaSrcUrl = hasInlineUrl ? att.inline_url : mediaEntry ? mediaEntry.url : "";
+        const dlHref = hasInlineUrl
+          ? `${att.inline_url}${att.inline_url.includes("?") ? "&" : "?"}download=1`
+          : mediaEntry
+            ? mediaEntry.dlUrl
+            : safeBase64DataUrl("application/octet-stream", att.data_base64);
         const docSpec = !safeImgUrl && !isVideo && !isAudio ? detectViewableAttachment(name, mime) : null;
         const docKind = docSpec ? docSpec.kind : "";
         let inlineKey = "";
-        if (docSpec) {
+        if (docSpec && !hasInlineUrl) {
           inlineKey = `inline_${inlineMdRegistry.size}_${Date.now()}`;
           inlineMdRegistry.set(inlineKey, { docKind, name, mime, size: att.size || 0, sha256: att.sha256 || "", b64: att.data_base64, dlUrl: dlHref || "" });
         }
+        const docDataAttrs = docKind
+          ? hasInlineUrl
+            ? ` data-md-url="${esc(att.inline_url)}" data-md-name="${esc(name)}" data-md-mime="${esc(mime)}" data-md-size="${esc(att.size || 0)}" data-doc-kind="${esc(docKind)}"`
+            : ` data-md-inline="${esc(inlineKey)}" data-doc-kind="${esc(docKind)}"`
+          : "";
         const openTitle = docSpec ? docSpec.title : "";
         const remuxedUrl = isVideo
           ? inlineRemuxUrlCache.get(`${mediaCacheKey}:h264`) || inlineRemuxUrlCache.get(`${mediaCacheKey}:auto`) || ""
           : "";
         const mediaPreviewHtml = safeImgUrl
-          ? `<img class="att-preview att-clickable" src="${esc(safeImgUrl)}" alt="${esc(name)}" style="cursor:pointer;" />`
-          : isVideo && mediaEntry
-            ? `<video class="att-preview" data-media-key="video-inline:${esc(mediaCacheKey)}" data-inline-media-key="${esc(mediaCacheKey)}" data-video-name="${esc(name)}" data-video-mime="${esc(mime)}"${remuxedUrl ? ' data-remux-state="done"' : ""} controls preload="metadata" playsinline src="${esc(remuxedUrl || mediaEntry.url)}"></video><div class="media-compat-status" style="display:none;margin-top:6px;font-size:11.5px;color:var(--muted);font-family:var(--mono);"></div>`
-            : isAudio && mediaEntry
-              ? `<audio data-media-key="audio-inline:${esc(mediaCacheKey)}" controls preload="metadata" src="${esc(mediaEntry.url)}" style="margin-top:8px; width:100%;"></audio>`
+          ? `<img class="att-preview att-clickable" src="${esc(safeImgUrl)}" alt="${esc(name)}" loading="lazy" decoding="async" style="cursor:pointer;" />`
+          : isVideo && mediaSrcUrl
+            ? `<video class="att-preview" data-media-key="video-inline:${esc(mediaCacheKey)}" data-inline-media-key="${esc(mediaCacheKey)}" data-video-name="${esc(name)}" data-video-mime="${esc(mime)}"${remuxedUrl ? ' data-remux-state="done"' : ""} controls preload="metadata" playsinline src="${esc(remuxedUrl || mediaSrcUrl)}"></video><div class="media-compat-status" style="display:none;margin-top:6px;font-size:11.5px;color:var(--muted);font-family:var(--mono);"></div>`
+            : isAudio && mediaSrcUrl
+              ? `<audio data-media-key="audio-inline:${esc(mediaCacheKey)}" controls preload="metadata" src="${esc(mediaSrcUrl)}" style="margin-top:8px; width:100%;"></audio>`
               : "";
         return `
           <div class="att-card">
             <div class="att-row">
               <div class="att-meta">
-                <div class="att-name${docKind ? " att-md-open" : ""}"${docKind ? ` data-md-inline="${esc(inlineKey)}" data-doc-kind="${esc(docKind)}" title="${esc(openTitle)}"` : ""}>${esc(name)}</div>
+                <div class="att-name${docKind ? " att-md-open" : ""}"${docDataAttrs}${docKind ? ` title="${esc(openTitle)}"` : ""}>${esc(name)}</div>
                 <div class="att-sub">
                   <span class="inline-pill">DIRECT FILE</span>
                   ${docSpec ? `<span class="${esc(docSpec.pillClass)}">${esc(docSpec.label)}</span>` : ""}
@@ -5235,9 +5308,9 @@
                 </div>
               </div>
               <div class="att-btns">
-                ${docKind ? `<button type="button" class="btn secondary att-md-open" data-md-inline="${esc(inlineKey)}" data-doc-kind="${esc(docKind)}">View</button>` : ""}
+                ${docKind ? `<button type="button" class="btn secondary att-md-open"${docDataAttrs}>View</button>` : ""}
                 ${safeImgUrl ? `<button type="button" class="btn secondary att-img-preview-btn">View</button>` : ""}
-                ${isVideo && mediaEntry ? `<button type="button" class="btn secondary att-vid-zoom-btn" title="Open video in continuous zoom &amp; pan viewer">View</button>` : ""}
+                ${isVideo && mediaSrcUrl ? `<button type="button" class="btn secondary att-vid-zoom-btn" title="Open video in continuous zoom &amp; pan viewer">View</button>` : ""}
                 ${dlHref ? `<a class="btn" href="${esc(dlHref)}" download="${esc(name)}">Save</a>` : ""}
               </div>
             </div>
@@ -5739,7 +5812,7 @@
 
       try {
         const data = await api(
-          `/api/rooms/${encodeURIComponent(room)}/messages?limit=80&before_id=${encodeURIComponent(oldestId)}`
+          `/api/rooms/${encodeURIComponent(room)}/messages?limit=80&before_id=${encodeURIComponent(oldestId)}&inline=url`
         );
         const older = Array.isArray(data.messages) ? data.messages : [];
         const current = state.messagesByRoom.get(room) || [];
@@ -5962,7 +6035,16 @@
       return res;
     }
 
-    async function switchRoom(room, { markRead = true } = {}) {
+    function renderMessageSkeleton() {
+      const box = $("messages");
+      if (!box) return;
+      box.innerHTML =
+        `<div class="skel-msg"><div class="skel-avatar"></div><div class="skel-lines"><div class="skel-line" style="width:22%;"></div><div class="skel-line" style="width:76%;"></div><div class="skel-line" style="width:50%;"></div></div></div>` +
+        `<div class="skel-msg"><div class="skel-avatar"></div><div class="skel-lines"><div class="skel-line" style="width:18%;"></div><div class="skel-line" style="width:64%;"></div></div></div>` +
+        `<div class="skel-msg"><div class="skel-avatar"></div><div class="skel-lines"><div class="skel-line" style="width:26%;"></div><div class="skel-line" style="width:82%;"></div><div class="skel-line" style="width:40%;"></div></div></div>`;
+    }
+
+    async function switchRoom(room, { markRead = true, prefetchedJoin = null } = {}) {
       closeMobileOverlays();
       hideMentionAc();
       state.mentionCycle = null;
@@ -5976,11 +6058,21 @@
       persistActiveView("room", room);
       updateDocumentTitle();
       restoreDraft(draftKeyFor("room", room));
-      const joined = await api(`/api/rooms/${encodeURIComponent(room)}/join`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ announce: false, history_limit: 80 }),
-      });
+      // Progressive paint: update sidebar, header, and cached/skeleton messages immediately
+      renderSidebar();
+      renderHeader();
+      if (state.messagesByRoom.has(room)) {
+        renderMessages({ forceBottom: true });
+      } else if (!prefetchedJoin) {
+        renderMessageSkeleton();
+      }
+      const joined =
+        prefetchedJoin ||
+        (await api(`/api/rooms/${encodeURIComponent(room)}/join?inline=url`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ announce: false, history_limit: 80 }),
+        }));
       state.messagesByRoom.set(room, joined.recent_messages || []);
       state.roomPagination.set(room, {
         hasMore: Boolean(joined.has_more),
@@ -5989,6 +6081,10 @@
       state.roomStatus.set(room, joined.room_status);
       if (!state.rooms.find((r) => r.room === room)) {
         state.rooms.push({ room, message_count: (joined.recent_messages || []).length });
+      }
+      if (state.mode !== "room" || state.activeRoom !== room) {
+        renderSidebar();
+        return;
       }
       if (markRead) {
         syncReadState("room", room, null, { force: true });
@@ -6032,8 +6128,8 @@
       renderTyping();
       focusComposerIfIdle();
       const qs = isGroupDmTarget(target)
-        ? `group_id=${encodeURIComponent(target)}&limit=60`
-        : `from=${encodeURIComponent(target)}&limit=60`;
+        ? `group_id=${encodeURIComponent(target)}&limit=60&inline=url`
+        : `from=${encodeURIComponent(target)}&limit=60&inline=url`;
       api(`/api/dms?${qs}`)
         .then((data) => {
           if (!Array.isArray(data?.messages) || data.messages.length === 0) return;
@@ -6567,7 +6663,7 @@
           refreshFiles().catch(() => {});
           refreshReadState().catch(() => {});
           if (state.mode === "room" && state.activeRoom) {
-            api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/messages?limit=80`)
+            api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/messages?limit=80&inline=url`)
               .then((data) => {
                 if (Array.isArray(data?.messages)) {
                   state.messagesByRoom.set(state.activeRoom, data.messages);
@@ -6740,7 +6836,19 @@
     }
 
     async function bootstrap() {
-      const snap = await api("/api/state");
+      // Speculatively pre-fetch the initial room in parallel with lightweight /api/state
+      const preView = resolveInitialView("general");
+      const statePromise = api("/api/state?inline=url&defer_files=1");
+      const preRoomPromise =
+        preView.mode === "room" && preView.target
+          ? api(`/api/rooms/${encodeURIComponent(preView.target)}/join?inline=url`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ announce: false, history_limit: 80 }),
+            }).catch(() => null)
+          : Promise.resolve(null);
+
+      const snap = await statePromise;
       state.whoami = snap.whoami;
       state.globalHelm = snap.global_helm || null;
       state.configuredAgents = Array.isArray(snap.configured_agents) ? snap.configured_agents : [];
@@ -6791,7 +6899,7 @@
       $("tlsBadge").textContent = snap.whoami?.tls?.encrypted ? "MQTTS · TLS" : "MQTT";
       const savedNick = (() => { try { return localStorage.getItem(nickStorageKey()); } catch { return null; } })();
       if (savedNick && savedNick !== snap.whoami?.agent?.displayName) {
-        await setNick(savedNick).catch(() => {});
+        setNick(savedNick).catch(() => {});
       }
       const myId = state.whoami?.agent?.id || "human";
       const myName = state.whoami?.agent?.displayName || "Human";
@@ -6805,13 +6913,21 @@
       if (snap.read_state) {
         applyReadStateSnapshot(snap.read_state);
       }
+      renderSidebar();
       renderSwarmDrawer();
+      if (snap.files_deferred) {
+        refreshFiles().catch(() => {});
+      }
       const initialView = resolveInitialView(snap.initial_room || "general");
       const activeAtBoot = canAutoMarkRead();
       if (initialView.mode === "dm") {
         switchDm(initialView.target, { markRead: activeAtBoot });
       } else {
-        await switchRoom(initialView.target, { markRead: activeAtBoot });
+        const prefetchedJoin =
+          preView.mode === "room" && preView.target === initialView.target
+            ? await preRoomPromise
+            : null;
+        await switchRoom(initialView.target, { markRead: activeAtBoot, prefetchedJoin });
       }
       for (const evtName of ["pointerdown", "keydown", "touchstart", "wheel"]) {
         window.addEventListener(evtName, () => recordUserActivity({ checkUnread: true }), { passive: true });
