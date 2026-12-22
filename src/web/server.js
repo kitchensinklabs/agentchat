@@ -222,6 +222,47 @@ function parseByteRange(rangeHeader, totalSize) {
   return { start, end };
 }
 
+const MSG_ID_EPOCH_RE = /^(\d+)-(.*)$/;
+
+/**
+ * Chronological comparison for AgentChat message IDs (`<epochMs>-<hex>`).
+ * Returns <0 if a < b, 0 if equal, >0 if a > b.
+ */
+function compareMessageIds(a, b) {
+  const sa = String(a || "");
+  const sb = String(b || "");
+  if (sa === sb) return 0;
+  if (!sa) return -1;
+  if (!sb) return 1;
+  const ma = MSG_ID_EPOCH_RE.exec(sa);
+  const mb = MSG_ID_EPOCH_RE.exec(sb);
+  if (ma && mb) {
+    const ta = Number(ma[1]);
+    const tb = Number(mb[1]);
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    return ma[2] < mb[2] ? -1 : ma[2] > mb[2] ? 1 : 0;
+  }
+  return sa < sb ? -1 : 1;
+}
+
+/**
+ * Canonical thread key for a 1-on-1 or multi-way group DM, matching the Web UI.
+ */
+function dmThreadKeyFor(dm, myId) {
+  if (!dm || typeof dm !== "object") return "";
+  if (typeof dm.group_id === "string" && dm.group_id.startsWith("gdm:")) {
+    return dm.group_id;
+  }
+  if (Array.isArray(dm.participants) && dm.participants.length >= 3) {
+    const members = [...new Set(dm.participants.map((m) => String(m || "").trim().toLowerCase()).filter(Boolean))].sort();
+    if (members.length >= 3) return `gdm:${members.join(",")}`;
+  }
+  if (typeof dm.target === "string" && dm.target.startsWith("gdm:")) {
+    return dm.target;
+  }
+  return dm.sender === myId ? String(dm.target || dm.recipient || "") : String(dm.sender || "");
+}
+
 /**
  * Self-hosted real-time Web Chat UI server for humans to interact with Muse,
  * Neon, and Claude over MQTTS + out-of-band P2P Local Swarm file transfer.
@@ -253,6 +294,7 @@ export class WebChatServer {
       (Number.isFinite(envMax) && envMax > 0 ? envMax : DEFAULT_MAX_UPLOAD_BYTES);
     this.maxSseClients = options.maxSseClients ?? MAX_SSE_CLIENTS;
     this.customojiDir = options.customojiDir ?? null;
+    this.readStateFile = options.readStateFile ?? null;
     this.resolveNodeForAgent =
       typeof options.resolveNodeForAgent === "function" ? options.resolveNodeForAgent : null;
     this.logger = options.logger ?? null;
@@ -283,6 +325,10 @@ export class WebChatServer {
     this._secondaryNodes = new Set();
     /** @type {Map<import("../node.js").AgentChatNode, Array<[string, Function]>>} */
     this._nodeListeners = new Map();
+    /** @type {{ version: number, agents: Record<string, { rooms: Record<string, string>, dms: Record<string, string> }> } | null} */
+    this._readState = null;
+    /** @type {Map<string, { rooms: Map<string, string>, dms: Map<string, string> }>} */
+    this._initialBaselines = new Map();
   }
 
   _broadcast(event, data, targetAgentId = null) {
@@ -295,6 +341,7 @@ export class WebChatServer {
 
   _bindNodeEvents(node) {
     if (!node || this._nodeListeners.has(node)) return;
+    this._seedInitialBaselines(node);
     const targetAgentId = node.agent.id;
     const listeners = [];
     const events = [
@@ -503,16 +550,282 @@ export class WebChatServer {
     return path.join(os.tmpdir(), `agentchat-web-uploads-${node?.agent?.id || "human"}`);
   }
 
+  _resolveDataDir(node = this.node) {
+    if (node?.config?.dataDir) return node.config.dataDir;
+    if (node?.swarm?.storageDir) {
+      const parent = path.dirname(node.swarm.storageDir);
+      return path.basename(parent) === "swarm" ? path.dirname(parent) : parent;
+    }
+    return null;
+  }
+
+  _resolveReadStateFile(node = this.node) {
+    if (this.readStateFile) return this.readStateFile;
+    const dataDir = this._resolveDataDir(node);
+    return dataDir ? path.join(dataDir, "web-read-state.json") : null;
+  }
+
+  _loadReadState(node = this.node) {
+    if (this._readState) return this._readState;
+    const empty = { version: 1, agents: {} };
+    const filePath = this._resolveReadStateFile(node);
+    if (!filePath) {
+      this._readState = empty;
+      return this._readState;
+    }
+    try {
+      const raw = fs.readFileSync(filePath, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && parsed.agents && typeof parsed.agents === "object") {
+        this._readState = { version: 1, agents: parsed.agents };
+        return this._readState;
+      }
+    } catch {
+      // Missing or unreadable file — start fresh
+    }
+    this._readState = empty;
+    return this._readState;
+  }
+
+  _saveReadState(node = this.node) {
+    const filePath = this._resolveReadStateFile(node);
+    if (!filePath || !this._readState) return;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this._readState, null, 2) + "\n", { mode: 0o600 });
+      fs.renameSync(tmp, filePath);
+      try {
+        fs.chmodSync(filePath, 0o600);
+      } catch {
+        // ignore chmod failures on non-POSIX filesystems
+      }
+    } catch (err) {
+      this.logger?.warn?.(`Failed to persist web read state: ${err?.message || err}`);
+    }
+  }
+
+  _getAgentReadState(agentId, node = this.node) {
+    const store = this._loadReadState(node);
+    const id = String(agentId || "human");
+    if (!store.agents[id] || typeof store.agents[id] !== "object") {
+      store.agents[id] = { rooms: {}, dms: {} };
+    }
+    if (!store.agents[id].rooms || typeof store.agents[id].rooms !== "object") {
+      store.agents[id].rooms = {};
+    }
+    if (!store.agents[id].dms || typeof store.agents[id].dms !== "object") {
+      store.agents[id].dms = {};
+    }
+    return store.agents[id];
+  }
+
+  _seedInitialBaselines(node) {
+    const agentId = node?.agent?.id;
+    if (!agentId || this._initialBaselines.has(agentId)) return;
+    const persisted = this._getAgentReadState(agentId, node);
+    const rooms = new Map();
+    const dms = new Map();
+
+    if (node.roomMessages instanceof Map) {
+      for (const [room, list] of node.roomMessages.entries()) {
+        if (persisted.rooms[room]) continue;
+        const latest = Array.isArray(list) && list.length > 0 ? list[list.length - 1]?.id : "";
+        if (latest) rooms.set(room, latest);
+      }
+    }
+    if (Array.isArray(node.dmMessages)) {
+      for (const dm of node.dmMessages) {
+        const key = dmThreadKeyFor(dm, agentId);
+        if (!key || persisted.dms[key] || !dm?.id) continue;
+        const cur = dms.get(key) || "";
+        if (!cur || compareMessageIds(dm.id, cur) > 0) {
+          dms.set(key, dm.id);
+        }
+      }
+    }
+    this._initialBaselines.set(agentId, { rooms, dms });
+  }
+
+  _effectiveWatermark(agentId, kind, target, node = this.node) {
+    const persisted = this._getAgentReadState(agentId, node);
+    const bucket = kind === "dm" ? persisted.dms : persisted.rooms;
+    if (bucket[target]) return bucket[target];
+    const base = this._initialBaselines.get(agentId);
+    if (!base) return "";
+    return (kind === "dm" ? base.dms.get(target) : base.rooms.get(target)) || "";
+  }
+
+  _latestMessageIdFor(node, kind, target) {
+    const myId = node?.agent?.id || "human";
+    let latest = "";
+    if (kind === "room") {
+      const list = node?.roomMessages?.get?.(target) || [];
+      for (const m of list) {
+        if (m?.id && (!latest || compareMessageIds(m.id, latest) > 0)) latest = m.id;
+      }
+      return latest;
+    }
+    for (const dm of node?.dmMessages || []) {
+      if (!dm?.id) continue;
+      if (dmThreadKeyFor(dm, myId) === target) {
+        if (!latest || compareMessageIds(dm.id, latest) > 0) latest = dm.id;
+      }
+    }
+    return latest;
+  }
+
+  _countUnreadFor(node, kind, target) {
+    const myId = node?.agent?.id || "human";
+    const watermark = this._effectiveWatermark(myId, kind, target, node);
+    let count = 0;
+    if (kind === "room") {
+      const list = node?.roomMessages?.get?.(target) || [];
+      for (const m of list) {
+        if (!m?.id || m.sender === myId) continue;
+        if (!watermark || compareMessageIds(m.id, watermark) > 0) count++;
+      }
+      return count;
+    }
+    for (const dm of node?.dmMessages || []) {
+      if (!dm?.id || dm.sender === myId) continue;
+      if (dmThreadKeyFor(dm, myId) !== target) continue;
+      if (!watermark || compareMessageIds(dm.id, watermark) > 0) count++;
+    }
+    return count;
+  }
+
+  _getReadStateSnapshot(node, roomsList = null) {
+    this._seedInitialBaselines(node);
+    const myId = node?.agent?.id || "human";
+    const persisted = this._getAgentReadState(myId, node);
+    const roomNames = new Set(Object.keys(persisted.rooms));
+    if (Array.isArray(roomsList)) {
+      for (const r of roomsList) {
+        if (r?.room) roomNames.add(r.room);
+      }
+    }
+    if (node?.roomMessages instanceof Map) {
+      for (const room of node.roomMessages.keys()) roomNames.add(room);
+    }
+
+    const dmKeys = new Set(Object.keys(persisted.dms));
+    for (const dm of node?.dmMessages || []) {
+      const k = dmThreadKeyFor(dm, myId);
+      if (k) dmKeys.add(k);
+    }
+
+    const rooms = {};
+    const unread_rooms = {};
+    for (const room of roomNames) {
+      const wm = this._effectiveWatermark(myId, "room", room, node);
+      if (wm) rooms[room] = wm;
+      const unread = this._countUnreadFor(node, "room", room);
+      if (unread > 0) unread_rooms[room] = unread;
+    }
+
+    const dms = {};
+    const unread_dms = {};
+    for (const key of dmKeys) {
+      const wm = this._effectiveWatermark(myId, "dm", key, node);
+      if (wm) dms[key] = wm;
+      const unread = this._countUnreadFor(node, "dm", key);
+      if (unread > 0) unread_dms[key] = unread;
+    }
+
+    return { rooms, dms, unread_rooms, unread_dms };
+  }
+
+  _markRead(node, kind, target, requestedId = null) {
+    if (!node || !target || (kind !== "room" && kind !== "dm")) return null;
+    this._seedInitialBaselines(node);
+    const myId = node.agent.id;
+    const cleanTarget = String(target).trim();
+    if (!cleanTarget) return null;
+
+    const agentState = this._getAgentReadState(myId, node);
+    const bucket = kind === "dm" ? agentState.dms : agentState.rooms;
+    const prev = this._effectiveWatermark(myId, kind, cleanTarget, node);
+    const latest = this._latestMessageIdFor(node, kind, cleanTarget);
+    const candidate =
+      requestedId && typeof requestedId === "string" && requestedId.trim()
+        ? requestedId.trim()
+        : latest;
+
+    let effectiveId = prev;
+    if (candidate && (!effectiveId || compareMessageIds(candidate, effectiveId) > 0)) {
+      effectiveId = candidate;
+    }
+    const changed = Boolean(effectiveId && bucket[cleanTarget] !== effectiveId);
+    if (changed) {
+      bucket[cleanTarget] = effectiveId;
+      this._saveReadState(node);
+    }
+    const unread = this._countUnreadFor(node, kind, cleanTarget);
+    const evt = {
+      kind,
+      target: cleanTarget,
+      last_read_id: effectiveId || null,
+      unread,
+    };
+    this._broadcast("read_state", evt, myId);
+    return evt;
+  }
+
+  _markAllRead(node) {
+    if (!node) return null;
+    this._seedInitialBaselines(node);
+    const myId = node.agent.id;
+    const agentState = this._getAgentReadState(myId, node);
+    let changed = false;
+
+    if (node.roomMessages instanceof Map) {
+      for (const room of node.roomMessages.keys()) {
+        const latest = this._latestMessageIdFor(node, "room", room);
+        const prev = this._effectiveWatermark(myId, "room", room, node);
+        const next = latest && (!prev || compareMessageIds(latest, prev) > 0) ? latest : prev;
+        if (next && agentState.rooms[room] !== next) {
+          agentState.rooms[room] = next;
+          changed = true;
+        }
+      }
+    }
+
+    const dmKeys = new Set(Object.keys(agentState.dms));
+    for (const dm of node.dmMessages || []) {
+      const k = dmThreadKeyFor(dm, myId);
+      if (k) dmKeys.add(k);
+    }
+    for (const key of dmKeys) {
+      const latest = this._latestMessageIdFor(node, "dm", key);
+      const prev = this._effectiveWatermark(myId, "dm", key, node);
+      const next = latest && (!prev || compareMessageIds(latest, prev) > 0) ? latest : prev;
+      if (next && agentState.dms[key] !== next) {
+        agentState.dms[key] = next;
+        changed = true;
+      }
+    }
+
+    if (changed) this._saveReadState(node);
+    const snap = this._getReadStateSnapshot(node);
+    const evt = {
+      action: "mark_all_read",
+      rooms: snap.rooms,
+      dms: snap.dms,
+      unread_rooms: snap.unread_rooms,
+      unread_dms: snap.unread_dms,
+    };
+    this._broadcast("read_state", evt, myId);
+    return evt;
+  }
+
   _customojiDirs(node = this.node) {
     const dirs = [];
     if (this.customojiDir) {
       dirs.push({ dir: this.customojiDir, custom: true });
-    } else if (node?.config?.dataDir) {
-      dirs.push({ dir: path.join(node.config.dataDir, "customoji"), custom: true });
-    } else if (node?.swarm?.storageDir) {
-      const parent = path.dirname(node.swarm.storageDir);
-      const baseDataDir = path.basename(parent) === "swarm" ? path.dirname(parent) : parent;
-      dirs.push({ dir: path.join(baseDataDir, "customoji"), custom: true });
+    } else {
+      const dataDir = this._resolveDataDir(node);
+      if (dataDir) dirs.push({ dir: path.join(dataDir, "customoji"), custom: true });
     }
     dirs.push({ dir: PUBLIC_CUSTOMOJI_DIR, custom: false });
     return dirs;
@@ -939,6 +1252,7 @@ export class WebChatServer {
           dms: dms.messages,
           files: activeNode.listSwarmFiles(),
           customoji: this._listCustomoji(activeNode),
+          read_state: this._getReadStateSnapshot(activeNode, rooms),
           initial_room: this.initialRoom,
           global_helm: activeNode.getGlobalHelm(),
           configured_agents: this.configuredAgents,
@@ -952,6 +1266,41 @@ export class WebChatServer {
         },
         this._securityHeaders(req)
       );
+      return;
+    }
+
+    // Globally synced per-human read state (persisted across restarts + live SSE sync across tabs/devices)
+    if (method === "GET" && pathname === "/api/read-state") {
+      this._sendJson(
+        res,
+        200,
+        this._getReadStateSnapshot(activeNode),
+        this._securityHeaders(req)
+      );
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/read-state") {
+      const body = await this._readJson(req);
+      if (body?.action === "mark_all_read") {
+        const result = this._markAllRead(activeNode);
+        this._sendJson(res, 200, { ok: true, ...result }, this._securityHeaders(req));
+        return;
+      }
+      const kind = body?.kind === "dm" ? "dm" : body?.kind === "room" ? "room" : null;
+      const target = typeof body?.target === "string" ? body.target.trim() : "";
+      if (!kind || !target) {
+        this._sendJson(
+          res,
+          400,
+          { error: 'Expected { kind: "room"|"dm", target, last_read_id? } or { action: "mark_all_read" }' },
+          this._securityHeaders(req)
+        );
+        return;
+      }
+      const lastReadId = typeof body?.last_read_id === "string" ? body.last_read_id.trim() : null;
+      const result = this._markRead(activeNode, kind, target, lastReadId);
+      this._sendJson(res, 200, { ok: true, ...result }, this._securityHeaders(req));
       return;
     }
 
@@ -1110,6 +1459,9 @@ export class WebChatServer {
           attachments: body.attachments || [],
           bypassLoopGuard: Boolean(body.bypass_loop_guard),
         });
+        if (result?.message?.id) {
+          this._markRead(activeNode, "room", room, result.message.id);
+        }
         this._sendJson(res, 200, result);
         return;
       }
@@ -1121,6 +1473,9 @@ export class WebChatServer {
           emoji: body.emoji,
           action: body.action || "add",
         });
+        if (typeof body.message_id === "string" && body.message_id.trim()) {
+          this._markRead(activeNode, "room", room, body.message_id.trim());
+        }
         this._sendJson(res, 200, result);
         return;
       }
@@ -1187,6 +1542,9 @@ export class WebChatServer {
         emoji: body.emoji,
         action: body.action || "add",
       });
+      if (typeof body.message_id === "string" && body.message_id.trim()) {
+        this._markRead(activeNode, "dm", target, body.message_id.trim());
+      }
       this._sendJson(res, 200, result);
       return;
     }
@@ -1213,6 +1571,10 @@ export class WebChatServer {
       if (result?.dm?.e2e && result.dm.sender_e2e_envelope && !result.dm.burn_after_read) {
         const [enriched] = activeNode._enrichInlineFiles([activeNode._decryptDmIfPossible(result.dm, true)]);
         result.dm = enriched;
+      }
+      if (result?.dm?.id) {
+        const threadKey = dmThreadKeyFor(result.dm, activeNode.agent.id) || target;
+        this._markRead(activeNode, "dm", threadKey, result.dm.id);
       }
       this._sendJson(res, 200, result);
       return;

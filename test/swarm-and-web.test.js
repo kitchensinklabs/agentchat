@@ -1638,4 +1638,112 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
     assert.ok(html.includes("renderReactionToken("));
     assert.ok(html.includes("setCustomojiCatalog("));
   });
+
+  it("globally syncs per-human read state across tabs via /api/read-state, SSE, send auto-read, and Settings UI", async () => {
+    const initMark = await fetch(`${webUrl}/api/read-state`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+      body: JSON.stringify({ action: "mark_all_read" }),
+    });
+    assert.equal(initMark.status, 200);
+    const initMarkBody = await initMark.json();
+    assert.equal(initMarkBody.ok, true);
+    assert.equal(Object.keys(initMarkBody.unread_rooms || {}).length, 0);
+    assert.equal(Object.keys(initMarkBody.unread_dms || {}).length, 0);
+
+    // Open an SSE listener simulating a second browser/device
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${webUrl}/api/events`, { signal: sseAbort.signal });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    const readEvents = [];
+    let sseBuf = "";
+    const pumpSse = (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuf += decoder.decode(value, { stream: true });
+          const frames = sseBuf.split("\n\n");
+          sseBuf = frames.pop() || "";
+          for (const frame of frames) {
+            const evtMatch = /^event:\s*(.+)$/m.exec(frame);
+            const dataMatch = /^data:\s*(.+)$/m.exec(frame);
+            if (evtMatch?.[1] === "read_state" && dataMatch?.[1]) {
+              readEvents.push(JSON.parse(dataMatch[1]));
+            }
+          }
+        }
+      } catch {
+        // aborted on cleanup
+      }
+    })();
+
+    try {
+      const sentRoom = await geminiNode.sendMessage("general", { content: "sync unread check room" });
+      const sentDm = await geminiNode.sendDirectMessage("human", "sync unread check dm");
+      await new Promise((r) => setTimeout(r, 200));
+
+      const rs1 = await (await fetch(`${webUrl}/api/read-state`)).json();
+      assert.ok((rs1.unread_rooms?.general || 0) >= 1, `Expected general unread >= 1, got ${JSON.stringify(rs1)}`);
+      assert.ok((rs1.unread_dms?.gemini || 0) >= 1, `Expected gemini DM unread >= 1, got ${JSON.stringify(rs1)}`);
+
+      const markRoomRes = await fetch(`${webUrl}/api/read-state`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ kind: "room", target: "general", last_read_id: sentRoom.message.id }),
+      });
+      assert.equal(markRoomRes.status, 200);
+      const markRoom = await markRoomRes.json();
+      assert.equal(markRoom.ok, true);
+      assert.equal(markRoom.unread, 0);
+      assert.equal(markRoom.last_read_id, sentRoom.message.id);
+
+      // Monotonic guard: stale older ID cannot rewind watermark
+      const staleRes = await fetch(`${webUrl}/api/read-state`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ kind: "room", target: "general", last_read_id: "1000000000000-00000000" }),
+      });
+      const staleBody = await staleRes.json();
+      assert.equal(staleBody.last_read_id, sentRoom.message.id);
+      assert.equal(staleBody.unread, 0);
+
+      // Mark all read clears remaining DM unread too
+      const markAllRes = await fetch(`${webUrl}/api/read-state`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-AgentChat-CSRF": "1" },
+        body: JSON.stringify({ action: "mark_all_read" }),
+      });
+      assert.equal(markAllRes.status, 200);
+
+      await new Promise((r) => setTimeout(r, 150));
+      const rs2 = await (await fetch(`${webUrl}/api/read-state`)).json();
+      assert.equal(rs2.unread_rooms?.general, undefined);
+      assert.equal(rs2.unread_dms?.gemini, undefined);
+      assert.equal(rs2.dms?.gemini, sentDm.dm.id);
+
+      assert.ok(
+        readEvents.some((e) => e.kind === "room" && e.target === "general" && e.unread === 0),
+        `Expected SSE read_state event for general, got ${JSON.stringify(readEvents)}`
+      );
+      assert.ok(
+        readEvents.some((e) => e.action === "mark_all_read"),
+        `Expected SSE mark_all_read event, got ${JSON.stringify(readEvents)}`
+      );
+
+      const snap = await (await fetch(`${webUrl}/api/state`)).json();
+      assert.ok(snap.read_state && typeof snap.read_state.rooms === "object");
+      assert.equal(snap.read_state.rooms.general, sentRoom.message.id);
+
+      const html = await (await fetch(`${webUrl}/`)).text();
+      assert.ok(html.includes('id="settingsModal"'));
+      assert.ok(html.includes('id="prefShowReadElsewhere"'));
+      assert.ok(html.includes("canAutoMarkRead("));
+    } finally {
+      sseAbort.abort();
+      await pumpSse;
+    }
+  });
 });

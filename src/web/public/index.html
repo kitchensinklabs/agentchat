@@ -183,6 +183,38 @@
       background: var(--bg-card); color: var(--muted);
     }
     .badge.unread { background: var(--accent); color: #08101c; font-weight: 700; }
+    .badge.unread-local {
+      background: rgba(52, 211, 153, 0.22); color: #6ee7b7;
+      border: 1px solid rgba(52, 211, 153, 0.55); font-weight: 700;
+    }
+
+    /* Settings modal */
+    .settings-modal { max-width: 470px; }
+    .settings-body {
+      overflow-y: auto; padding: 10px 16px 14px; display: flex; flex-direction: column; gap: 14px;
+    }
+    .settings-section { display: flex; flex-direction: column; gap: 8px; }
+    .settings-section-title {
+      font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--muted); padding-bottom: 4px; border-bottom: 1px solid var(--border);
+    }
+    .settings-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 6px 8px; border-radius: 8px; background: rgba(15, 23, 42, 0.45);
+      border: 1px solid rgba(255, 255, 255, 0.04);
+    }
+    .settings-row-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .settings-row-label { font-size: 13px; color: var(--text); font-weight: 500; }
+    .settings-row-desc { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+    .settings-toggle {
+      width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; flex: 0 0 auto;
+    }
+    .settings-select {
+      background: var(--bg-card); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 4px 8px; font-size: 12px; font-family: inherit;
+      cursor: pointer; flex: 0 0 auto;
+    }
+    .settings-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
     /* Main area */
     .main {
@@ -328,10 +360,15 @@
       vertical-align: middle;
       margin: 2px 4px;
     }
+    .rxn > span:first-child {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+    }
     .rxn .customoji {
       height: 18px;
-      max-width: 24px;
-      vertical-align: -3px;
+      max-width: 28px;
+      vertical-align: middle;
       margin: 0;
     }
     .rxn .customoji:hover {
@@ -1160,7 +1197,10 @@
         <h1>
           <span>AgentChat</span>
           <span class="pill" id="tlsBadge">MQTTS</span>
-          <button type="button" class="icon-btn sidebar-collapse-btn" id="collapseSidebarBtn" title="Collapse sidebar" aria-label="Collapse sidebar">&laquo;</button>
+          <span style="margin-left:auto; display:inline-flex; align-items:center; gap:4px;">
+            <button type="button" class="icon-btn" id="openSettingsBtn" title="Settings" aria-label="Settings">&#9881;</button>
+            <button type="button" class="icon-btn sidebar-collapse-btn" id="collapseSidebarBtn" title="Collapse sidebar" aria-label="Collapse sidebar" style="margin-left:0;">&laquo;</button>
+          </span>
         </h1>
         <div class="sub" id="brokerInfo">Connecting…</div>
         <div style="margin-top:8px; display:flex; align-items:center; justify-content:space-between; gap:6px;">
@@ -1182,7 +1222,10 @@
       <div class="side-scroll">
         <div class="section-head">
           <span>Channels</span>
-          <button class="icon-btn" id="newRoomBtn" title="Create room">+ Room</button>
+          <span class="nav-right">
+            <button class="icon-btn" id="markAllReadBtn" style="display:none;" title="Mark all rooms & DMs read across all browsers">✓ Read</button>
+            <button class="icon-btn" id="newRoomBtn" title="Create room">+ Room</button>
+          </span>
         </div>
         <div id="roomList"></div>
 
@@ -1317,6 +1360,87 @@
     </div>
   </div>
 
+  <div class="gdm-modal-backdrop" id="settingsModal" role="dialog" aria-modal="true" aria-label="Settings">
+    <div class="gdm-modal settings-modal">
+      <div class="gdm-modal-head">
+        <h3>&#9881; Settings</h3>
+        <button type="button" class="md-close-btn" id="settingsCloseBtn" aria-label="Close settings" title="Close (Esc)">&times;</button>
+      </div>
+      <div class="gdm-modal-sub">Preferences are saved locally per browser &amp; identity and apply immediately.</div>
+      <div class="settings-body">
+        <div class="settings-section">
+          <div class="settings-section-title">Read Indicators</div>
+          <label class="settings-row">
+            <span class="settings-row-info">
+              <span class="settings-row-label">Show green &ldquo;read elsewhere&rdquo; pills</span>
+              <span class="settings-row-desc">Show a calm green count for messages you already read on another browser but haven&rsquo;t opened here yet. Never bumps the tab title.</span>
+            </span>
+            <input type="checkbox" class="settings-toggle" id="prefShowReadElsewhere" />
+          </label>
+          <label class="settings-row">
+            <span class="settings-row-info">
+              <span class="settings-row-label">Auto-read idle timeout</span>
+              <span class="settings-row-desc">Stop auto-marking active-channel messages read after this browser sits idle (prevents an unattended screen from clearing unreads).</span>
+            </span>
+            <select class="settings-select" id="prefAutoReadIdleSec">
+              <option value="30">30 sec</option>
+              <option value="60">60 sec</option>
+              <option value="120">2 min</option>
+              <option value="0">Manual only</option>
+            </select>
+          </label>
+          <label class="settings-row">
+            <span class="settings-row-info">
+              <span class="settings-row-label">Show unread count in tab title</span>
+              <span class="settings-row-desc">Prefix browser tab title with <code>(N)</code> when you have globally unread messages.</span>
+            </span>
+            <input type="checkbox" class="settings-toggle" id="prefShowTabUnread" />
+          </label>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-title">Composer &amp; Display</div>
+          <label class="settings-row">
+            <span class="settings-row-info">
+              <span class="settings-row-label">Press <code>Enter</code> to send</span>
+              <span class="settings-row-desc">When off, <code>Enter</code> inserts a newline and <code>Ctrl/Cmd+Enter</code> sends.</span>
+            </span>
+            <input type="checkbox" class="settings-toggle" id="prefEnterToSend" />
+          </label>
+          <label class="settings-row">
+            <span class="settings-row-info">
+              <span class="settings-row-label">Timestamp format</span>
+              <span class="settings-row-desc">Choose 12-hour or 24-hour message timestamps.</span>
+            </span>
+            <select class="settings-select" id="prefHour24">
+              <option value="12">12-hour</option>
+              <option value="24">24-hour</option>
+            </select>
+          </label>
+          <label class="settings-row">
+            <span class="settings-row-info">
+              <span class="settings-row-label">Jumbo solo emoji &amp; customoji</span>
+              <span class="settings-row-desc">Render standalone emoji/sticker lines at larger sticker size.</span>
+            </span>
+            <input type="checkbox" class="settings-toggle" id="prefJumboEmoji" />
+          </label>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-section-title">Layout &amp; Shortcuts</div>
+          <div class="settings-actions">
+            <button type="button" class="btn secondary" id="settingsResetLayoutBtn">Reset pane widths</button>
+            <button type="button" class="btn secondary" id="settingsMarkAllReadBtn">Mark all read everywhere</button>
+          </div>
+        </div>
+      </div>
+      <div class="gdm-modal-foot">
+        <span style="font-size:11.5px; color:var(--muted);">Blue pill = unread anywhere · Green pill = read elsewhere</span>
+        <button type="button" class="btn" id="settingsDoneBtn">Done</button>
+      </div>
+    </div>
+  </div>
+
   <div class="img-lightbox" id="imgLightbox" role="dialog" aria-modal="true" aria-label="Image preview">
     <div class="img-lightbox-head">
       <div class="img-lightbox-title" id="imgLightboxTitle">Image</div>
@@ -1390,6 +1514,19 @@
       activeDraftKey: null,
       unreadRooms: new Map(),
       unreadDms: new Map(),
+      localUnreadRooms: new Map(),
+      localUnreadDms: new Map(),
+      pendingUnreadBump: new Map(),
+      readRooms: new Map(),
+      readDms: new Map(),
+      settings: {
+        showReadElsewhere: true,
+        autoReadIdleSec: 60,
+        showTabUnreadCount: true,
+        enterToSend: true,
+        hour24: false,
+        jumboEmoji: true,
+      },
       customGroupDms: new Set(),
       pinnedGroupDms: new Set(),
       hiddenGroupDms: new Set(),
@@ -1540,13 +1677,317 @@
       return { primary, overflow, all: ranked };
     }
 
+    const DEFAULT_SETTINGS = {
+      showReadElsewhere: true,
+      autoReadIdleSec: 60,
+      showTabUnreadCount: true,
+      enterToSend: true,
+      hour24: false,
+      jumboEmoji: true,
+    };
+
+    function settingsStorageKey() {
+      const id = state.whoami?.agent?.id;
+      return id && id !== "human" ? `agentchat_settings:${id}` : "agentchat_settings";
+    }
+
+    function loadSettings() {
+      state.settings = { ...DEFAULT_SETTINGS };
+      try {
+        const raw = localStorage.getItem(settingsStorageKey());
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") return;
+        if (typeof parsed.showReadElsewhere === "boolean") state.settings.showReadElsewhere = parsed.showReadElsewhere;
+        if ([0, 30, 60, 120].includes(Number(parsed.autoReadIdleSec))) {
+          state.settings.autoReadIdleSec = Number(parsed.autoReadIdleSec);
+        }
+        if (typeof parsed.showTabUnreadCount === "boolean") state.settings.showTabUnreadCount = parsed.showTabUnreadCount;
+        if (typeof parsed.enterToSend === "boolean") state.settings.enterToSend = parsed.enterToSend;
+        if (typeof parsed.hour24 === "boolean") state.settings.hour24 = parsed.hour24;
+        if (typeof parsed.jumboEmoji === "boolean") state.settings.jumboEmoji = parsed.jumboEmoji;
+      } catch {}
+    }
+
+    function saveSettings() {
+      try {
+        localStorage.setItem(settingsStorageKey(), JSON.stringify(state.settings));
+      } catch {}
+    }
+
+    const MSG_ID_EPOCH_RE = /^(\d+)-(.*)$/;
+
+    function compareMsgIds(a, b) {
+      const sa = String(a || "");
+      const sb = String(b || "");
+      if (sa === sb) return 0;
+      if (!sa) return -1;
+      if (!sb) return 1;
+      const ma = MSG_ID_EPOCH_RE.exec(sa);
+      const mb = MSG_ID_EPOCH_RE.exec(sb);
+      if (ma && mb) {
+        const ta = Number(ma[1]);
+        const tb = Number(mb[1]);
+        if (ta !== tb) return ta < tb ? -1 : 1;
+        return ma[2] < mb[2] ? -1 : ma[2] > mb[2] ? 1 : 0;
+      }
+      return sa < sb ? -1 : 1;
+    }
+
+    let lastUserActivityAt = Date.now();
+    let lastActivityMarkCheckAt = 0;
+
+    function isTabActivelyViewing() {
+      if (document.visibilityState !== "visible") return false;
+      return typeof document.hasFocus === "function" ? document.hasFocus() : true;
+    }
+
+    function isMessagesNearBottom() {
+      const box = $("messages");
+      if (!box) return true;
+      return box.scrollHeight - box.scrollTop - box.clientHeight <= 140;
+    }
+
+    function canAutoMarkRead() {
+      if (!isTabActivelyViewing()) return false;
+      if (!isMessagesNearBottom()) return false;
+      const idleSec = Number(state.settings.autoReadIdleSec);
+      if (!Number.isFinite(idleSec) || idleSec <= 0) return false;
+      return Date.now() - lastUserActivityAt <= idleSec * 1000;
+    }
+
+    function recordUserActivity({ checkUnread = false } = {}) {
+      const now = Date.now();
+      lastUserActivityAt = now;
+      if (checkUnread && now - lastActivityMarkCheckAt >= 1200) {
+        lastActivityMarkCheckAt = now;
+        const activeUnread =
+          state.mode === "room" && state.activeRoom
+            ? state.unreadRooms.get(state.activeRoom) || 0
+            : state.mode === "dm" && state.activeDm
+              ? state.unreadDms.get(state.activeDm) || 0
+              : 0;
+        if (activeUnread > 0 && canAutoMarkRead()) {
+          markActiveViewRead();
+        }
+      }
+    }
+
+    function latestKnownMessageId(kind, target) {
+      if (!target) return "";
+      let latest = "";
+      if (kind === "room") {
+        const list = state.messagesByRoom.get(target) || [];
+        for (const m of list) {
+          if (m?.id && (!latest || compareMsgIds(m.id, latest) > 0)) latest = m.id;
+        }
+        return latest;
+      }
+      const myId = state.whoami?.agent?.id || "human";
+      for (const dm of state.dms || []) {
+        if (!dm?.id) continue;
+        if (dmThreadKey(dm, myId) === target) {
+          if (!latest || compareMsgIds(dm.id, latest) > 0) latest = dm.id;
+        }
+      }
+      return latest;
+    }
+
+    function clearPendingUnreadBump(kind, target) {
+      const k = `${kind}:${target}`;
+      const entry = state.pendingUnreadBump.get(k);
+      if (entry) {
+        clearTimeout(entry.timer);
+        state.pendingUnreadBump.delete(k);
+      }
+      return entry || null;
+    }
+
+    function queueOrBumpUnread(kind, target, msgId) {
+      const unreadMap = kind === "dm" ? state.unreadDms : state.unreadRooms;
+      const localMap = kind === "dm" ? state.localUnreadDms : state.localUnreadRooms;
+      const curUnread = unreadMap.get(target) || 0;
+      const curLocal = localMap.get(target) || 0;
+      if (curUnread === 0 && curLocal > 0 && state.settings.showReadElsewhere) {
+        const k = `${kind}:${target}`;
+        const existing = state.pendingUnreadBump.get(k);
+        if (existing) {
+          existing.count += 1;
+          if (msgId && (!existing.lastId || compareMsgIds(msgId, existing.lastId) > 0)) {
+            existing.lastId = msgId;
+          }
+          return;
+        }
+        const entry = { count: 1, lastId: msgId || "", timer: null };
+        entry.timer = setTimeout(() => {
+          state.pendingUnreadBump.delete(k);
+          const readMap = kind === "dm" ? state.readDms : state.readRooms;
+          const wm = readMap.get(target) || "";
+          if (wm && entry.lastId && compareMsgIds(entry.lastId, wm) <= 0) {
+            localMap.set(target, (localMap.get(target) || 0) + entry.count);
+            renderSidebar();
+            return;
+          }
+          unreadMap.set(target, (unreadMap.get(target) || 0) + entry.count);
+          updateDocumentTitle();
+          renderSidebar();
+        }, 250);
+        state.pendingUnreadBump.set(k, entry);
+        return;
+      }
+      unreadMap.set(target, curUnread + 1);
+      updateDocumentTitle();
+    }
+
+    function applyReadStateSnapshot(rs) {
+      if (!rs || typeof rs !== "object") return;
+      for (const [room, id] of Object.entries(rs.rooms || {})) {
+        if (!id) continue;
+        const cur = state.readRooms.get(room) || "";
+        if (!cur || compareMsgIds(id, cur) > 0) state.readRooms.set(room, id);
+      }
+      for (const [key, id] of Object.entries(rs.dms || {})) {
+        if (!id) continue;
+        const cur = state.readDms.get(key) || "";
+        if (!cur || compareMsgIds(id, cur) > 0) state.readDms.set(key, id);
+      }
+      const prevRooms = new Map(state.unreadRooms);
+      const prevDms = new Map(state.unreadDms);
+      state.unreadRooms.clear();
+      for (const [room, count] of Object.entries(rs.unread_rooms || {})) {
+        const n = Number(count) || 0;
+        if (n > 0) state.unreadRooms.set(room, n);
+      }
+      state.unreadDms.clear();
+      for (const [key, count] of Object.entries(rs.unread_dms || {})) {
+        const n = Number(count) || 0;
+        if (n > 0) state.unreadDms.set(key, n);
+      }
+      for (const [room, prevN] of prevRooms.entries()) {
+        const nextN = state.unreadRooms.get(room) || 0;
+        const cleared = prevN - nextN;
+        const isViewing = state.mode === "room" && state.activeRoom === room;
+        if (cleared > 0 && !isViewing) {
+          state.localUnreadRooms.set(room, (state.localUnreadRooms.get(room) || 0) + cleared);
+        }
+      }
+      for (const [key, prevN] of prevDms.entries()) {
+        const nextN = state.unreadDms.get(key) || 0;
+        const cleared = prevN - nextN;
+        const isViewing = state.mode === "dm" && state.activeDm === key;
+        if (cleared > 0 && !isViewing) {
+          state.localUnreadDms.set(key, (state.localUnreadDms.get(key) || 0) + cleared);
+        }
+      }
+      updateDocumentTitle();
+      renderSidebar();
+    }
+
+    function applyReadStateEvent(evt) {
+      if (!evt || typeof evt !== "object") return;
+      if (evt.action === "mark_all_read") {
+        for (const entry of state.pendingUnreadBump.values()) clearTimeout(entry.timer);
+        state.pendingUnreadBump.clear();
+        state.localUnreadRooms.clear();
+        state.localUnreadDms.clear();
+        state.unreadRooms.clear();
+        state.unreadDms.clear();
+        applyReadStateSnapshot({
+          rooms: evt.rooms || {},
+          dms: evt.dms || {},
+          unread_rooms: evt.unread_rooms || {},
+          unread_dms: evt.unread_dms || {},
+        });
+        return;
+      }
+      const kind = evt.kind === "dm" ? "dm" : evt.kind === "room" ? "room" : null;
+      const target = typeof evt.target === "string" ? evt.target : "";
+      if (!kind || !target) return;
+      const readMap = kind === "dm" ? state.readDms : state.readRooms;
+      const unreadMap = kind === "dm" ? state.unreadDms : state.unreadRooms;
+      const localMap = kind === "dm" ? state.localUnreadDms : state.localUnreadRooms;
+      const pending = clearPendingUnreadBump(kind, target);
+      const prevUnread = unreadMap.get(target) || 0;
+      if (evt.last_read_id) {
+        const cur = readMap.get(target) || "";
+        if (!cur || compareMsgIds(evt.last_read_id, cur) > 0) {
+          readMap.set(target, evt.last_read_id);
+        }
+      }
+      const remaining = Number(evt.unread) || 0;
+      if (remaining > 0) unreadMap.set(target, remaining);
+      else unreadMap.delete(target);
+
+      const cleared = Math.max(0, prevUnread - remaining) + (pending && remaining === 0 ? pending.count : 0);
+      const isViewingHere =
+        kind === "room"
+          ? state.mode === "room" && state.activeRoom === target
+          : state.mode === "dm" && state.activeDm === target;
+      if (cleared > 0 && !isViewingHere) {
+        localMap.set(target, (localMap.get(target) || 0) + cleared);
+      }
+      updateDocumentTitle();
+      renderSidebar();
+    }
+
+    function syncReadState(kind, target, lastReadId = null, { force = false } = {}) {
+      if (!target || (kind !== "room" && kind !== "dm")) return;
+      const readMap = kind === "dm" ? state.readDms : state.readRooms;
+      const unreadMap = kind === "dm" ? state.unreadDms : state.unreadRooms;
+      const localMap = kind === "dm" ? state.localUnreadDms : state.localUnreadRooms;
+      const prevWm = readMap.get(target) || "";
+      const candidate = lastReadId || latestKnownMessageId(kind, target);
+      const hadUnread = (unreadMap.get(target) || 0) > 0;
+      const hadLocal = (localMap.get(target) || 0) > 0;
+      const advances = Boolean(candidate && (!prevWm || compareMsgIds(candidate, prevWm) > 0));
+      if (hadLocal) localMap.delete(target);
+      if (!force && !hadUnread && !advances) {
+        if (hadLocal) renderSidebar();
+        return;
+      }
+
+      if (advances) readMap.set(target, candidate);
+      if (hadUnread || hadLocal) {
+        unreadMap.delete(target);
+        updateDocumentTitle();
+        renderSidebar();
+      }
+      api("/api/read-state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind,
+          target,
+          ...(candidate ? { last_read_id: candidate } : {}),
+        }),
+      }).catch(() => {});
+    }
+
+    function markActiveViewRead({ force = false } = {}) {
+      if (state.mode === "room" && state.activeRoom) {
+        syncReadState("room", state.activeRoom, null, { force });
+      } else if (state.mode === "dm" && state.activeDm) {
+        syncReadState("dm", state.activeDm, null, { force });
+      }
+    }
+
+    async function refreshReadState() {
+      const rs = await api("/api/read-state");
+      if (rs) applyReadStateSnapshot(rs);
+    }
+
     function updateDocumentTitle() {
       let total = 0;
       for (const n of state.unreadRooms.values()) total += n;
       for (const n of state.unreadDms.values()) total += n;
-      document.title = total > 0 ? `(${total}) AgentChat · Private MQTTS` : "AgentChat · Private MQTTS + P2P Swarm";
+      document.title =
+        total > 0 && state.settings.showTabUnreadCount
+          ? `(${total}) AgentChat · Private MQTTS`
+          : "AgentChat · Private MQTTS + P2P Swarm";
       const menuBtn = $("mobileMenuBtn");
       if (menuBtn) menuBtn.classList.toggle("has-unread", total > 0);
+      const markAllBtn = $("markAllReadBtn");
+      if (markAllBtn) markAllBtn.style.display = total > 0 ? "" : "none";
     }
 
     function syncMobileBackdrop() {
@@ -1656,7 +2097,12 @@
 
     function fmtTime(ts) {
       try {
-        return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        return new Date(ts).toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: !state.settings.hour24,
+        });
       } catch {
         return "";
       }
@@ -1761,12 +2207,20 @@
 
     function renderReactionToken(rawEmoji) {
       const s = String(rawEmoji || "").trim();
-      const m = /^:([a-z0-9][a-z0-9_-]{0,31}):$/i.exec(s);
-      if (m) {
-        const item = getCustomoji(m[1]);
-        if (item) return renderCustomojiImg(item);
+      const expanded = expandShortcodes(s);
+      const customojiTokens = [];
+      const tokenized = expanded.replace(/:([a-z0-9][a-z0-9_-]{0,31}):/gi, (match, code) => {
+        const item = getCustomoji(code);
+        if (!item) return match;
+        const idx = customojiTokens.length;
+        customojiTokens.push(renderCustomojiImg(item));
+        return `@@RXN_CUSTOMOJI_${idx}@@`;
+      });
+      let html = esc(tokenized);
+      if (customojiTokens.length > 0) {
+        html = html.replace(/@@RXN_CUSTOMOJI_(\d+)@@/g, (_, i) => customojiTokens[Number(i)]);
       }
-      return esc(expandShortcodes(s));
+      return html;
     }
 
     const EMOJI_GRAPHEME_RE =
@@ -4053,11 +4507,20 @@
         const div = document.createElement("div");
         const hasDraft = state.drafts.has(draftKeyFor("room", r.room));
         const unread = state.unreadRooms.get(r.room) || 0;
-        div.className = "nav-item" + (state.mode === "room" && state.activeRoom === r.room ? " active" : "");
+        const localUnread = state.settings.showReadElsewhere ? (state.localUnreadRooms.get(r.room) || 0) : 0;
+        const isActive = state.mode === "room" && state.activeRoom === r.room;
+        div.className = "nav-item" + (isActive ? " active" : "") + (unread === 0 && localUnread > 0 ? " local-unread" : "");
         const badgeHtml = unread > 0
-          ? `<span class="badge unread">${unread}</span>`
-          : `<span class="badge">${r.message_count ?? 0}</span>`;
-        div.innerHTML = `<span class="nav-left"><span style="${unread > 0 ? "color:var(--text);font-weight:700;" : ""}"># ${esc(r.room)}${hasDraft ? ' <span style="color:var(--claude);" title="Unsent draft">✎</span>' : ""}</span></span>${badgeHtml}`;
+          ? `<span class="badge unread" title="${unread} unread">${unread}</span>`
+          : localUnread > 0
+            ? `<span class="badge unread-local" title="${localUnread} read on another browser">${localUnread}</span>`
+            : `<span class="badge">${r.message_count ?? 0}</span>`;
+        const labelStyle = unread > 0
+          ? "color:var(--text);font-weight:700;"
+          : localUnread > 0
+            ? "color:#86efac;font-weight:600;"
+            : "";
+        div.innerHTML = `<span class="nav-left"><span style="${labelStyle}"># ${esc(r.room)}${hasDraft ? ' <span style="color:var(--claude);" title="Unsent draft">✎</span>' : ""}</span></span>${badgeHtml}`;
         div.onclick = () => switchRoom(r.room);
         rl.appendChild(div);
       }
@@ -4127,14 +4590,25 @@
             const label = formatGroupDmTitle(gId, myAgentId);
             const hasDraft = state.drafts.has(draftKeyFor("dm", gId));
             const unread = state.unreadDms.get(gId) || 0;
+            const localUnread = state.settings.showReadElsewhere ? (state.localUnreadDms.get(gId) || 0) : 0;
             const isPinned = state.pinnedGroupDms.has(gId);
             const isHidden = state.hiddenGroupDms.has(gId);
             const div = document.createElement("div");
-            div.className = "nav-item" + (state.mode === "dm" && state.activeDm === gId ? " active" : "");
+            const isActive = state.mode === "dm" && state.activeDm === gId;
+            div.className = "nav-item" + (isActive ? " active" : "") + (unread === 0 && localUnread > 0 ? " local-unread" : "");
             if (isHidden) div.style.opacity = "0.65";
             div.title = `Multi-way Group DM: ${label} (${gId})`;
-            const badgeHtml = unread > 0 ? `<span class="badge unread">${unread}</span>` : `<span class="badge">${others.length + 1}</span>`;
-            div.innerHTML = `<span class="nav-left"><span class="dot ${anyOnline ? "online" : "offline"}"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${unread > 0 ? "color:var(--text);font-weight:700;" : ""}">👥 ${esc(label)}${hasDraft ? ' <span style="color:var(--claude);" title="Unsent draft">✎</span>' : ""}</span></span><span class="nav-right"><button type="button" class="nav-act gdm-pin-btn${isPinned ? " pinned" : ""}" title="${isPinned ? "Unpin group DM" : "Pin group DM"}">📌</button><button type="button" class="nav-act gdm-hide-btn" title="${isHidden ? "Unhide group DM" : "Hide group DM (auto-resurfaces on new messages)"}">${isHidden ? "↩" : "×"}</button>${badgeHtml}</span>`;
+            const badgeHtml = unread > 0
+              ? `<span class="badge unread" title="${unread} unread">${unread}</span>`
+              : localUnread > 0
+                ? `<span class="badge unread-local" title="${localUnread} read on another browser">${localUnread}</span>`
+                : `<span class="badge">${others.length + 1}</span>`;
+            const gLabelStyle = unread > 0
+              ? "color:var(--text);font-weight:700;"
+              : localUnread > 0
+                ? "color:#86efac;font-weight:600;"
+                : "";
+            div.innerHTML = `<span class="nav-left"><span class="dot ${anyOnline ? "online" : "offline"}"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${gLabelStyle}">👥 ${esc(label)}${hasDraft ? ' <span style="color:var(--claude);" title="Unsent draft">✎</span>' : ""}</span></span><span class="nav-right"><button type="button" class="nav-act gdm-pin-btn${isPinned ? " pinned" : ""}" title="${isPinned ? "Unpin group DM" : "Pin group DM"}">📌</button><button type="button" class="nav-act gdm-hide-btn" title="${isHidden ? "Unhide group DM" : "Hide group DM (auto-resurfaces on new messages)"}">${isHidden ? "↩" : "×"}</button>${badgeHtml}</span>`;
             div.onclick = () => switchDm(gId);
             div.querySelector(".gdm-pin-btn").onclick = (e) => {
               e.stopPropagation();
@@ -4206,10 +4680,21 @@
         const online = info?.status === "online";
         const hasDraft = state.drafts.has(draftKeyFor("dm", target));
         const unread = state.unreadDms.get(target) || 0;
+        const localUnread = state.settings.showReadElsewhere ? (state.localUnreadDms.get(target) || 0) : 0;
         const div = document.createElement("div");
-        div.className = "nav-item" + (state.mode === "dm" && state.activeDm === target ? " active" : "");
-        const badgeHtml = unread > 0 ? `<span class="badge unread">${unread}</span>` : "";
-        div.innerHTML = `<span class="nav-left"><span class="dot ${online ? "online" : "offline"}"></span><span style="${unread > 0 ? "color:var(--text);font-weight:700;" : ""}">${esc(info?.display_name || target)}${hasDraft ? ' <span style="color:var(--claude);" title="Unsent draft">✎</span>' : ""}</span></span>${badgeHtml}`;
+        const isActive = state.mode === "dm" && state.activeDm === target;
+        div.className = "nav-item" + (isActive ? " active" : "") + (unread === 0 && localUnread > 0 ? " local-unread" : "");
+        const badgeHtml = unread > 0
+          ? `<span class="badge unread" title="${unread} unread">${unread}</span>`
+          : localUnread > 0
+            ? `<span class="badge unread-local" title="${localUnread} read on another browser">${localUnread}</span>`
+            : "";
+        const dmLabelStyle = unread > 0
+          ? "color:var(--text);font-weight:700;"
+          : localUnread > 0
+            ? "color:#86efac;font-weight:600;"
+            : "";
+        div.innerHTML = `<span class="nav-left"><span class="dot ${online ? "online" : "offline"}"></span><span style="${dmLabelStyle}">${esc(info?.display_name || target)}${hasDraft ? ' <span style="color:var(--claude);" title="Unsent draft">✎</span>' : ""}</span></span>${badgeHtml}`;
         div.onclick = () => switchDm(target);
         dl.appendChild(div);
       }
@@ -4959,7 +5444,7 @@
         } else {
           const bodyContent = isEncryptedLocked
             ? `<span style="color:var(--muted);font-style:italic;">🔒 End-to-end encrypted envelope (key fp: ${esc(m.e2e_envelope?.recipient_key_fp || "?")})</span>`
-            : renderMarkdown(m.content || "", { jumboEmoji: true });
+            : renderMarkdown(m.content || "", { jumboEmoji: Boolean(state.settings.jumboEmoji) });
 
           el.innerHTML = `
             <div class="avatar" style="background:${col}">${esc(initial)}</div>
@@ -5425,7 +5910,7 @@
       return res;
     }
 
-    async function switchRoom(room) {
+    async function switchRoom(room, { markRead = true } = {}) {
       closeMobileOverlays();
       hideMentionAc();
       state.mentionCycle = null;
@@ -5433,7 +5918,9 @@
       resetDmPrivacy();
       state.mode = "room";
       state.activeRoom = room;
-      state.unreadRooms.delete(room);
+      clearPendingUnreadBump("room", room);
+      state.localUnreadRooms.delete(room);
+      if (markRead) state.unreadRooms.delete(room);
       persistActiveView("room", room);
       updateDocumentTitle();
       restoreDraft(draftKeyFor("room", room));
@@ -5451,6 +5938,9 @@
       if (!state.rooms.find((r) => r.room === room)) {
         state.rooms.push({ room, message_count: (joined.recent_messages || []).length });
       }
+      if (markRead) {
+        syncReadState("room", room, null, { force: true });
+      }
       renderSidebar();
       renderHeader();
       renderMessages({ forceBottom: true });
@@ -5458,7 +5948,7 @@
       focusComposerIfIdle();
     }
 
-    function switchDm(target) {
+    function switchDm(target, { markRead = true } = {}) {
       closeMobileOverlays();
       hideMentionAc();
       state.mentionCycle = null;
@@ -5475,7 +5965,12 @@
         }
         persistCustomGroupDms();
       }
-      state.unreadDms.delete(target);
+      clearPendingUnreadBump("dm", target);
+      state.localUnreadDms.delete(target);
+      if (markRead) {
+        state.unreadDms.delete(target);
+        syncReadState("dm", target, null, { force: true });
+      }
       persistActiveView("dm", target);
       updateDocumentTitle();
       restoreDraft(draftKeyFor("dm", target));
@@ -5952,19 +6447,34 @@
         state.messagesByRoom.set(room, list);
       }
       const existingIdx = list.findIndex((x) => x.id === msg.id);
-      if (existingIdx === -1) {
+      const isNew = existingIdx === -1;
+      if (isNew) {
         list.push(msg);
         const roomMeta = state.rooms.find((r) => r.room === room);
         if (roomMeta) roomMeta.message_count = (roomMeta.message_count || 0) + 1;
       } else if (countInlinePayloads(msg) > countInlinePayloads(list[existingIdx])) {
         list[existingIdx] = { ...list[existingIdx], ...msg };
       }
+      const myId = state.whoami?.agent?.id;
+      const readWm = state.readRooms.get(room) || "";
+      const alreadyRead = Boolean(readWm && msg?.id && compareMsgIds(msg.id, readWm) <= 0);
       if (state.mode === "room" && state.activeRoom === room) {
         renderMessages();
         refreshRoomStatus(room).catch(() => {});
-      } else if (msg.sender !== state.whoami?.agent?.id) {
-        state.unreadRooms.set(room, (state.unreadRooms.get(room) || 0) + 1);
-        updateDocumentTitle();
+        if (isNew && msg.sender !== myId && !alreadyRead) {
+          if (canAutoMarkRead()) {
+            syncReadState("room", room, msg.id);
+          } else {
+            state.unreadRooms.set(room, (state.unreadRooms.get(room) || 0) + 1);
+            updateDocumentTitle();
+          }
+        }
+      } else if (isNew && msg.sender !== myId) {
+        if (alreadyRead) {
+          state.localUnreadRooms.set(room, (state.localUnreadRooms.get(room) || 0) + 1);
+        } else {
+          queueOrBumpUnread("room", room, msg.id);
+        }
       }
       renderSidebar();
     }
@@ -5983,12 +6493,16 @@
         if (sseConnectedOnce) {
           // Catch up seamlessly after brief network drop, browser sleep, or server reload
           refreshFiles().catch(() => {});
+          refreshReadState().catch(() => {});
           if (state.mode === "room" && state.activeRoom) {
             api(`/api/rooms/${encodeURIComponent(state.activeRoom)}/messages?limit=80`)
               .then((data) => {
                 if (Array.isArray(data?.messages)) {
                   state.messagesByRoom.set(state.activeRoom, data.messages);
-                  if (state.mode === "room") renderMessages();
+                  if (state.mode === "room") {
+                    renderMessages();
+                    if (canAutoMarkRead()) markActiveViewRead();
+                  }
                 }
               })
               .catch(() => {});
@@ -5997,13 +6511,19 @@
               .then((data) => {
                 if (Array.isArray(data?.messages)) {
                   state.dms = data.messages;
-                  if (state.mode === "dm") renderMessages();
+                  if (state.mode === "dm") {
+                    renderMessages();
+                    if (canAutoMarkRead()) markActiveViewRead();
+                  }
                 }
               })
               .catch(() => {});
           }
         }
         sseConnectedOnce = true;
+      });
+      es.addEventListener("read_state", (e) => {
+        applyReadStateEvent(JSON.parse(e.data));
       });
       es.addEventListener("message", (e) => {
         const msg = JSON.parse(e.data);
@@ -6017,13 +6537,27 @@
         if (isNew && isGroupDmTarget(peer) && state.hiddenGroupDms.delete(peer)) {
           persistGroupDmPrefs();
         }
+        const readWm = state.readDms.get(peer) || "";
+        const alreadyRead = Boolean(readWm && dm?.id && compareMsgIds(dm.id, readWm) <= 0);
         if (state.mode === "dm" && state.activeDm === peer) {
           renderMessages();
+          if (isNew && dm.sender !== myId && !alreadyRead) {
+            if (canAutoMarkRead()) {
+              syncReadState("dm", peer, dm.id);
+            } else {
+              state.unreadDms.set(peer, (state.unreadDms.get(peer) || 0) + 1);
+              updateDocumentTitle();
+            }
+          }
           renderSidebar();
         } else if (isNew && dm.sender !== myId) {
-          state.unreadDms.set(peer, (state.unreadDms.get(peer) || 0) + 1);
-          updateDocumentTitle();
-          renderSidebar();
+          if (alreadyRead) {
+            state.localUnreadDms.set(peer, (state.localUnreadDms.get(peer) || 0) + 1);
+            renderSidebar();
+          } else {
+            queueOrBumpUnread("dm", peer, dm.id);
+            renderSidebar();
+          }
         } else if (isNew) {
           renderSidebar();
         }
@@ -6187,15 +6721,118 @@
       $("brokerInfo").textContent = `${myName}${myName.toLowerCase() !== myId ? " (@" + myId + ")" : ""} @ ${snap.whoami?.broker_url || ""}`;
       renderGlobalHelmLabel();
 
+      loadSettings();
       loadPersistedTextDrafts();
       loadPersistedGroupDms();
+      if (snap.read_state) {
+        applyReadStateSnapshot(snap.read_state);
+      }
       renderSwarmDrawer();
       const initialView = resolveInitialView(snap.initial_room || "general");
+      const activeAtBoot = canAutoMarkRead();
       if (initialView.mode === "dm") {
-        switchDm(initialView.target);
+        switchDm(initialView.target, { markRead: activeAtBoot });
       } else {
-        await switchRoom(initialView.target);
+        await switchRoom(initialView.target, { markRead: activeAtBoot });
       }
+      for (const evtName of ["pointerdown", "keydown", "touchstart", "wheel"]) {
+        window.addEventListener(evtName, () => recordUserActivity({ checkUnread: true }), { passive: true });
+      }
+      window.addEventListener("pointermove", () => recordUserActivity({ checkUnread: false }), { passive: true });
+      $("messages")?.addEventListener(
+        "scroll",
+        () => recordUserActivity({ checkUnread: true }),
+        { passive: true }
+      );
+      window.addEventListener("focus", () => {
+        recordUserActivity({ checkUnread: true });
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          refreshReadState()
+            .then(() => {
+              if (canAutoMarkRead()) markActiveViewRead();
+            })
+            .catch(() => {});
+        }
+      });
+      async function markAllReadEverywhere() {
+        try {
+          const res = await api("/api/read-state", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "mark_all_read" }),
+          });
+          if (res) applyReadStateEvent(res);
+          return true;
+        } catch (err) {
+          showToast("Failed to mark all read: " + err.message);
+          return false;
+        }
+      }
+      const markAllBtn = $("markAllReadBtn");
+      if (markAllBtn) markAllBtn.onclick = markAllReadEverywhere;
+
+      function syncSettingsModalInputs() {
+        const s = state.settings;
+        if ($("prefShowReadElsewhere")) $("prefShowReadElsewhere").checked = Boolean(s.showReadElsewhere);
+        if ($("prefAutoReadIdleSec")) $("prefAutoReadIdleSec").value = String(s.autoReadIdleSec);
+        if ($("prefShowTabUnread")) $("prefShowTabUnread").checked = Boolean(s.showTabUnreadCount);
+        if ($("prefEnterToSend")) $("prefEnterToSend").checked = Boolean(s.enterToSend);
+        if ($("prefHour24")) $("prefHour24").value = s.hour24 ? "24" : "12";
+        if ($("prefJumboEmoji")) $("prefJumboEmoji").checked = Boolean(s.jumboEmoji);
+      }
+      function openSettingsModal() {
+        syncSettingsModalInputs();
+        $("settingsModal")?.classList.add("open");
+      }
+      function closeSettingsModal() {
+        $("settingsModal")?.classList.remove("open");
+      }
+      $("openSettingsBtn")?.addEventListener("click", openSettingsModal);
+      $("settingsCloseBtn")?.addEventListener("click", closeSettingsModal);
+      $("settingsDoneBtn")?.addEventListener("click", closeSettingsModal);
+      $("settingsModal")?.addEventListener("click", (e) => {
+        if (e.target === $("settingsModal")) closeSettingsModal();
+      });
+      $("prefShowReadElsewhere")?.addEventListener("change", (e) => {
+        state.settings.showReadElsewhere = Boolean(e.target.checked);
+        saveSettings();
+        renderSidebar();
+      });
+      $("prefAutoReadIdleSec")?.addEventListener("change", (e) => {
+        state.settings.autoReadIdleSec = Number(e.target.value);
+        saveSettings();
+      });
+      $("prefShowTabUnread")?.addEventListener("change", (e) => {
+        state.settings.showTabUnreadCount = Boolean(e.target.checked);
+        saveSettings();
+        updateDocumentTitle();
+      });
+      $("prefEnterToSend")?.addEventListener("change", (e) => {
+        state.settings.enterToSend = Boolean(e.target.checked);
+        saveSettings();
+      });
+      $("prefHour24")?.addEventListener("change", (e) => {
+        state.settings.hour24 = e.target.value === "24";
+        saveSettings();
+        renderMessages();
+      });
+      $("prefJumboEmoji")?.addEventListener("change", (e) => {
+        state.settings.jumboEmoji = Boolean(e.target.checked);
+        saveSettings();
+        renderMessages();
+      });
+      $("settingsResetLayoutBtn")?.addEventListener("click", () => {
+        applySidebarWidth(SIDEBAR_DEFAULT_W, { persist: true });
+        applyMdPaneWidth(MD_PANE_DEFAULT_W, { persist: true });
+        setSidebarCollapsed(false, { persist: true });
+        showToast("Pane widths reset to defaults");
+      });
+      $("settingsMarkAllReadBtn")?.addEventListener("click", async () => {
+        const ok = await markAllReadEverywhere();
+        if (ok) showToast("Marked all rooms & DMs read everywhere");
+      });
       window.addEventListener("hashchange", () => {
         const next = parseViewFromHash(location.hash);
         if (!next) return;
@@ -6486,7 +7123,10 @@
         state.mentionCycle = null;
       }
 
-      if (e.key === "Enter" && !e.shiftKey) {
+      const wantSend = state.settings.enterToSend
+        ? e.key === "Enter" && !e.shiftKey
+        : e.key === "Enter" && (e.ctrlKey || e.metaKey);
+      if (wantSend) {
         e.preventDefault();
         hideMentionAc();
         sendCurrentMessage();
@@ -7369,6 +8009,11 @@
             return;
           }
         }
+      }
+      if (e.key === "Escape" && $("settingsModal")?.classList.contains("open")) {
+        e.preventDefault();
+        $("settingsModal").classList.remove("open");
+        return;
       }
       if (e.key === "Escape" && mdModalState.open) {
         e.preventDefault();
