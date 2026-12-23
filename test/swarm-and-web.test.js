@@ -1930,10 +1930,221 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
       const html = await (await fetch(`${webUrl}/`)).text();
       assert.ok(html.includes('id="settingsScopeAccountBtn"'));
       assert.ok(html.includes('id="settingsScopeLocalBtn"'));
+      assert.ok(html.includes(".gdm-modal.settings-modal { width: min(860px, 94vw);"));
       assert.ok(html.includes("grid-template-columns: repeat(2, minmax(0, 1fr))"));
+
+      // Verify @mention completion prioritizes active 1:1 and Group DM peers before other agents
+      const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+      assert.ok(scriptMatch);
+      new vm.Script(scriptMatch[1], { filename: "index.html" });
+      const extractFn = (name) => {
+        const start = scriptMatch[1].indexOf(`function ${name}(`);
+        assert.ok(start >= 0, `Missing function ${name}`);
+        let depth = 0;
+        let inBody = false;
+        for (let i = start; i < scriptMatch[1].length; i++) {
+          const ch = scriptMatch[1][i];
+          if (ch === "{") {
+            depth++;
+            inBody = true;
+          } else if (ch === "}") {
+            depth--;
+            if (inBody && depth === 0) return scriptMatch[1].slice(start, i + 1);
+          }
+        }
+        throw new Error(`Unterminated function ${name}`);
+      };
+      const mentionSandbox = {
+        EMOJI_SHORTCODES: {},
+        compactShortcodeKey: (s) => s,
+        state: {
+          mode: "dm",
+          activeRoom: "general",
+          activeDm: "gdm:alpha-two,beta,human",
+          whoami: { agent: { id: "human" } },
+          roomStatus: new Map(),
+          onlineAgents: new Map([
+            ["alpha", { agent: "alpha", display_name: "Alpha", status: "online" }],
+            ["alpha-one", { agent: "alpha-one", display_name: "Alpha One", status: "online" }],
+            ["alpha-two", { agent: "alpha-two", display_name: "Alpha Two", status: "online" }],
+            ["beta", { agent: "beta", display_name: "Beta", status: "online" }],
+            ["beta-helper", { agent: "beta-helper", display_name: "Beta Helper", status: "online" }],
+            ["gamma", { agent: "gamma", display_name: "Gamma", status: "online" }],
+            ["human", { agent: "human", display_name: "Human", status: "online" }],
+          ]),
+          configuredAgents: ["alpha", "beta", "gamma"],
+          customoji: new Map(),
+          customojiCompact: new Map(),
+          rooms: [],
+          messagesByRoom: new Map(),
+        },
+      };
+      vm.runInNewContext(
+        [
+          extractFn("isGroupDmTarget"),
+          extractFn("parseGroupDmMembers"),
+          extractFn("getMentionCandidates"),
+          extractFn("getChannelCandidates"),
+          extractFn("matchMentionCandidates"),
+        ].join("\n"),
+        mentionSandbox
+      );
+
+      // Group DM: @alpha puts alpha-two (DM member) first before alpha & alpha-one
+      const gdmAlpha = mentionSandbox.matchMentionCandidates("alpha", "@");
+      assert.equal(gdmAlpha[0].id, "alpha-two");
+      assert.equal(gdmAlpha[1].id, "alpha");
+
+      // Group DM: empty @ puts both DM peers (alpha-two, beta) first, not self (human)
+      const gdmEmpty = mentionSandbox.matchMentionCandidates("", "@");
+      assert.deepEqual(
+        Array.from(gdmEmpty.slice(0, 2), (m) => m.id),
+        ["alpha-two", "beta"]
+      );
+
+      // Group DM: substring query matching a DM peer still ranks the DM peer first
+      const gdmSub = mentionSandbox.matchMentionCandidates("two", "@");
+      assert.equal(gdmSub[0].id, "alpha-two");
+
+      // Group DM: non-member query still completes normally
+      const gdmGamma = mentionSandbox.matchMentionCandidates("gam", "@");
+      assert.equal(gdmGamma[0].id, "gamma");
+
+      // 1:1 DM (even with offline peer): peer ranks first
+      mentionSandbox.state.activeDm = "alpha-offline";
+      const dmOffline = mentionSandbox.matchMentionCandidates("alpha", "@");
+      assert.equal(dmOffline[0].id, "alpha-offline");
     } finally {
       sseAbort.abort();
       await pumpSse;
     }
+  });
+
+  it("paginates older 1:1 and Group DMs from persisted disk history past localBufferLimit and serves older inline attachments", async () => {
+    const dmLogPath = humanNode._dmLogPath();
+    assert.ok(dmLogPath, "Expected humanNode to have a persisted DM log path");
+
+    // Seed 5 historical 1:1 DMs + 3 Group DMs directly into human.jsonl with oldest IDs that are NOT in memory
+    const bigPng = Buffer.concat([
+      Buffer.from("89504e470d0a1a0a", "hex"),
+      Buffer.alloc(6000, 0x42),
+    ]);
+    const histDirect = [];
+    for (let i = 1; i <= 5; i++) {
+      const id = `100000000000${i}-histdm0${i}`;
+      histDirect.push({
+        id,
+        dm: true,
+        sender: i % 2 === 0 ? "human" : "claude",
+        target: i % 2 === 0 ? "claude" : "human",
+        display_name: i % 2 === 0 ? "Human" : "Claude",
+        content: `historical-direct-dm-${i} 🎉`,
+        attachments:
+          i === 1
+            ? [
+                {
+                  kind: "inline_image",
+                  name: "ancient-dm.png",
+                  mime: "image/png",
+                  size: bigPng.length,
+                  data_base64: bigPng.toString("base64"),
+                },
+              ]
+            : [],
+        ts: new Date(1000000000000 + i * 1000).toISOString(),
+      });
+    }
+    const histGroupId = "gdm:claude,codex,human";
+    const histGroup = [];
+    for (let i = 1; i <= 3; i++) {
+      const id = `100000000001${i}-histgd0${i}`;
+      histGroup.push({
+        id,
+        dm: true,
+        group_id: histGroupId,
+        participants: ["claude", "codex", "human"],
+        sender: "codex",
+        target: histGroupId,
+        display_name: "Codex",
+        content: `historical-group-dm-${i}`,
+        attachments: [],
+        ts: new Date(1000000000010 + i * 1000).toISOString(),
+      });
+    }
+    fs.mkdirSync(path.dirname(dmLogPath), { recursive: true });
+    fs.appendFileSync(
+      dmLogPath,
+      [...histDirect, ...histGroup].map((m) => JSON.stringify(m)).join("\n") + "\n",
+      "utf8"
+    );
+
+    // Page 1: direct_only=1 returns only 1:1 DMs (not group DMs) with has_more=true
+    const p1 = await (
+      await fetch(`${webUrl}/api/dms?from=claude&direct_only=1&limit=2&before_id=1000000000006-zzzzzzzz&inline=url`)
+    ).json();
+    assert.equal(p1.count, 2);
+    assert.equal(p1.has_more, true);
+    assert.deepEqual(
+      p1.messages.map((m) => m.id),
+      [histDirect[3].id, histDirect[4].id]
+    );
+    assert.ok(p1.messages.every((m) => !m.group_id));
+
+    // Page 2: walk further back with before_id
+    const p2 = await (
+      await fetch(
+        `${webUrl}/api/dms?from=claude&direct_only=1&limit=2&before_id=${encodeURIComponent(p1.messages[0].id)}&inline=url`
+      )
+    ).json();
+    assert.equal(p2.count, 2);
+    assert.equal(p2.has_more, true);
+    assert.deepEqual(
+      p2.messages.map((m) => m.id),
+      [histDirect[1].id, histDirect[2].id]
+    );
+
+    // Page 3: oldest message reached -> has_more=false, inline image externalized to URL and servable from disk
+    const p3 = await (
+      await fetch(
+        `${webUrl}/api/dms?from=claude&direct_only=1&limit=2&before_id=${encodeURIComponent(p2.messages[0].id)}&inline=url`
+      )
+    ).json();
+    assert.equal(p3.count, 1);
+    assert.equal(p3.has_more, false);
+    assert.equal(p3.messages[0].id, histDirect[0].id);
+    assert.equal(p3.messages[0].content, "historical-direct-dm-1 🎉");
+    const attUrl = p3.messages[0].attachments?.[0]?.inline_url;
+    assert.ok(attUrl && attUrl.includes("/api/attachments/inline?"), `Expected inline URL, got ${attUrl}`);
+
+    const imgRes = await fetch(`${webUrl}${attUrl}`);
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get("content-type"), "image/png");
+    assert.deepEqual(Buffer.from(await imgRes.arrayBuffer()), bigPng);
+
+    // Group DM pagination with before_id
+    const g1 = await (
+      await fetch(`${webUrl}/api/dms?group_id=${encodeURIComponent(histGroupId)}&limit=2&before_id=1000000000019-zzzzzzzz&inline=url`)
+    ).json();
+    assert.equal(g1.count, 2);
+    assert.equal(g1.has_more, true);
+    assert.deepEqual(
+      g1.messages.map((m) => m.id),
+      [histGroup[1].id, histGroup[2].id]
+    );
+
+    const g2 = await (
+      await fetch(
+        `${webUrl}/api/dms?group_id=${encodeURIComponent(histGroupId)}&limit=2&before_id=${encodeURIComponent(g1.messages[0].id)}&inline=url`
+      )
+    ).json();
+    assert.equal(g2.count, 1);
+    assert.equal(g2.has_more, false);
+    assert.equal(g2.messages[0].id, histGroup[0].id);
+
+    // Verify Web UI hooks for DM pagination
+    const html = await (await fetch(`${webUrl}/`)).text();
+    assert.ok(html.includes("dmPagination: new Map()"));
+    assert.ok(html.includes("async function loadOlderDmMessages("));
+    assert.ok(html.includes("Beginning of DM with @"));
   });
 });

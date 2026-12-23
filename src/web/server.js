@@ -1592,11 +1592,15 @@ export class WebChatServer {
 
       let foundMsg = null;
       if (scope === "dm") {
-        const stored = (activeNode.dmMessages || []).find((m) => m?.id === msgId);
-        if (stored && !stored.burned) {
-          const view = activeNode._decryptDmIfPossible(stored, true);
-          const [enriched] = activeNode._enrichInlineFiles([view]);
-          foundMsg = enriched || view;
+        if (typeof activeNode.findDirectMessageById === "function") {
+          foundMsg = activeNode.findDirectMessageById(msgId, { decrypt: true });
+        } else {
+          const stored = (activeNode.dmMessages || []).find((m) => m?.id === msgId);
+          if (stored && !stored.burned) {
+            const view = activeNode._decryptDmIfPossible(stored, true);
+            const [enriched] = activeNode._enrichInlineFiles([view]);
+            foundMsg = enriched || view;
+          }
         }
       } else {
         const room = String(url.searchParams.get("room") || "").trim();
@@ -1953,12 +1957,20 @@ export class WebChatServer {
     if (method === "GET" && pathname === "/api/dms") {
       const groupId = url.searchParams.get("group_id") || null;
       const from = url.searchParams.get("from") || null;
+      const before_id = url.searchParams.get("before_id") || null;
+      const after_id = url.searchParams.get("after_id") || null;
+      const direct_only =
+        url.searchParams.get("direct_only") === "1" || url.searchParams.get("direct_only") === "true";
       const limit = Number(url.searchParams.get("limit")) || 100;
       const inlineUrlMode = url.searchParams.get("inline") === "url";
       const data = await activeNode.readDirectMessages({
         limit,
+        before_id,
+        after_id,
         group_id: groupId,
         from: groupId ? null : from,
+        direct_only: groupId ? false : direct_only,
+        updateCursor: !before_id,
         omit_inline_data: false,
       });
       if (inlineUrlMode && Array.isArray(data?.messages)) {

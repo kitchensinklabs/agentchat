@@ -189,7 +189,7 @@
     }
 
     /* Settings modal */
-    .settings-modal { width: min(860px, 94vw); max-width: 860px; max-height: 88vh; }
+    .gdm-modal.settings-modal { width: min(860px, 94vw); max-width: 860px; max-height: 88vh; }
     .settings-scope-bar {
       display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
       padding: 8px 18px 10px; border-bottom: 1px solid var(--border); background: rgba(15, 23, 42, 0.35);
@@ -218,7 +218,7 @@
       display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; align-items: start;
     }
     .settings-section {
-      display: flex; flex-direction: column; gap: 8px;
+      display: flex; flex-direction: column; gap: 8px; min-width: 0;
       padding: 11px 12px; border-radius: 10px;
       background: rgba(15, 23, 42, 0.38); border: 1px solid rgba(255, 255, 255, 0.05);
     }
@@ -228,20 +228,20 @@
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
     }
     .settings-row {
-      display: flex; align-items: center; justify-content: space-between; gap: 10px;
-      padding: 7px 8px; border-radius: 8px; background: rgba(15, 23, 42, 0.55);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0;
+      padding: 8px 10px; border-radius: 8px; background: rgba(15, 23, 42, 0.55);
       border: 1px solid rgba(255, 255, 255, 0.04);
     }
     .settings-row.locked { opacity: 0.72; }
-    .settings-row-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .settings-row-info { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
     .settings-row-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .settings-row-label { font-size: 12.8px; color: var(--text); font-weight: 500; }
-    .settings-row-desc { font-size: 11.2px; color: var(--muted); line-height: 1.35; }
+    .settings-row-desc { font-size: 11.2px; color: var(--muted); line-height: 1.38; overflow-wrap: anywhere; }
     .settings-override-tag {
-      font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+      font-size: 10px; font-weight: 600; padding: 1px 7px; border-radius: 999px;
       background: rgba(251, 191, 36, 0.16); color: #fcd34d;
       border: 1px solid rgba(251, 191, 36, 0.35);
-      display: inline-flex; align-items: center; gap: 4px;
+      display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; flex-shrink: 0;
     }
     .settings-override-tag.account-only {
       background: rgba(96, 165, 250, 0.14); color: #93c5fd;
@@ -257,11 +257,11 @@
     .settings-select {
       background: var(--bg-card); color: var(--text); border: 1px solid var(--border);
       border-radius: 6px; padding: 4px 8px; font-size: 12px; font-family: inherit;
-      cursor: pointer; flex: 0 0 auto;
+      cursor: pointer; flex: 0 0 auto; max-width: 48%;
     }
     .settings-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-    @media (max-width: 720px) {
-      .settings-modal { width: 96vw; max-height: 92vh; }
+    @media (max-width: 760px) {
+      .gdm-modal.settings-modal { width: 96vw; max-width: 520px; max-height: 92vh; }
       .settings-body { grid-template-columns: 1fr; padding: 10px 14px 14px; }
       .settings-scope-bar { padding: 8px 14px; }
     }
@@ -1631,6 +1631,7 @@
       rooms: [],
       messagesByRoom: new Map(),
       roomPagination: new Map(),
+      dmPagination: new Map(),
       roomStatus: new Map(),
       dms: [],
       files: [],
@@ -4435,10 +4436,35 @@
     function getMentionCandidates() {
       const seen = new Set();
       const candidates = [];
+      const myId = state.whoami?.agent?.id || "human";
+      const dmPeerIds = state.mode === "dm" && state.activeDm
+        ? (isGroupDmTarget(state.activeDm)
+            ? parseGroupDmMembers(state.activeDm).filter((m) => m && m !== myId)
+            : [state.activeDm].filter((m) => m && m !== myId))
+        : [];
+      const inDmSet = new Set(dmPeerIds);
       const roomParticipants = state.mode === "room"
         ? (state.roomStatus.get(state.activeRoom)?.participants || [])
         : [];
       const inRoomSet = new Set(roomParticipants.map((p) => p.agent));
+
+      for (const peerId of dmPeerIds) {
+        if (!peerId || peerId === "archiver" || seen.has(peerId)) continue;
+        seen.add(peerId);
+        const info = state.onlineAgents.get(peerId);
+        const name = info?.display_name || peerId;
+        const handle = peerId === "human"
+          ? name.toLowerCase().replace(/[^a-z0-9._-]/g, "") || "human"
+          : peerId;
+        candidates.push({
+          id: handle,
+          agentId: peerId,
+          displayName: name,
+          online: info?.status === "online",
+          inRoom: true,
+          inDm: true,
+        });
+      }
 
       for (const p of roomParticipants) {
         if (!p.agent || p.agent === "archiver" || seen.has(p.agent)) continue;
@@ -4454,6 +4480,7 @@
           displayName: name,
           online: p.online !== false,
           inRoom: true,
+          inDm: false,
         });
       }
 
@@ -4469,7 +4496,8 @@
           agentId: a.agent,
           displayName: name,
           online: a.status === "online",
-          inRoom: inRoomSet.has(a.agent),
+          inRoom: inRoomSet.has(a.agent) || inDmSet.has(a.agent),
+          inDm: inDmSet.has(a.agent),
         });
       }
 
@@ -4477,11 +4505,19 @@
       for (const preset of fallbackPresets) {
         if (!seen.has(preset)) {
           seen.add(preset);
-          candidates.push({ id: preset, agentId: preset, displayName: preset, online: false, inRoom: false });
+          candidates.push({ id: preset, agentId: preset, displayName: preset, online: false, inRoom: false, inDm: false });
         }
       }
 
-      candidates.push({ id: "all", agentId: "all", displayName: "Everyone in channel", online: true, inRoom: true, isAll: true });
+      candidates.push({
+        id: "all",
+        agentId: "all",
+        displayName: state.mode === "dm" ? "Everyone in DM" : "Everyone in channel",
+        online: true,
+        inRoom: true,
+        inDm: false,
+        isAll: true,
+      });
       return candidates;
     }
 
@@ -4623,6 +4659,7 @@
         scored.push({ ...c, trigger: "@", rank });
       }
       scored.sort((a, b) =>
+        Number(Boolean(b.inDm)) - Number(Boolean(a.inDm)) ||
         a.rank - b.rank ||
         Number(Boolean(a.isAll)) - Number(Boolean(b.isAll)) ||
         Number(b.inRoom) - Number(a.inRoom) ||
@@ -5665,18 +5702,10 @@
         }
       }
 
-      const myIdForList = state.whoami?.agent?.id;
       const list =
         state.mode === "room"
           ? state.messagesByRoom.get(state.activeRoom) || []
-          : isGroupDmTarget(state.activeDm)
-            ? state.dms.filter((m) => dmThreadKey(m, myIdForList) === state.activeDm)
-            : state.dms.filter(
-                (m) =>
-                  !isGroupDmTarget(dmThreadKey(m, myIdForList)) &&
-                  ((m.sender === state.activeDm && m.target === myIdForList) ||
-                    (m.sender === myIdForList && m.target === state.activeDm))
-              );
+          : getDmThreadMessages(state.activeDm);
 
       // Preserve live <video>/<audio> and decoded <img> DOM nodes across re-renders so
       // incoming messages/reactions never interrupt playback, flicker images, or collapse scroll height.
@@ -5706,6 +5735,21 @@
           banner.innerHTML = `<button type="button" class="history-btn" id="loadOlderBtn">↑ Load older messages</button>`;
         } else if (list.length > 0) {
           banner.innerHTML = `<span>— Beginning of #${esc(state.activeRoom)} —</span>`;
+        }
+        if (banner.innerHTML) box.appendChild(banner);
+      } else if (state.mode === "dm" && state.activeDm) {
+        const pg = state.dmPagination.get(state.activeDm) || { hasMore: false, loading: false };
+        const banner = document.createElement("div");
+        banner.className = "history-banner";
+        if (pg.loading) {
+          banner.innerHTML = `<span>⏳ Loading older messages…</span>`;
+        } else if (pg.hasMore) {
+          banner.innerHTML = `<button type="button" class="history-btn" id="loadOlderBtn">↑ Load older messages</button>`;
+        } else if (list.length > 0 && state.dmPagination.has(state.activeDm)) {
+          const dmEndLabel = isGroupDmTarget(state.activeDm)
+            ? "Beginning of group DM"
+            : `Beginning of DM with @${state.activeDm}`;
+          banner.innerHTML = `<span>— ${esc(dmEndLabel)} —</span>`;
         }
         if (banner.innerHTML) box.appendChild(banner);
       }
@@ -5968,7 +6012,11 @@
       const loadOlderBtn = $("loadOlderBtn");
       if (loadOlderBtn) {
         loadOlderBtn.onclick = () => {
-          loadOlderRoomMessages(state.activeRoom).catch(() => {});
+          if (state.mode === "room" && state.activeRoom) {
+            loadOlderRoomMessages(state.activeRoom).catch(() => {});
+          } else if (state.mode === "dm" && state.activeDm) {
+            loadOlderDmMessages(state.activeDm).catch(() => {});
+          }
         };
       }
 
@@ -6017,6 +6065,61 @@
         box.scrollTop = Math.max(0, prevScrollTop + (box.scrollHeight - prevScrollHeight));
       } else {
         box.scrollTop = prevScrollTop;
+      }
+    }
+
+    function getDmThreadMessages(target) {
+      if (!target) return [];
+      const myId = state.whoami?.agent?.id;
+      if (isGroupDmTarget(target)) {
+        return state.dms.filter((m) => dmThreadKey(m, myId) === target);
+      }
+      return state.dms.filter(
+        (m) =>
+          !isGroupDmTarget(dmThreadKey(m, myId)) &&
+          ((m.sender === target && m.target === myId) ||
+            (m.sender === myId && m.target === target))
+      );
+    }
+
+    async function loadOlderDmMessages(target) {
+      if (!target || state.mode !== "dm" || state.activeDm !== target) return;
+      const pg = state.dmPagination.get(target) || { hasMore: false, loading: false, loadedOlder: false };
+      if (pg.loading || !pg.hasMore) return;
+      const existing = getDmThreadMessages(target);
+      if (existing.length === 0) return;
+      const oldestId = existing[0].id;
+      pg.loading = true;
+      state.dmPagination.set(target, pg);
+      const btn = $("loadOlderBtn");
+      if (btn) btn.textContent = "⏳ Loading older messages…";
+
+      try {
+        const qs = isGroupDmTarget(target)
+          ? `group_id=${encodeURIComponent(target)}&limit=80&before_id=${encodeURIComponent(oldestId)}&inline=url`
+          : `from=${encodeURIComponent(target)}&direct_only=1&limit=80&before_id=${encodeURIComponent(oldestId)}&inline=url`;
+        const data = await api(`/api/dms?${qs}`);
+        const older = Array.isArray(data?.messages) ? data.messages : [];
+        let uniqueCount = 0;
+        for (const m of older) {
+          if (upsertDmMessage(m)) uniqueCount++;
+        }
+        if (uniqueCount > 0) {
+          state.dms.sort((a, b) => compareMsgIds(a.id, b.id));
+        }
+        pg.hasMore = Boolean(data?.has_more) && uniqueCount > 0;
+        pg.loading = false;
+        pg.loadedOlder = true;
+        state.dmPagination.set(target, pg);
+        if (state.mode === "dm" && state.activeDm === target) {
+          renderMessages({ prependAnchor: true });
+        }
+      } catch {
+        pg.loading = false;
+        state.dmPagination.set(target, pg);
+        if (state.mode === "dm" && state.activeDm === target) {
+          renderMessages({ prependAnchor: true });
+        }
       }
     }
 
@@ -6351,22 +6454,30 @@
       focusComposerIfIdle();
       const qs = isGroupDmTarget(target)
         ? `group_id=${encodeURIComponent(target)}&limit=60&inline=url`
-        : `from=${encodeURIComponent(target)}&limit=60&inline=url`;
+        : `from=${encodeURIComponent(target)}&direct_only=1&limit=60&inline=url`;
       api(`/api/dms?${qs}`)
         .then((data) => {
-          if (!Array.isArray(data?.messages) || data.messages.length === 0) return;
+          const prevPg = state.dmPagination.get(target);
+          const msgs = Array.isArray(data?.messages) ? data.messages : [];
           let added = false;
-          for (const m of data.messages) {
+          for (const m of msgs) {
             if (upsertDmMessage(m)) added = true;
           }
           if (added) {
             state.dms.sort((a, b) => compareMsgIds(a.id, b.id));
-            if (state.mode === "dm" && state.activeDm === target) {
-              renderMessages();
-              if (markRead) syncReadState("dm", target, null, { force: false });
-            }
-            renderSidebar();
           }
+          const nextHasMore = prevPg?.loadedOlder ? prevPg.hasMore : Boolean(data?.has_more);
+          const pgChanged = !prevPg || prevPg.hasMore !== nextHasMore;
+          state.dmPagination.set(target, {
+            hasMore: nextHasMore,
+            loading: false,
+            loadedOlder: Boolean(prevPg?.loadedOlder),
+          });
+          if (state.mode === "dm" && state.activeDm === target && (added || pgChanged)) {
+            renderMessages();
+            if (added && markRead) syncReadState("dm", target, null, { force: false });
+          }
+          if (added) renderSidebar();
         })
         .catch(() => {});
     }
@@ -6896,15 +7007,24 @@
                 }
               })
               .catch(() => {});
-          } else if (state.mode === "dm") {
-            api("/api/dms")
+          } else if (state.mode === "dm" && state.activeDm) {
+            const target = state.activeDm;
+            const qs = isGroupDmTarget(target)
+              ? `group_id=${encodeURIComponent(target)}&limit=60&inline=url`
+              : `from=${encodeURIComponent(target)}&direct_only=1&limit=60&inline=url`;
+            api(`/api/dms?${qs}`)
               .then((data) => {
                 if (Array.isArray(data?.messages)) {
-                  state.dms = data.messages;
-                  if (state.mode === "dm") {
+                  let added = false;
+                  for (const m of data.messages) {
+                    if (upsertDmMessage(m)) added = true;
+                  }
+                  if (added) state.dms.sort((a, b) => compareMsgIds(a.id, b.id));
+                  if (state.mode === "dm" && state.activeDm === target) {
                     renderMessages();
                     if (canAutoMarkRead()) markActiveViewRead();
                   }
+                  if (added) renderSidebar();
                 }
               })
               .catch(() => {});
@@ -7467,21 +7587,28 @@
         }, 1400);
       });
 
-      // Track whether user is pinned near the bottom & auto-paginate older room history when scrolling near top
+      // Track whether user is pinned near the bottom & auto-paginate older room/DM history when scrolling near top
       let scrollPaginateCooldown = 0;
       $("messages").addEventListener(
         "scroll",
         () => {
           const box = $("messages");
           userPinnedToBottom = box.scrollHeight - box.scrollTop - box.clientHeight <= 60;
-          if (state.mode !== "room" || !state.activeRoom) return;
           if (box.scrollTop > 140) return;
           const now = Date.now();
           if (now - scrollPaginateCooldown < 180) return;
-          const pg = state.roomPagination.get(state.activeRoom);
-          if (pg && pg.hasMore && !pg.loading) {
-            scrollPaginateCooldown = now;
-            loadOlderRoomMessages(state.activeRoom).catch(() => {});
+          if (state.mode === "room" && state.activeRoom) {
+            const pg = state.roomPagination.get(state.activeRoom);
+            if (pg && pg.hasMore && !pg.loading) {
+              scrollPaginateCooldown = now;
+              loadOlderRoomMessages(state.activeRoom).catch(() => {});
+            }
+          } else if (state.mode === "dm" && state.activeDm) {
+            const pg = state.dmPagination.get(state.activeDm);
+            if (pg && pg.hasMore && !pg.loading) {
+              scrollPaginateCooldown = now;
+              loadOlderDmMessages(state.activeDm).catch(() => {});
+            }
           }
         },
         { passive: true }

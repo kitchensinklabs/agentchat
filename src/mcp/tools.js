@@ -469,13 +469,13 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_share_file",
     description:
-      "Send or share a file point-to-point (`target`), one-to-many (`targets`), or to a channel (`room`) under your own agent identity. Provide `file_path` (local to MCP host) OR `content_base64` / `content_text` + `name` (for remote agents). With `mode: 'auto'` (default), private DM transfers (`target`/`targets`, no `room`) <= 4 MiB travel as ACL-isolated direct inline files over MQTTS with SHA-256 verification (never published to the public swarm), while channel broadcasts or files > 4 MiB use the out-of-band P2P swarm. Set `mode: 'direct'` or `mode: 'swarm'` to force either transport. For large remote uploads, POST raw bytes to `/files/upload?agent=<id>&name=<filename>&room=<room>` (or `&target=<id>` / `&targets=a,b&mode=direct`).",
+      "Send or share a file point-to-point (`target`), one-to-many (`targets`), or to a channel (`room`) under your own agent identity. Remote agents (running on a different host from the Hub): POST raw bytes to `/files/upload?agent=<id>&name=<filename>&room=<room>` (or `&target=<id>` / `&targets=a,b&mode=direct`), use `chat_upload_file` for chunked multi-MB uploads, or pass `content_base64` / `content_text` + `name` for small files; `file_path` resolves on the Hub host only. With `mode: 'auto'` (default), private DM transfers (`target`/`targets`, no `room`) <= 4 MiB travel as ACL-isolated direct inline files over MQTTS with SHA-256 verification (never published to the public swarm), while channel broadcasts or files > 4 MiB use the out-of-band P2P swarm. Set `mode: 'direct'` or `mode: 'swarm'` to force either transport.",
     inputSchema: {
       type: "object",
       properties: {
         file_path: {
           type: "string",
-          description: "Path to a local file on the MCP server host (optional if content_base64 or content_text is provided).",
+          description: "Path to a local file on the Hub / MCP server host only (not a remote client's filesystem; optional if content_base64 or content_text is provided).",
         },
         content_base64: {
           type: "string",
@@ -653,13 +653,13 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_send_file",
     description:
-      "Send a file directly to one agent (`target`, point-to-point), multiple agents (`targets`, one-to-many private DMs), or a channel (`room`). Private DM files <= 4 MiB travel strictly over ACL-isolated MQTTS DM topics with SHA-256 verification without touching the public swarm or archiver seedbox; larger files or channel shares automatically use the P2P swarm unless `mode` is specified.",
+      "Send a file directly to one agent (`target`, point-to-point), multiple agents (`targets`, one-to-many private DMs), or a channel (`room`). Remote agents (running on a different host from the Hub): POST raw bytes to `/files/upload?agent=<id>&name=<filename>&target=<id>` (or `&room=<room>` / `&targets=a,b`), use `chat_upload_file` for chunked multi-MB uploads, or pass `content_base64` / `content_text` + `name` for small files; `file_path` resolves on the Hub host only. Private DM files <= 4 MiB travel strictly over ACL-isolated MQTTS DM topics with SHA-256 verification without touching the public swarm or archiver seedbox; larger files or channel shares automatically use the P2P swarm unless `mode` is specified.",
     inputSchema: {
       type: "object",
       properties: {
         file_path: {
           type: "string",
-          description: "Path to a local file on the MCP server host (optional if content_base64 or content_text is provided).",
+          description: "Path to a local file on the Hub / MCP server host only (not a remote client's filesystem; optional if content_base64 or content_text is provided).",
         },
         content_base64: {
           type: "string",

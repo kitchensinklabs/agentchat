@@ -157,6 +157,7 @@ export class AgentChatNode extends EventEmitter {
     /** @type {Map<string, Map<string, Set<string>>>} dmMessageId -> emoji -> Set<sender> */
     this.dmReactions = new Map();
     this.lastSeenDmId = "";
+    this._dmDiskIndex = null;
     this._loadPersistedDms();
     this._loadPersistedDmReactions();
 
@@ -358,6 +359,183 @@ export class AgentChatNode extends EventEmitter {
     } catch {
       // non-fatal
     }
+  }
+
+  _getDmDiskIndex() {
+    const filePath = this._dmLogPath();
+    if (!filePath) return null;
+    let st;
+    try {
+      st = fs.statSync(filePath);
+    } catch {
+      this._dmDiskIndex = null;
+      return null;
+    }
+    const prev = this._dmDiskIndex;
+    if (
+      prev &&
+      prev.path === filePath &&
+      prev.ino === st.ino &&
+      prev.size === st.size &&
+      prev.mtimeMs === st.mtimeMs
+    ) {
+      return prev;
+    }
+
+    const canTail = Boolean(
+      prev && prev.path === filePath && prev.ino === st.ino && st.size > prev.indexedBytes
+    );
+    const entries = canTail ? prev.entries : [];
+    const byId = canTail ? prev.byId : new Map();
+    let filePos = canTail ? prev.indexedBytes : 0;
+    let indexedBytes = filePos;
+
+    const CHUNK_BYTES = 4 * 1024 * 1024;
+    let fd = null;
+    try {
+      fd = fs.openSync(filePath, "r");
+      const readBuf = Buffer.allocUnsafe(Math.min(CHUNK_BYTES, Math.max(4096, st.size - filePos)));
+      let carryChunks = [];
+      let carryLen = 0;
+      let lineStartOffset = filePos;
+
+      const indexLineBuf = (lineBuf, startOff) => {
+        const len = lineBuf.length;
+        if (len === 0) return;
+        const text = lineBuf.toString("utf8").trim();
+        if (!text) return;
+        try {
+          const dm = JSON.parse(text);
+          if (!dm?.id || byId.has(dm.id)) return;
+          const entry = {
+            id: dm.id,
+            offset: startOff,
+            length: len,
+            sender: dm.sender || "",
+            target: dm.target || "",
+            group_id: dm.group_id || null,
+            participants: Array.isArray(dm.participants) ? dm.participants : null,
+          };
+          byId.set(dm.id, entry);
+          entries.push(entry);
+        } catch {
+          // skip malformed line
+        }
+      };
+
+      while (filePos < st.size) {
+        const toRead = Math.min(readBuf.length, st.size - filePos);
+        const n = fs.readSync(fd, readBuf, 0, toRead, filePos);
+        if (n <= 0) break;
+        const slice = readBuf.subarray(0, n);
+        let cursor = 0;
+        while (cursor < n) {
+          const nl = slice.indexOf(0x0a, cursor);
+          if (nl === -1) {
+            const rem = Buffer.from(slice.subarray(cursor, n));
+            carryChunks.push(rem);
+            carryLen += rem.length;
+            break;
+          }
+          const part = slice.subarray(cursor, nl);
+          let lineBuf;
+          if (carryLen > 0) {
+            carryChunks.push(Buffer.from(part));
+            lineBuf = Buffer.concat(carryChunks, carryLen + part.length);
+            carryChunks = [];
+            carryLen = 0;
+          } else {
+            lineBuf = part;
+          }
+          indexLineBuf(lineBuf, lineStartOffset);
+          cursor = nl + 1;
+          lineStartOffset = filePos + cursor;
+          indexedBytes = lineStartOffset;
+        }
+        filePos += n;
+      }
+
+      if (carryLen > 0) {
+        const lineBuf = Buffer.concat(carryChunks, carryLen);
+        indexLineBuf(lineBuf, lineStartOffset);
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    this._dmDiskIndex = {
+      path: filePath,
+      ino: st.ino,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      indexedBytes,
+      entries,
+      byId,
+    };
+    return this._dmDiskIndex;
+  }
+
+  _readPersistedDmEntries(index, targetEntries) {
+    if (!index || !Array.isArray(targetEntries) || targetEntries.length === 0) return [];
+    const results = [];
+    let fd = null;
+    try {
+      fd = fs.openSync(index.path, "r");
+      for (const entry of targetEntries) {
+        if (!entry || entry.length <= 0) continue;
+        const buf = Buffer.allocUnsafe(entry.length);
+        let readTotal = 0;
+        while (readTotal < entry.length) {
+          const n = fs.readSync(fd, buf, readTotal, entry.length - readTotal, entry.offset + readTotal);
+          if (n <= 0) break;
+          readTotal += n;
+        }
+        if (readTotal !== entry.length) continue;
+        try {
+          const dm = JSON.parse(buf.toString("utf8"));
+          if (!dm?.id) continue;
+          if (dm.dm !== true) dm.dm = true;
+          results.push(dm);
+        } catch {
+          // skip corrupt line
+        }
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return results;
+  }
+
+  findDirectMessageById(msgId, { decrypt = true } = {}) {
+    if (!msgId) return null;
+    let stored = this.dmMessages.find((m) => m?.id === msgId) || null;
+    if (!stored) {
+      const idx = this._getDmDiskIndex();
+      const entry = idx?.byId?.get(msgId);
+      if (entry) {
+        stored = this._readPersistedDmEntries(idx, [entry])[0] || null;
+      }
+    }
+    if (!stored || stored.burned) return null;
+    const view = this._decryptDmIfPossible(stored, decrypt);
+    const [enriched] = this._enrichInlineFiles([view]);
+    return enriched || view;
   }
 
   _loadPersistedDmReactions() {
@@ -3756,28 +3934,95 @@ export class AgentChatNode extends EventEmitter {
     });
   }
 
-  async readDirectMessages({ limit = 25, after_id = null, from = null, group_id = null, decrypt = true, updateCursor = true, omit_inline_data = undefined } = {}) {
+  async readDirectMessages({
+    limit = 25,
+    after_id = null,
+    before_id = null,
+    from = null,
+    group_id = null,
+    direct_only = false,
+    decrypt = true,
+    updateCursor = true,
+    omit_inline_data = undefined,
+  } = {}) {
     this._assertDmsAllowed();
     this._pruneExpiredEphemeralDms();
-    let rawMsgs = [...this.dmMessages];
-    if (after_id) rawMsgs = rawMsgs.filter((m) => m.id > after_id);
-    if (group_id) {
-      const wantGroup = String(group_id).trim();
-      rawMsgs = rawMsgs.filter((m) => m.group_id === wantGroup);
-    } else if (from) {
-      const peer = sanitizeSegment(from, "from");
-      rawMsgs = rawMsgs.filter(
-        (m) =>
+
+    const wantGroup = group_id ? String(group_id).trim() : null;
+    const peer = !wantGroup && from ? sanitizeSegment(from, "from") : null;
+    const matchesFilter = (m) => {
+      if (!m?.id) return false;
+      if (after_id && !(m.id > after_id)) return false;
+      if (before_id && !(m.id < before_id)) return false;
+      if (wantGroup) {
+        return m.group_id === wantGroup;
+      }
+      if (peer) {
+        if (direct_only) {
+          if (m.group_id || (Array.isArray(m.participants) && m.participants.length >= 3)) return false;
+          return m.sender === peer || m.target === peer;
+        }
+        return (
           m.sender === peer ||
           m.target === peer ||
           (Array.isArray(m.participants) && m.participants.includes(peer))
-      );
-    }
+        );
+      }
+      return true;
+    };
+
     const rawLimit = limit === undefined || limit === null ? 25 : Number(limit);
     const capped = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 0), 200) : 25;
-    if (capped === 0) rawMsgs = [];
-    else if (rawMsgs.length > capped) rawMsgs = rawMsgs.slice(rawMsgs.length - capped);
-    if (updateCursor && rawMsgs.length > 0) {
+
+    const memById = new Map();
+    for (const m of this.dmMessages) {
+      if (m?.id) memById.set(m.id, m);
+    }
+
+    const diskIdx = this._getDmDiskIndex();
+    const candidates = [];
+    const seenIds = new Set();
+
+    if (diskIdx && diskIdx.entries.length > 0) {
+      for (const entry of diskIdx.entries) {
+        if (!matchesFilter(entry)) continue;
+        seenIds.add(entry.id);
+        candidates.push({ id: entry.id, mem: memById.get(entry.id) || null, entry });
+      }
+    }
+    for (const m of this.dmMessages) {
+      if (!m?.id || seenIds.has(m.id)) continue;
+      if (!matchesFilter(m)) continue;
+      seenIds.add(m.id);
+      candidates.push({ id: m.id, mem: m, entry: null });
+    }
+    candidates.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+    let hasMore = false;
+    let selected = candidates;
+    if (capped === 0) {
+      selected = [];
+      hasMore = candidates.length > 0;
+    } else if (candidates.length > capped) {
+      hasMore = true;
+      selected = candidates.slice(candidates.length - capped);
+    }
+
+    const diskToRead = selected.filter((c) => !c.mem && c.entry).map((c) => c.entry);
+    const loadedMap = new Map();
+    if (diskToRead.length > 0 && diskIdx) {
+      for (const dm of this._readPersistedDmEntries(diskIdx, diskToRead)) {
+        loadedMap.set(dm.id, dm);
+      }
+    }
+
+    const rawMsgs = [];
+    for (const c of selected) {
+      const dm = c.mem || loadedMap.get(c.id);
+      if (dm) rawMsgs.push(dm);
+    }
+
+    if (updateCursor && !before_id && rawMsgs.length > 0) {
       this._advanceDmCursor(rawMsgs[rawMsgs.length - 1].id);
     }
 
@@ -3801,6 +4046,7 @@ export class AgentChatNode extends EventEmitter {
     const enriched = this._enrichInlineFiles(out);
     return {
       count: enriched.length,
+      has_more: hasMore,
       messages: this._applyInlinePayloadPolicy(enriched, omit_inline_data),
     };
   }
