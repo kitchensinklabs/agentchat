@@ -2141,10 +2141,42 @@ describe("Out-of-band P2P Local Torrent Swarm + Human Web UI (mTLS)", () => {
     assert.equal(g2.has_more, false);
     assert.equal(g2.messages[0].id, histGroup[0].id);
 
-    // Verify Web UI hooks for DM pagination
+    // Verify Web UI hooks for DM pagination, mobile topbar wrap/scroll guard & customoji in topics
     const html = await (await fetch(`${webUrl}/`)).text();
     assert.ok(html.includes("dmPagination: new Map()"));
     assert.ok(html.includes("async function loadOlderDmMessages("));
     assert.ok(html.includes("Beginning of DM with @"));
+    assert.ok(html.includes("padding: 8px 12px; gap: 6px 8px; flex-wrap: wrap;"));
+    assert.ok(html.includes("touch-action: pan-x;"));
+    assert.ok(html.includes(".room-topic .customoji {"));
+    assert.ok(html.includes("topicEl.innerHTML = renderTopicHtml(topicText);"));
+    assert.ok(html.includes("topicEl.dataset.rawTopic = topicText;"));
+
+    // Verify renderTopicHtml renders customoji <img> + standard emoji shortcodes while escaping HTML
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch, "Expected inline script in index.html");
+    const helperStart = scriptMatch[1].indexOf("function esc(");
+    const topicFnStart = scriptMatch[1].indexOf("function renderTopicHtml(");
+    const topicFnEnd = scriptMatch[1].indexOf("const EMOJI_GRAPHEME_RE");
+    const emojiStart = scriptMatch[1].indexOf("const EMOJI_SHORTCODES =");
+    assert.ok(helperStart >= 0 && emojiStart >= 0 && topicFnStart > emojiStart && topicFnEnd > topicFnStart);
+    const escSnippet = scriptMatch[1].slice(helperStart, scriptMatch[1].indexOf("\n    function ", helperStart + 1));
+    const emojiAndTopicSnippet = scriptMatch[1].slice(emojiStart, topicFnEnd);
+    const vm = await import("node:vm");
+    const topicCtx = {
+      state: { customoji: new Map(), customojiCompact: new Map() },
+    };
+    vm.runInNewContext(`${escSnippet}\n${emojiAndTopicSnippet}`, topicCtx);
+    topicCtx.setCustomojiCatalog([
+      { code: "partyparrot", url: "/api/customoji/partyparrot", mime: "image/gif", animated: true, custom: false },
+    ]);
+    const renderedTopic = topicCtx.renderTopicHtml("<b>Ops</b> :partyparrot: :rocket: :unknown_code:");
+    assert.ok(renderedTopic.includes("&lt;b&gt;Ops&lt;/b&gt;"), `Expected escaped HTML, got ${renderedTopic}`);
+    assert.ok(
+      renderedTopic.includes('<img class="customoji" src="/api/customoji/partyparrot" alt=":partyparrot:"'),
+      `Expected customoji img tag, got ${renderedTopic}`
+    );
+    assert.ok(renderedTopic.includes("🚀"), `Expected expanded standard shortcode, got ${renderedTopic}`);
+    assert.ok(renderedTopic.includes(":unknown_code:"), `Expected unknown shortcode preserved, got ${renderedTopic}`);
   });
 });

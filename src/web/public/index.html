@@ -428,6 +428,24 @@
     .rxn .customoji:hover {
       transform: none;
     }
+    .room-topic .customoji {
+      height: 16px;
+      max-width: 28px;
+      vertical-align: -3px;
+      margin: 0 1px;
+    }
+    .room-topic .customoji:hover {
+      transform: none;
+    }
+    .mention-ac-name .customoji {
+      height: 15px;
+      max-width: 24px;
+      vertical-align: -3px;
+      margin: 0 1px;
+    }
+    .mention-ac-name .customoji:hover {
+      transform: none;
+    }
     .ac-customoji {
       height: 20px;
       width: 20px;
@@ -1182,12 +1200,23 @@
         box-shadow: -8px 0 32px rgba(0, 0, 0, 0.55);
       }
       .topbar {
-        padding: 10px 12px; gap: 8px;
+        padding: 8px 12px; gap: 6px 8px; flex-wrap: wrap;
       }
-      .room-title { gap: 8px; }
+      .room-title { gap: 8px; flex: 1 1 140px; min-width: 140px; }
       .room-title h2 { font-size: 15px; white-space: nowrap; }
       .room-topic { display: none; }
-      .topbar-right { gap: 6px; }
+      .topbar-right {
+        gap: 6px;
+        flex: 0 1 auto;
+        min-width: 0;
+        max-width: 100%;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        touch-action: pan-x;
+      }
+      .topbar-right::-webkit-scrollbar { display: none; }
+      .topbar-right .chip { flex-shrink: 0; white-space: nowrap; }
       .chip { padding: 4px 7px; font-size: 11px; }
       #turnChip { display: none !important; }
 
@@ -2520,6 +2549,22 @@
         html = html.replace(/@@RXN_CUSTOMOJI_(\d+)@@/g, (_, i) => customojiTokens[Number(i)]);
       }
       return html;
+    }
+
+    function renderTopicHtml(rawTopic) {
+      const s = String(rawTopic ?? "").trim();
+      if (!s) return "";
+      const escaped = esc(s);
+      const hasCustomoji = typeof state !== "undefined" && state?.customoji?.size > 0;
+      return escaped.replace(/:([a-z0-9_+-]{1,32}):/gi, (full, rawCode) => {
+        if (hasCustomoji) {
+          const item = getCustomoji(rawCode);
+          if (item) return renderCustomojiImg(item);
+        }
+        const lower = rawCode.toLowerCase();
+        const hit = EMOJI_SHORTCODES[lower] || EMOJI_SHORTCODES_COMPACT.get(compactShortcodeKey(lower));
+        return hit || full;
+      });
     }
 
     const EMOJI_GRAPHEME_RE =
@@ -4713,7 +4758,7 @@
             ${iconHtml}
             <span class="mention-ac-handle" style="color:${handleColor}">${handleText}</span>
           </span>
-          <span class="mention-ac-name">${esc(m.displayName)}</span>
+          <span class="mention-ac-name">${isChannel ? renderTopicHtml(m.displayName) : esc(m.displayName)}</span>
         `;
         row.onmousedown = (e) => {
           e.preventDefault();
@@ -5110,6 +5155,7 @@
         $("activeTitle").textContent = isGroup ? `👥 ${gLabel}` : `@ ${state.activeDm}`;
         topicEl.contentEditable = "false";
         topicEl.classList.remove("editable", "empty", "editing");
+        delete topicEl.dataset.rawTopic;
         topicEl.title = isGroup ? state.activeDm : "";
         topicEl.textContent = isGroup
           ? "Private multi-way group DM · ACL-isolated per participant"
@@ -5132,7 +5178,12 @@
         topicEl.contentEditable = "false";
         topicEl.classList.add("editable");
         topicEl.classList.toggle("empty", !topicText);
-        topicEl.textContent = topicText ? expandShortcodes(topicText) : "Double-click to set topic";
+        topicEl.dataset.rawTopic = topicText;
+        if (topicText) {
+          topicEl.innerHTML = renderTopicHtml(topicText);
+        } else {
+          topicEl.textContent = "Double-click to set topic";
+        }
         topicEl.title = topicText
           ? `${topicText} (double-click to edit, or use /topic)`
           : "Double-click to set channel topic (or type /topic ...)";
@@ -7626,7 +7677,7 @@
       function startTopicEdit() {
         if (state.mode !== "room" || topicEl.classList.contains("editing")) return;
         editingRoom = state.activeRoom;
-        originalTopic = state.roomStatus.get(editingRoom)?.meta?.topic || "";
+        originalTopic = state.roomStatus.get(editingRoom)?.meta?.topic ?? topicEl.dataset.rawTopic ?? "";
         cancelled = false;
         topicEl.classList.remove("empty");
         topicEl.classList.add("editing");
@@ -8017,6 +8068,55 @@
       syncMobileBackdrop();
     };
     $("mobileBackdrop").onclick = closeMobileOverlays;
+    (() => {
+      let edgeTouch = null;
+      document.addEventListener(
+        "touchstart",
+        (e) => {
+          if (window.innerWidth > 820 || e.touches.length !== 1) {
+            edgeTouch = null;
+            return;
+          }
+          const t = e.touches[0];
+          const app = $("app");
+          const sidebarOpen = app.classList.contains("sidebar-open");
+          if (sidebarOpen) {
+            edgeTouch = { mode: "close", x: t.clientX, y: t.clientY, ts: Date.now() };
+            return;
+          }
+          if (t.clientX <= 36 && !e.target?.closest?.(".topbar-right, .channel-members, .quick-mentions, pre, .chat-code-block")) {
+            edgeTouch = { mode: "open", x: t.clientX, y: t.clientY, ts: Date.now() };
+          } else {
+            edgeTouch = null;
+          }
+        },
+        { passive: true }
+      );
+      document.addEventListener(
+        "touchend",
+        (e) => {
+          if (!edgeTouch || window.innerWidth > 820 || e.changedTouches.length !== 1) {
+            edgeTouch = null;
+            return;
+          }
+          const t = e.changedTouches[0];
+          const dx = t.clientX - edgeTouch.x;
+          const dy = t.clientY - edgeTouch.y;
+          const dt = Date.now() - edgeTouch.ts;
+          const mode = edgeTouch.mode;
+          edgeTouch = null;
+          if (dt > 700 || Math.abs(dy) > 48 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+          if (mode === "open" && dx >= 52) {
+            $("app").classList.remove("drawer-open");
+            $("app").classList.add("sidebar-open");
+            syncMobileBackdrop();
+          } else if (mode === "close" && dx <= -52) {
+            closeMobileOverlays();
+          }
+        },
+        { passive: true }
+      );
+    })();
     window.addEventListener("resize", () => {
       applySidebarWidth(preferredSidebarW);
       applyMdPaneWidth(preferredMdPaneW);
