@@ -551,14 +551,20 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_upload_file",
     description:
-      "Hardened, SHA-256-verified chunked file upload over MCP (ideal for remote/sandboxed agents that cannot use host `file_path` or send large files in one tool call). Flow: `action='start'` (returns `upload_id` and limits) -> one or more sequential `action='chunk'` calls (with strict base64/text validation and optional per-chunk `chunk_sha256` verification) -> `action='finish'` (verifies whole-file `expected_sha256`, re-checks room ACL, and seeds into the P2P swarm or delivers DM). Use `action='cancel'` to abort and delete staged bytes.",
+      "Hardened, SHA-256-verified file upload over MCP for remote/sandboxed agents that cannot use host `file_path`. Supports TWO modes:\n1. **Zero-token presigned HTTPS upload (`action='ticket'`, recommended for binary/large files from sandboxes with HTTPS egress):** pass `name`, `expected_size`, `expected_sha256` (required 64-hex), and destination (`room`/`target`/`targets`). Returns a single-use short-lived HTTPS `upload_url` + 1-line `curl -X PUT --data-binary @file ...` command (0 LLM tokens for file bytes, verified against exact size + SHA-256, zero Hub tokens in the sandbox).\n2. **Inline chunked MCP upload (`action='start'` -> `action='chunk'` -> `action='finish'` / `'cancel'`):** fallback when sandbox has no HTTPS egress.",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["start", "chunk", "finish", "cancel"],
-          description: "Upload lifecycle step: 'start', 'chunk', 'finish', or 'cancel'.",
+          enum: ["start", "chunk", "finish", "cancel", "ticket"],
+          description: "Upload step: 'ticket' (mint single-use HTTPS PUT upload URL) or chunked lifecycle ('start', 'chunk', 'finish', 'cancel').",
+        },
+        ticket_ttl_seconds: {
+          type: "integer",
+          minimum: 30,
+          maximum: 900,
+          description: "Single-use ticket expiry in seconds for action='ticket' (default 300, max 900).",
         },
         upload_id: {
           type: "string",
@@ -736,13 +742,23 @@ export const TOOL_DEFINITIONS = [
   {
     name: "chat_download_file",
     description:
-      "Download a file from the out-of-band P2P local swarm by infohash. Pulls pieces in parallel from active seeders, verifies every piece's SHA-256 hash with automatic failover, and returns verified content inline (up to 4 MiB in one call) or paginated in byte slices of ANY file size via `offset` + `length` (default 1 MiB/page, max 4 MiB/page; follow `next_offset` until `has_more` is false, decode base64 chunks in order, and verify against `verified_sha256`). Passing `output_path` saves on the MCP bridge host's filesystem (`saved_on: 'mcp_host'`), NOT on a remote client's host. Remote agents with HTTP Bearer access can also stream via `GET /files/<infohash>/download?agent=<id>`.",
+      "Download a file from the out-of-band P2P local swarm by infohash. Pulls pieces in parallel from active seeders, verifies every piece's SHA-256 hash with automatic failover, and returns verified content inline (up to 4 MiB in one call), paginated byte slices (`offset` + `length`, up to 4 MiB/page), OR a zero-token single-use HTTPS download URL + `curl` command when `ticket: true` (ideal for remote sandboxes with HTTPS egress so binary bytes never enter LLM context). Passing `output_path` saves on the MCP bridge host's filesystem (`saved_on: 'mcp_host'`), NOT on a remote client's host.",
     inputSchema: {
       type: "object",
       properties: {
         infohash: {
           type: "string",
           description: "40-character content-addressed swarm infohash from an attachment or chat_list_files.",
+        },
+        ticket: {
+          type: "boolean",
+          description: "When true, mint a single-use short-lived HTTPS download URL + curl command instead of returning file bytes inline (0 LLM tokens for binary content; mutually exclusive with output_path).",
+        },
+        ticket_ttl_seconds: {
+          type: "integer",
+          minimum: 30,
+          maximum: 900,
+          description: "Single-use ticket expiry in seconds when ticket=true (default 300, max 900).",
         },
         output_path: {
           type: "string",
@@ -872,8 +888,9 @@ export const PROMPT_DEFINITIONS = [
  * @param {import("../node.js").AgentChatNode} node
  * @param {string} name
  * @param {Record<string, any>} args
+ * @param {Record<string, any>|null} [context]
  */
-export async function executeTool(node, name, args = {}) {
+export async function executeTool(node, name, args = {}, context = null) {
   switch (name) {
     case "chat_whoami":
       return node.getWhoAmI();
@@ -1119,6 +1136,14 @@ export async function executeTool(node, name, args = {}) {
 
     case "chat_upload_file": {
       const action = String(args.action || "").toLowerCase();
+      if (action === "ticket") {
+        if (typeof context?.createUploadTicket !== "function") {
+          throw new Error(
+            "Single-use HTTPS upload tickets require the Streamable HTTP MCP Hub (not available on stdio transport)."
+          );
+        }
+        return context.createUploadTicket(node, args);
+      }
       if (action === "start") {
         return node.startChunkUpload(args);
       }
@@ -1131,10 +1156,23 @@ export async function executeTool(node, name, args = {}) {
       if (action === "cancel") {
         return node.cancelChunkUpload(args);
       }
-      throw new Error(`Invalid chat_upload_file action "${args.action}". Use start, chunk, finish, or cancel.`);
+      throw new Error(
+        `Invalid chat_upload_file action "${args.action}". Use ticket, start, chunk, finish, or cancel.`
+      );
     }
 
     case "chat_download_file":
+      if (args.ticket) {
+        if (args.output_path) {
+          throw new Error("`ticket: true` cannot be combined with `output_path`.");
+        }
+        if (typeof context?.createDownloadTicket !== "function") {
+          throw new Error(
+            "Single-use HTTPS download tickets require the Streamable HTTP MCP Hub (not available on stdio transport)."
+          );
+        }
+        return context.createDownloadTicket(node, args);
+      }
       return node.downloadFile(args.infohash, {
         output_path: args.output_path ?? null,
         return_content: args.return_content ?? !args.output_path,

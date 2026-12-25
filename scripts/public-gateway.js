@@ -9,6 +9,7 @@
  * Set AGENTCHAT_PUBLIC_GATEWAY_AGENT=<id> to pin strictly to a single agent.
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger } from "../src/config.js";
@@ -25,6 +26,32 @@ const upstreamUrl = process.env.AGENTCHAT_PUBLIC_UPSTREAM_URL || "http://127.0.0
 const hubTokensFile = process.env.AGENTCHAT_HUB_TOKENS_FILE || path.join(DATA_DIR, "hub-tokens.json");
 const agentAclFile = process.env.AGENTCHAT_AGENT_ACL_FILE || path.join(DATA_DIR, "agent-acl.json");
 const logLevel = process.env.AGENTCHAT_LOG_LEVEL || "info";
+const enableTransferTickets = process.env.AGENTCHAT_PUBLIC_TRANSFER_TICKETS !== "0";
+const publicBaseUrl = process.env.AGENTCHAT_PUBLIC_BASE_URL || null;
+const maxUploadBytes = Number(process.env.AGENTCHAT_PUBLIC_MAX_UPLOAD_BYTES || 50 * 1024 * 1024);
+
+function resolveFallbackPublicBaseUrl() {
+  let announceHost = String(process.env.SWARM_ANNOUNCE_HOST || "").trim();
+  if (!announceHost) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, "config.dev.json"), "utf8"));
+      announceHost = String(cfg?.swarm?.announceHost || "").trim();
+    } catch {
+      // optional
+    }
+  }
+  if (
+    announceHost &&
+    announceHost !== "localhost" &&
+    announceHost !== "127.0.0.1" &&
+    /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(announceHost)
+  ) {
+    return `https://${announceHost}/mcp`;
+  }
+  return null;
+}
+
+const fallbackPublicBaseUrl = resolveFallbackPublicBaseUrl();
 
 const logger = createLogger(logLevel, "public-gateway");
 const gateway = new PublicMcpGateway({
@@ -34,6 +61,10 @@ const gateway = new PublicMcpGateway({
   upstreamUrl,
   hubTokensFile,
   agentAclFile,
+  enableTransferTickets,
+  publicBaseUrl,
+  fallbackPublicBaseUrl,
+  maxUploadBytes,
   logger,
 });
 

@@ -3137,4 +3137,399 @@ describe("Multi-agent MQTTS + mTLS + Archiver + MCP (Codex, Gemini, Claude, Huma
       fs.rmSync(wDir, { recursive: true, force: true });
     }
   });
+
+  it("supports single-use presigned HTTPS upload & download tickets through PublicMcpGateway with zero Bearer tokens in sandbox, SHA-256/size lock, scope isolation, and revocation", async () => {
+    const ticketDir = path.join(tmpDir, "transfer-tickets-gw");
+    fs.mkdirSync(ticketDir, { recursive: true });
+    const tokensFile = path.join(ticketDir, "hub-tokens.json");
+    const aclFile = path.join(ticketDir, "agent-acl.json");
+
+    const claudeTok = "ac_claude_ticket_1111111111111111";
+    const geminiTok = "ac_gemini_internal_ticket_222222";
+
+    const writeTokens = (claudeEntry) => {
+      fs.writeFileSync(
+        tokensFile,
+        JSON.stringify(
+          {
+            mode: "strict",
+            allowQueryToken: false,
+            agents: {
+              claude: claudeEntry,
+              gemini: { token: geminiTok, enforce: true },
+            },
+          },
+          null,
+          2
+        ),
+        { mode: 0o600 }
+      );
+      const future = new Date(Date.now() + 2000 + Math.floor(Math.random() * 5000));
+      fs.utimesSync(tokensFile, future, future);
+    };
+    writeTokens({ token: claudeTok, enforce: true });
+
+    fs.writeFileSync(
+      aclFile,
+      JSON.stringify(
+        {
+          claude: {
+            public_gateway: true,
+            allowed_rooms: ["general", "project"],
+            allow_dms: false,
+            allow_create_room: false,
+            allow_host_paths: false,
+          },
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    );
+
+    const ticketHub = new StreamableHttpMcpHub(
+      loadConfig({
+        brokerUrl,
+        caPath: path.join(certsDir, "ca.crt"),
+        dataDir: ticketDir,
+        hubHost: "127.0.0.1",
+        hubPort: 0,
+        hubTokensFile: tokensFile,
+        agentAclFile: aclFile,
+        minPostIntervalMs: 0,
+      }),
+      {
+        logger,
+        maxTicketUploadBytes: 3 * 1024 * 1024, // 3 MiB cap for test
+        resolveAgentOverrides: (agentId) => ({
+          certPath: path.join(certsDir, `${agentId}.crt`),
+          keyPath: path.join(certsDir, `${agentId}.key`),
+        }),
+      }
+    );
+    const hubInfo = await ticketHub.start();
+
+    const gateway = new PublicMcpGateway({
+      host: "127.0.0.1",
+      port: 0,
+      agentId: null,
+      upstreamUrl: hubInfo.url,
+      hubTokensFile: tokensFile,
+      agentAclFile: aclFile,
+      enableTransferTickets: true,
+      maxUploadBytes: 3 * 1024 * 1024,
+      authFailLimitPerMin: 5,
+      logger,
+    });
+    const gwInfo = await gateway.start();
+    const gwBase = `http://127.0.0.1:${gwInfo.port}`;
+
+    // Secondary gateway with transfer tickets disabled (default) must return 404
+    const noTicketGw = new PublicMcpGateway({
+      host: "127.0.0.1",
+      port: 0,
+      agentId: null,
+      upstreamUrl: hubInfo.url,
+      hubTokensFile: tokensFile,
+      agentAclFile: aclFile,
+      enableTransferTickets: false,
+      logger,
+    });
+    const noTicketInfo = await noTicketGw.start();
+
+    try {
+      // Initialize MCP session through PublicMcpGateway simulating Tailscale Funnel Host/Proto headers
+      const initRes = await fetch(`${gwBase}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${claudeTok}`,
+          "X-Forwarded-For": "198.51.100.10",
+          "X-Forwarded-Proto": "https",
+          "X-Forwarded-Host": "gateway-test.example.ts.net",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "ticket-e2e-test", version: "1.0.0" },
+          },
+        }),
+      });
+      assert.equal(initRes.status, 200);
+      const sid = initRes.headers.get("mcp-session-id");
+
+      let rpcId = 2;
+      const callTool = async (name, args) => {
+        const res = await fetch(`${gwBase}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${claudeTok}`,
+            "Mcp-Session-Id": sid,
+            "X-Forwarded-For": "198.51.100.10",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "gateway-test.example.ts.net",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpcId++,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        });
+        return { status: res.status, body: await res.json() };
+      };
+
+      const parseStructured = (r) => r.body?.result?.structuredContent;
+
+      // 1. Disallowed room blocked at PublicMcpGateway (403)
+      const deniedRoom = await callTool("chat_upload_file", {
+        action: "ticket",
+        name: "secret.bin",
+        room: "forbidden-room",
+        expected_size: 16,
+        expected_sha256: "a".repeat(64),
+      });
+      assert.equal(deniedRoom.status, 403);
+
+      // 2. DM ticket rejected when allow_dms: false
+      const deniedDm = await callTool("chat_upload_file", {
+        action: "ticket",
+        name: "dm.bin",
+        target: "gemini",
+        expected_size: 16,
+        expected_sha256: "a".repeat(64),
+      });
+      assert.equal(deniedDm.status, 200);
+      assert.equal(deniedDm.body.result.isError, true);
+
+      // 3. Missing expected_sha256 rejected
+      const missingSha = await callTool("chat_upload_file", {
+        action: "ticket",
+        name: "nosha.bin",
+        room: "project",
+        expected_size: 16,
+      });
+      assert.equal(missingSha.status, 200);
+      assert.equal(missingSha.body.result.isError, true);
+
+      // 4. Oversized expected_size rejected (> 3 MiB test cap)
+      const tooBig = await callTool("chat_upload_file", {
+        action: "ticket",
+        name: "huge.bin",
+        room: "project",
+        expected_size: 4 * 1024 * 1024,
+        expected_sha256: "a".repeat(64),
+      });
+      assert.equal(tooBig.status, 200);
+      assert.equal(tooBig.body.result.isError, true);
+
+      // 5. Mint a ticket, attempt wrong SHA-256 upload -> 400 AND ticket burned (retry fails 401)
+      const goodPayload = crypto.randomBytes(1.5 * 1024 * 1024); // 1.5 MiB (> 1 MiB JSON-RPC limit!)
+      const goodSha = crypto.createHash("sha256").update(goodPayload).digest("hex");
+
+      const badAttemptMint = await callTool("chat_upload_file", {
+        action: "ticket",
+        name: "bad-sha-test.bin",
+        room: "project",
+        expected_size: goodPayload.length,
+        expected_sha256: goodSha,
+      });
+      assert.equal(badAttemptMint.status, 200);
+      const badTicket = parseStructured(badAttemptMint);
+      assert.equal(badTicket.ok, true);
+      assert.equal(badTicket.upload_url, `https://gateway-test.example.ts.net/mcp/upload/${badTicket.ticket_id}`);
+
+      // Wrong method (GET on upload URL) -> 405
+      const wrongMethod = await fetch(`${gwBase}/mcp/upload/${badTicket.ticket_id}`, {
+        method: "GET",
+        headers: { "X-Forwarded-For": "198.51.100.11" },
+      });
+      assert.equal(wrongMethod.status, 405);
+
+      // Wrong SHA-256 body -> 400 (no Bearer token sent!)
+      const tampered = Buffer.from(goodPayload);
+      tampered[0] ^= 0xff;
+      const badPut = await fetch(`${gwBase}/mcp/upload/${badTicket.ticket_id}`, {
+        method: "PUT",
+        headers: { "X-Forwarded-For": "198.51.100.11", "Content-Type": "application/octet-stream" },
+        body: tampered,
+      });
+      assert.equal(badPut.status, 400);
+
+      // Retrying same ticket with correct bytes fails (single-use burned on first attempt!)
+      const burnedRetry = await fetch(`${gwBase}/mcp/upload/${badTicket.ticket_id}`, {
+        method: "PUT",
+        headers: { "X-Forwarded-For": "198.51.100.11", "Content-Type": "application/octet-stream" },
+        body: goodPayload,
+      });
+      assert.equal(burnedRetry.status, 401);
+
+      // 6. Mint fresh ticket & upload 1.5 MiB binary with ZERO Bearer header -> 200 + seeded into swarm!
+      const mintRes = await callTool("chat_upload_file", {
+        action: "ticket",
+        name: "artifact-bundle.tar.xz",
+        room: "project",
+        expected_size: goodPayload.length,
+        expected_sha256: goodSha,
+        message: "Uploaded via zero-token ticket",
+      });
+      assert.equal(mintRes.status, 200);
+      const upTicket = parseStructured(mintRes);
+      assert.equal(upTicket.ok, true);
+
+      const okPut = await fetch(`${gwBase}/mcp/upload/${upTicket.ticket_id}`, {
+        method: "PUT",
+        headers: { "X-Forwarded-For": "198.51.100.12", "Content-Type": "application/x-xz" },
+        body: goodPayload,
+      });
+      assert.equal(okPut.status, 200);
+      const okPutBody = await okPut.json();
+      assert.equal(okPutBody.ok, true);
+      assert.equal(okPutBody.verified_sha256, goodSha);
+      assert.equal(okPutBody.size, goodPayload.length);
+      const infohash = okPutBody.attachment.infohash;
+      assert.match(infohash, /^[a-f0-9]{40}$/);
+
+      // Replaying redeemed upload ticket fails 401
+      const replayPut = await fetch(`${gwBase}/mcp/upload/${upTicket.ticket_id}`, {
+        method: "PUT",
+        headers: { "X-Forwarded-For": "198.51.100.12" },
+        body: goodPayload,
+      });
+      assert.equal(replayPut.status, 401);
+
+      // 7. Mint download ticket & stream exact 1.5 MiB binary with ZERO Bearer header
+      const dlMintRes = await callTool("chat_download_file", {
+        infohash,
+        ticket: true,
+      });
+      assert.equal(dlMintRes.status, 200);
+      const dlTicket = parseStructured(dlMintRes);
+      assert.equal(dlTicket.ok, true);
+      assert.equal(dlTicket.download_url, `https://gateway-test.example.ts.net/mcp/download/${dlTicket.ticket_id}`);
+      assert.equal(dlTicket.expected_sha256, goodSha);
+
+      // POST on download URL -> 405
+      const dlWrongMethod = await fetch(`${gwBase}/mcp/download/${dlTicket.ticket_id}`, {
+        method: "POST",
+        headers: { "X-Forwarded-For": "198.51.100.12" },
+      });
+      assert.equal(dlWrongMethod.status, 405);
+
+      const dlGet = await fetch(`${gwBase}/mcp/download/${dlTicket.ticket_id}`, {
+        method: "GET",
+        headers: { "X-Forwarded-For": "198.51.100.12" },
+      });
+      assert.equal(dlGet.status, 200);
+      assert.equal(dlGet.headers.get("x-swarm-sha256"), goodSha);
+      assert.equal(dlGet.headers.get("x-swarm-infohash"), infohash);
+      assert.equal(dlGet.headers.get("cache-control"), "no-store");
+      const dlBytes = Buffer.from(await dlGet.arrayBuffer());
+      assert.equal(Buffer.compare(dlBytes, goodPayload), 0);
+
+      // Replaying redeemed download ticket fails 401
+      const replayDl = await fetch(`${gwBase}/mcp/download/${dlTicket.ticket_id}`, {
+        method: "GET",
+        headers: { "X-Forwarded-For": "198.51.100.12" },
+      });
+      assert.equal(replayDl.status, 401);
+
+      // 8. Scope isolation: ticket minted directly on internal Hub cannot be redeemed through PublicMcpGateway
+      const gemInit = await fetch(`${hubInfo.url}?agent=gemini`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${geminiTok}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "gem-int", version: "1.0.0" } },
+        }),
+      });
+      const gemSid = gemInit.headers.get("mcp-session-id");
+      const gemMint = await fetch(`${hubInfo.url}?agent=gemini`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${geminiTok}`,
+          "Mcp-Session-Id": gemSid,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "chat_upload_file",
+            arguments: {
+              action: "ticket",
+              name: "internal.txt",
+              room: "general",
+              expected_size: 5,
+              expected_sha256: crypto.createHash("sha256").update("hello").digest("hex"),
+            },
+          },
+        }),
+      });
+      const gemTicket = (await gemMint.json()).result.structuredContent;
+      assert.equal(gemTicket.ok, true);
+      const crossScope = await fetch(`${gwBase}/mcp/upload/${gemTicket.ticket_id}`, {
+        method: "PUT",
+        headers: { "X-Forwarded-For": "198.51.100.13" },
+        body: "hello",
+      });
+      assert.equal(crossScope.status, 401);
+
+      // 9. Gateway with enableTransferTickets: false keeps ticket routes strictly disabled (404)
+      const disabledProbe = await fetch(`http://127.0.0.1:${noTicketInfo.port}/mcp/upload/${"b".repeat(64)}`, {
+        method: "PUT",
+        headers: { "X-Forwarded-For": "198.51.100.14" },
+        body: "nope",
+      });
+      assert.equal(disabledProbe.status, 404);
+
+      // 10. Revocation after mint blocks redemption (401)
+      const revokeMint = await callTool("chat_upload_file", {
+        action: "ticket",
+        name: "revoked.txt",
+        room: "project",
+        expected_size: 5,
+        expected_sha256: crypto.createHash("sha256").update("hello").digest("hex"),
+      });
+      const revokeTicket = parseStructured(revokeMint);
+      writeTokens({ token: claudeTok, enforce: true, revoked: true });
+      const revokedPut = await fetch(`${gwBase}/mcp/upload/${revokeTicket.ticket_id}`, {
+        method: "PUT",
+        headers: { "X-Forwarded-For": "198.51.100.15" },
+        body: "hello",
+      });
+      assert.equal(revokedPut.status, 401);
+
+      // 11. Invalid ticket guessing triggers per-IP rate limit (429)
+      for (let i = 0; i < 5; i++) {
+        const guess = await fetch(`${gwBase}/mcp/upload/${"f".repeat(64)}`, {
+          method: "PUT",
+          headers: { "X-Forwarded-For": "198.51.100.99" },
+          body: "x",
+        });
+        assert.equal(guess.status, 401);
+      }
+      const lockedOut = await fetch(`${gwBase}/mcp/upload/${"f".repeat(64)}`, {
+        method: "PUT",
+        headers: { "X-Forwarded-For": "198.51.100.99" },
+        body: "x",
+      });
+      assert.equal(lockedOut.status, 429);
+    } finally {
+      await noTicketGw.stop();
+      await gateway.stop();
+      await ticketHub.stop();
+    }
+  });
 });

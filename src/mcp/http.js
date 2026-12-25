@@ -7,6 +7,68 @@ import { AgentChatNode } from "../node.js";
 import { sanitizeSegment } from "../protocol.js";
 import { McpServer } from "./server.js";
 
+const DEFAULT_TICKET_TTL_SECONDS = 300;
+const MIN_TICKET_TTL_SECONDS = 30;
+const MAX_TICKET_TTL_SECONDS = 900;
+const DEFAULT_MAX_TICKET_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
+const DEFAULT_MAX_TICKET_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB
+const MAX_ACTIVE_TICKETS_PER_AGENT = 16;
+
+function isLoopbackRemote(ip) {
+  const s = String(ip || "");
+  return s === "127.0.0.1" || s === "::1" || s === "::ffff:127.0.0.1";
+}
+
+function sanitizeTicketFilename(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) throw new Error("`name` is required for upload tickets.");
+  const base = path.basename(s).replace(/[\x00-\x1f\x7f]/g, "");
+  if (!base || base === "." || base === ".." || base.length > 255) {
+    throw new Error(`Invalid filename "${raw}".`);
+  }
+  return base;
+}
+
+function normalizeRequiredSha256(raw, label = "expected_sha256") {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(s)) {
+    throw new Error(`\`${label}\` is required and must be a 64-character lowercase hex SHA-256 digest.`);
+  }
+  return s;
+}
+
+function normalizeTicketTtl(raw) {
+  if (raw === undefined || raw === null) return DEFAULT_TICKET_TTL_SECONDS;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < MIN_TICKET_TTL_SECONDS || n > MAX_TICKET_TTL_SECONDS) {
+    throw new Error(
+      `\`ticket_ttl_seconds\` must be an integer between ${MIN_TICKET_TTL_SECONDS} and ${MAX_TICKET_TTL_SECONDS}.`
+    );
+  }
+  return n;
+}
+
+function sanitizePublicBaseUrl(raw) {
+  const s = String(raw ?? "").trim().replace(/\/+$/, "");
+  if (!s || /[\s"'<>\\]/.test(s)) return null;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
+function sha256TimingEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== 64 || b.length !== 64) {
+    return false;
+  }
+  return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
 /**
  * Streamable HTTP MCP Hub (MCP 2025-03-26 spec).
  *
@@ -39,6 +101,10 @@ export class StreamableHttpMcpHub {
     this._tokensFileCache = { path: null, mtimeMs: -1, data: null };
     this._authTelemetry = new Map();
     this._authStatusTimer = null;
+    /** @type {Map<string, any>} Single-use short-lived out-of-band file transfer tickets */
+    this._transferTickets = new Map();
+    this.maxTicketUploadBytes = options.maxTicketUploadBytes ?? DEFAULT_MAX_TICKET_UPLOAD_BYTES;
+    this.maxTicketDownloadBytes = options.maxTicketDownloadBytes ?? DEFAULT_MAX_TICKET_DOWNLOAD_BYTES;
   }
 
   start() {
@@ -49,6 +115,16 @@ export class StreamableHttpMcpHub {
           this.logger?.error("HTTP MCP request error", err);
           if (!res.headersSent) {
             res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: err.message }));
+          }
+        });
+      });
+
+      this.server.on("checkContinue", (req, res) => {
+        this._handleHttp(req, res, { expectContinue: true }).catch((err) => {
+          this.logger?.error("HTTP MCP request error", err);
+          if (!res.headersSent) {
+            res.writeHead(500, { "Content-Type": "application/json", Connection: "close" });
             res.end(JSON.stringify({ error: err.message }));
           }
         });
@@ -486,11 +562,251 @@ export class StreamableHttpMcpHub {
     for await (const chunk of req) {
       total += chunk.length;
       if (total > maxBytes) {
-        throw new Error(`Upload exceeds maximum allowed size (${maxBytes} bytes)`);
+        const err = new Error(`Upload exceeds maximum allowed size (${maxBytes} bytes)`);
+        err.statusCode = 413;
+        throw err;
       }
       chunks.push(chunk);
     }
     return Buffer.concat(chunks, total);
+  }
+
+  _extractRequestGatewayContext(req) {
+    const fromLoopback = isLoopbackRemote(req.socket?.remoteAddress);
+    if (!fromLoopback) {
+      return { gatewayScope: "hub", publicBaseUrl: null };
+    }
+    const rawGw = String(req.headers["x-agentchat-gateway"] || "").trim().toLowerCase();
+    const gatewayScope = rawGw === "public_gateway" ? "public_gateway" : "hub";
+    const publicBaseUrl =
+      gatewayScope === "public_gateway"
+        ? sanitizePublicBaseUrl(req.headers["x-agentchat-public-base"])
+        : null;
+    return { gatewayScope, publicBaseUrl };
+  }
+
+  _getHubBaseUrl(req) {
+    const addr = this.server?.address();
+    const port = typeof addr === "object" && addr ? addr.port : this.baseConfig.hubPort;
+    const rawHost = String(req?.headers?.host || "").trim();
+    if (rawHost && /^[a-z0-9._:-]+$/i.test(rawHost)) {
+      return `http://${rawHost}`;
+    }
+    const host = this.baseConfig.hubHost === "0.0.0.0" ? "127.0.0.1" : this.baseConfig.hubHost;
+    return `http://${host}:${port}`;
+  }
+
+  _sweepExpiredTickets(now = Date.now()) {
+    for (const [id, rec] of this._transferTickets.entries()) {
+      if (!rec || now >= rec.expiresAt) {
+        this._transferTickets.delete(id);
+      }
+    }
+  }
+
+  _countActiveTicketsForAgent(agentId) {
+    let count = 0;
+    for (const rec of this._transferTickets.values()) {
+      if (rec && rec.agentId === agentId) count++;
+    }
+    return count;
+  }
+
+  _isAgentTokenStillActive(agentId) {
+    const { agentTokenEntries, agentsMap, allowHuman } = this._loadLiveAuthConfig();
+    const permitted = this._isAgentPermittedOnHub(agentId, agentsMap, allowHuman);
+    if (!permitted.ok) return { ok: false, status: permitted.status, error: permitted.error };
+    const hasAgentTokens = Object.keys(agentTokenEntries || {}).length > 0;
+    if (hasAgentTokens) {
+      const entry = agentTokenEntries[agentId];
+      if (!entry || entry.revoked || entry.expired) {
+        return { ok: false, status: 401, error: "Agent credentials are no longer active." };
+      }
+    }
+    return { ok: true };
+  }
+
+  _createUploadTicket(node, args, reqCtx, req) {
+    const now = Date.now();
+    this._sweepExpiredTickets(now);
+    const agentId = node.agent.id;
+    if (this._countActiveTicketsForAgent(agentId) >= MAX_ACTIVE_TICKETS_PER_AGENT) {
+      throw new Error(
+        `Too many active transfer tickets for @${agentId} (limit ${MAX_ACTIVE_TICKETS_PER_AGENT}). Redeem or wait for existing tickets to expire.`
+      );
+    }
+
+    const cleanName = sanitizeTicketFilename(args.name);
+    const rawSize = args.expected_size;
+    if (rawSize === undefined || rawSize === null) {
+      throw new Error("`expected_size` (exact byte length) is required for action='ticket'.");
+    }
+    const expectedSize = Number(rawSize);
+    if (!Number.isInteger(expectedSize) || expectedSize < 0) {
+      throw new Error("`expected_size` must be a non-negative integer.");
+    }
+    if (expectedSize > this.maxTicketUploadBytes) {
+      throw new Error(
+        `Requested upload size (${expectedSize} bytes) exceeds ticket upload limit (${this.maxTicketUploadBytes} bytes).`
+      );
+    }
+
+    const expectedSha256 = normalizeRequiredSha256(args.expected_sha256, "expected_sha256");
+    const cleanRoom = args.room ? node._assertRoomAllowed(args.room) : null;
+    const targetList = node._normalizeTargets(args.target, args.targets);
+    if (targetList.length > 0) {
+      node._assertDmsAllowed();
+    }
+    if (!cleanRoom && targetList.length === 0) {
+      throw new Error("Upload ticket requires a destination (`room`, `target`, or `targets`).");
+    }
+    if ((args.ephemeral || args.e2e) && cleanRoom) {
+      throw new Error(
+        "ephemeral and e2e modes are only supported for private DM transfers (target/targets), not archived rooms."
+      );
+    }
+
+    const mode = String(args.mode || "auto").toLowerCase();
+    if (!["auto", "direct", "swarm"].includes(mode)) {
+      throw new Error(`Invalid mode "${args.mode}". Use auto, direct, or swarm.`);
+    }
+
+    const ttlSec = normalizeTicketTtl(args.ticket_ttl_seconds);
+    const expiresAt = now + ttlSec * 1000;
+    const ticketId = crypto.randomBytes(32).toString("hex");
+    const gatewayScope = reqCtx?.gatewayScope || "hub";
+    const uploadUrl =
+      gatewayScope === "public_gateway" && reqCtx?.publicBaseUrl
+        ? `${reqCtx.publicBaseUrl}/upload/${ticketId}`
+        : `${this._getHubBaseUrl(req)}/files/ticket-upload/${ticketId}`;
+
+    this._transferTickets.set(ticketId, {
+      kind: "upload",
+      ticketId,
+      agentId,
+      gatewayScope,
+      name: cleanName,
+      mime: args.mime ? String(args.mime).trim() : undefined,
+      room: cleanRoom,
+      target: targetList.length === 1 ? targetList[0] : null,
+      targets: targetList.length > 1 ? targetList : null,
+      targetList,
+      mode,
+      ephemeral: Boolean(args.ephemeral),
+      burn_after_read: Boolean(args.burn_after_read),
+      dm_ttl_seconds: args.ttl_seconds ?? null,
+      e2e: Boolean(args.e2e),
+      recipient_pubkey: args.recipient_pubkey ?? null,
+      recipient_pubkeys: args.recipient_pubkeys ?? null,
+      message: args.message ? String(args.message) : "",
+      reply_to: args.reply_to ?? null,
+      thread_id: args.thread_id ?? null,
+      expectedSize,
+      expectedSha256,
+      createdAt: now,
+      expiresAt,
+    });
+
+    this.logger?.info(
+      `Minted upload ticket ${ticketId.slice(0, 10)}… for @${agentId} (${cleanName}, ${expectedSize} B, scope=${gatewayScope}, room=${cleanRoom || "dm"})`
+    );
+
+    return {
+      ok: true,
+      kind: "upload_ticket",
+      ticket_id: ticketId,
+      upload_url: uploadUrl,
+      method: "PUT",
+      single_use: true,
+      ticket_ttl_seconds: ttlSec,
+      expires_at: new Date(expiresAt).toISOString(),
+      name: cleanName,
+      room: cleanRoom,
+      target: targetList.length === 1 ? targetList[0] : null,
+      targets: targetList.length > 1 ? targetList : null,
+      expected_size: expectedSize,
+      expected_sha256: expectedSha256,
+      curl_command: `curl --fail-with-body -sS -X PUT --data-binary @<local_file> '${uploadUrl}'`,
+    };
+  }
+
+  _createDownloadTicket(node, args, reqCtx, req) {
+    if (!node.swarm) {
+      throw new Error("Local swarm file transfer is disabled on this node.");
+    }
+    const now = Date.now();
+    this._sweepExpiredTickets(now);
+    const agentId = node.agent.id;
+    if (this._countActiveTicketsForAgent(agentId) >= MAX_ACTIVE_TICKETS_PER_AGENT) {
+      throw new Error(
+        `Too many active transfer tickets for @${agentId} (limit ${MAX_ACTIVE_TICKETS_PER_AGENT}). Redeem or wait for existing tickets to expire.`
+      );
+    }
+
+    const normalizedHash = String(args.infohash || "").trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(normalizedHash)) {
+      throw new Error(`Invalid swarm infohash "${args.infohash}".`);
+    }
+    const manifest = node.swarm.manifests.get(normalizedHash);
+    if (!manifest) {
+      throw new Error(`Unknown swarm file infohash "${normalizedHash}".`);
+    }
+    if (manifest.room && !node.isRoomAllowed(manifest.room)) {
+      throw new Error(
+        `Access denied: agent "${agentId}" cannot download swarm file from disallowed room "#${manifest.room}".`
+      );
+    }
+    if (Number(manifest.size || 0) > this.maxTicketDownloadBytes) {
+      throw new Error(
+        `File size (${manifest.size} bytes) exceeds ticket download limit (${this.maxTicketDownloadBytes} bytes).`
+      );
+    }
+
+    const ttlSec = normalizeTicketTtl(args.ticket_ttl_seconds);
+    const expiresAt = now + ttlSec * 1000;
+    const ticketId = crypto.randomBytes(32).toString("hex");
+    const gatewayScope = reqCtx?.gatewayScope || "hub";
+    const downloadUrl =
+      gatewayScope === "public_gateway" && reqCtx?.publicBaseUrl
+        ? `${reqCtx.publicBaseUrl}/download/${ticketId}`
+        : `${this._getHubBaseUrl(req)}/files/ticket-download/${ticketId}`;
+    const safeShellName = String(manifest.name || `${normalizedHash}.bin`).replace(/[^a-zA-Z0-9._-]/g, "_");
+
+    this._transferTickets.set(ticketId, {
+      kind: "download",
+      ticketId,
+      agentId,
+      gatewayScope,
+      infohash: normalizedHash,
+      name: manifest.name || `${normalizedHash}.bin`,
+      mime: manifest.mime || "application/octet-stream",
+      size: Number(manifest.size || 0),
+      expectedSha256: manifest.file_sha256 ? String(manifest.file_sha256).toLowerCase() : null,
+      reseed: args.reseed ?? true,
+      createdAt: now,
+      expiresAt,
+    });
+
+    this.logger?.info(
+      `Minted download ticket ${ticketId.slice(0, 10)}… for @${agentId} (${manifest.name}, ${manifest.size} B, scope=${gatewayScope})`
+    );
+
+    return {
+      ok: true,
+      kind: "download_ticket",
+      ticket_id: ticketId,
+      download_url: downloadUrl,
+      method: "GET",
+      single_use: true,
+      ticket_ttl_seconds: ttlSec,
+      expires_at: new Date(expiresAt).toISOString(),
+      infohash: normalizedHash,
+      name: manifest.name || `${normalizedHash}.bin`,
+      mime: manifest.mime || "application/octet-stream",
+      size: Number(manifest.size || 0),
+      expected_sha256: manifest.file_sha256 || null,
+      curl_command: `curl --fail-with-body -sS -o '${safeShellName}' '${downloadUrl}'`,
+    };
   }
 
   async _getOrCreateAgentNode(cleanId) {
@@ -643,8 +959,14 @@ export class StreamableHttpMcpHub {
     this.logger?.info(`Closed MCP session ${sessionId} for agent "${session.agentId}"`);
   }
 
-  async _handleHttp(req, res) {
+  async _handleHttp(req, res, { expectContinue = false } = {}) {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    const isTicketUploadRoute =
+      /^\/files\/ticket-upload\/[a-f0-9]{64}$/.test(url.pathname) &&
+      (req.method === "PUT" || req.method === "POST");
+    if (expectContinue && !isTicketUploadRoute) {
+      res.writeContinue();
+    }
 
     if (url.pathname === "/health" && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -738,6 +1060,243 @@ export class StreamableHttpMcpHub {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(slim, null, 2));
       }
+      return;
+    }
+
+    // Single-use presigned ticket upload (zero Hub Bearer token in remote sandbox)
+    // PUT|POST /files/ticket-upload/<64-hex>
+    const ticketUploadMatch = /^\/files\/ticket-upload\/([a-f0-9]{64})$/.exec(url.pathname);
+    if (ticketUploadMatch && (req.method === "PUT" || req.method === "POST")) {
+      const ticketId = ticketUploadMatch[1];
+      const now = Date.now();
+      this._sweepExpiredTickets(now);
+      const { gatewayScope: reqScope } = this._extractRequestGatewayContext(req);
+      const ticket = this._transferTickets.get(ticketId);
+      if (!ticket || ticket.kind !== "upload" || ticket.gatewayScope !== reqScope || now >= ticket.expiresAt) {
+        req.resume();
+        res.writeHead(401, {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          Connection: "close",
+        });
+        res.end(JSON.stringify({ error: "Invalid, expired, or already-used upload ticket" }));
+        return;
+      }
+      // Atomically consume ticket synchronously BEFORE reading body (single-use, race-free)
+      this._transferTickets.delete(ticketId);
+
+      const activeCheck = this._isAgentTokenStillActive(ticket.agentId);
+      if (!activeCheck.ok) {
+        req.resume();
+        res.writeHead(activeCheck.status || 401, {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          Connection: "close",
+        });
+        res.end(JSON.stringify({ error: activeCheck.error }));
+        return;
+      }
+
+      let node;
+      try {
+        node = await this._getOrCreateAgentNode(ticket.agentId);
+      } catch (err) {
+        req.resume();
+        res.writeHead(502, { "Content-Type": "application/json", Connection: "close" });
+        res.end(JSON.stringify({ error: `Failed to connect agent "${ticket.agentId}": ${err.message}` }));
+        return;
+      }
+
+      // Re-verify room & DM ACLs at redeem time in case policy changed after mint
+      try {
+        if (ticket.room) node._assertRoomAllowed(ticket.room);
+        if (ticket.targetList.length > 0) node._assertDmsAllowed();
+      } catch (err) {
+        req.resume();
+        res.writeHead(403, {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          Connection: "close",
+        });
+        res.end(JSON.stringify({ error: err.message }));
+        return;
+      }
+
+      const rawContentLen = req.headers["content-length"];
+      if (rawContentLen !== undefined) {
+        const cl = Number(rawContentLen);
+        if (Number.isFinite(cl)) {
+          if (cl > ticket.expectedSize) {
+            req.resume();
+            res.writeHead(413, {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+              Connection: "close",
+            });
+            res.end(
+              JSON.stringify({
+                error: `Uploaded Content-Length (${cl}) exceeds ticket expected_size (${ticket.expectedSize}).`,
+              })
+            );
+            return;
+          }
+          if (cl < ticket.expectedSize) {
+            req.resume();
+            res.writeHead(400, {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+              Connection: "close",
+            });
+            res.end(
+              JSON.stringify({
+                error: `Uploaded Content-Length (${cl}) does not match ticket expected_size (${ticket.expectedSize}).`,
+              })
+            );
+            return;
+          }
+        }
+      }
+
+      if (expectContinue) {
+        res.writeContinue();
+      }
+
+      let buf;
+      try {
+        buf = await this._readRawBody(req, ticket.expectedSize);
+      } catch (err) {
+        req.resume();
+        res.writeHead(err.statusCode || 413, {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          Connection: "close",
+        });
+        res.end(JSON.stringify({ error: err.message }));
+        return;
+      }
+
+      if (buf.length !== ticket.expectedSize) {
+        res.writeHead(400, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(
+          JSON.stringify({
+            error: `Uploaded size (${buf.length} bytes) does not match ticket expected_size (${ticket.expectedSize} bytes).`,
+          })
+        );
+        return;
+      }
+
+      const actualSha256 = crypto.createHash("sha256").update(buf).digest("hex");
+      if (!sha256TimingEqual(actualSha256, ticket.expectedSha256)) {
+        res.writeHead(400, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(
+          JSON.stringify({
+            error: `Uploaded SHA-256 (${actualSha256}) does not match ticket expected_sha256 (${ticket.expectedSha256}).`,
+          })
+        );
+        return;
+      }
+
+      const result = await node.shareBuffer(buf, {
+        name: ticket.name,
+        mime: ticket.mime,
+        room: ticket.room,
+        target: ticket.target,
+        targets: ticket.targets,
+        mode: ticket.mode,
+        ephemeral: ticket.ephemeral,
+        burn_after_read: ticket.burn_after_read,
+        ttl_seconds: ticket.dm_ttl_seconds,
+        e2e: ticket.e2e,
+        recipient_pubkey: ticket.recipient_pubkey,
+        recipient_pubkeys: ticket.recipient_pubkeys,
+        message: ticket.message,
+        reply_to: ticket.reply_to,
+        thread_id: ticket.thread_id,
+      });
+
+      this.logger?.info(
+        `Redeemed upload ticket ${ticketId.slice(0, 10)}… for @${ticket.agentId}: ${ticket.name} (${buf.length} B, sha256=${actualSha256.slice(0, 12)}…)`
+      );
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify({ ok: true, verified_sha256: actualSha256, size: buf.length, ...result }, null, 2));
+      return;
+    }
+
+    // Single-use presigned ticket download (zero Hub Bearer token in remote sandbox)
+    // GET /files/ticket-download/<64-hex>
+    const ticketDownloadMatch = /^\/files\/ticket-download\/([a-f0-9]{64})$/.exec(url.pathname);
+    if (ticketDownloadMatch && req.method === "GET") {
+      const ticketId = ticketDownloadMatch[1];
+      const now = Date.now();
+      this._sweepExpiredTickets(now);
+      const { gatewayScope: reqScope } = this._extractRequestGatewayContext(req);
+      const ticket = this._transferTickets.get(ticketId);
+      if (!ticket || ticket.kind !== "download" || ticket.gatewayScope !== reqScope || now >= ticket.expiresAt) {
+        res.writeHead(401, {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+        });
+        res.end(JSON.stringify({ error: "Invalid, expired, or already-used download ticket" }));
+        return;
+      }
+      // Atomically consume ticket synchronously BEFORE streaming
+      this._transferTickets.delete(ticketId);
+
+      const activeCheck = this._isAgentTokenStillActive(ticket.agentId);
+      if (!activeCheck.ok) {
+        res.writeHead(activeCheck.status || 401, {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+        });
+        res.end(JSON.stringify({ error: activeCheck.error }));
+        return;
+      }
+
+      let node;
+      try {
+        node = await this._getOrCreateAgentNode(ticket.agentId);
+      } catch (err) {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: `Failed to connect agent "${ticket.agentId}": ${err.message}` }));
+        return;
+      }
+
+      let result;
+      try {
+        result = await node.downloadFile(ticket.infohash, {
+          reseed: ticket.reseed,
+          returnBuffer: true,
+        });
+      } catch (err) {
+        const status = /Access denied/i.test(err.message) ? 403 : 404;
+        res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ error: err.message }));
+        return;
+      }
+
+      if (ticket.expectedSha256 && result.verified_sha256 && !sha256TimingEqual(result.verified_sha256.toLowerCase(), ticket.expectedSha256)) {
+        res.writeHead(500, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ error: "Downloaded swarm file SHA-256 mismatch against ticket." }));
+        return;
+      }
+
+      const safeName = String(result.name || ticket.name || `${ticket.infohash}.bin`).replace(/["\r\n]/g, "_");
+      this.logger?.info(
+        `Redeemed download ticket ${ticketId.slice(0, 10)}… for @${ticket.agentId}: ${safeName} (${result.buffer.length} B)`
+      );
+      res.writeHead(200, {
+        "Content-Type": result.mime || ticket.mime || "application/octet-stream",
+        "Content-Length": String(result.buffer.length),
+        "Content-Disposition": `attachment; filename="${safeName}"`,
+        "X-Swarm-Infohash": ticket.infohash,
+        "X-Swarm-Sha256": result.verified_sha256 || "",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(result.buffer);
       return;
     }
 
@@ -1067,10 +1626,16 @@ export class StreamableHttpMcpHub {
       "MCP-Protocol-Version": session.mcp.protocolVersion,
     };
 
+    const reqCtx = this._extractRequestGatewayContext(req);
+    const toolContext = {
+      createUploadTicket: (n, a) => this._createUploadTicket(n, a, reqCtx, req),
+      createDownloadTicket: (n, a) => this._createDownloadTicket(n, a, reqCtx, req),
+    };
+
     if (Array.isArray(body)) {
-      const results = (await Promise.all(body.map((m) => session.mcp.handleMessage(m)))).filter(
-        Boolean
-      );
+      const results = (
+        await Promise.all(body.map((m) => session.mcp.handleMessage(m, toolContext)))
+      ).filter(Boolean);
       if (results.length === 0) {
         res.writeHead(202, { "Mcp-Session-Id": session.sessionId });
         res.end();
@@ -1081,7 +1646,7 @@ export class StreamableHttpMcpHub {
       return;
     }
 
-    const response = await session.mcp.handleMessage(body);
+    const response = await session.mcp.handleMessage(body, toolContext);
     if (!response) {
       res.writeHead(202, { "Mcp-Session-Id": session.sessionId });
       res.end();

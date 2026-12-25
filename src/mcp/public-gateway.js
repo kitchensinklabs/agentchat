@@ -105,6 +105,11 @@ export class PublicMcpGateway {
   constructor(options = {}) {
     this.host = options.host ?? "127.0.0.1";
     this.port = options.port ?? 3857;
+    const rawPath = String(options.path ?? "/mcp").trim() || "/mcp";
+    const normalizedPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+    this.path = normalizedPath.endsWith("/") && normalizedPath.length > 1
+      ? normalizedPath.slice(0, -1)
+      : normalizedPath;
     this.pinnedAgentId =
       options.agentId !== undefined && options.agentId !== null && String(options.agentId).trim() !== ""
         ? sanitizeSegment(options.agentId, "agent")
@@ -113,6 +118,14 @@ export class PublicMcpGateway {
     this.hubTokensFile = path.resolve(options.hubTokensFile || "data/hub-tokens.json");
     this.agentAclFile = path.resolve(options.agentAclFile || "data/agent-acl.json");
     this.maxBodyBytes = options.maxBodyBytes ?? 1024 * 1024;
+    this.enableTransferTickets = Boolean(options.enableTransferTickets);
+    this.maxUploadBytes = options.maxUploadBytes ?? 50 * 1024 * 1024;
+    this.publicBaseUrl = options.publicBaseUrl
+      ? String(options.publicBaseUrl).trim().replace(/\/+$/, "")
+      : null;
+    this.fallbackPublicBaseUrl = options.fallbackPublicBaseUrl
+      ? String(options.fallbackPublicBaseUrl).trim().replace(/\/+$/, "")
+      : null;
     this.authFailLimitPerMin = options.authFailLimitPerMin ?? 10;
     this.authedLimitPerMin = options.authedLimitPerMin ?? 120;
     this.logger = options.logger ?? null;
@@ -143,7 +156,7 @@ export class PublicMcpGateway {
       this.server.listen(this.port, this.host, () => {
         const addr = this.server.address();
         const boundPort = typeof addr === "object" && addr ? addr.port : this.port;
-        const url = `http://${this.host}:${boundPort}/mcp`;
+        const url = `http://${this.host}:${boundPort}${this.path}`;
         const modeDesc = this.pinnedAgentId
           ? `pinned agent="${this.pinnedAgentId}"`
           : `public_gateway ACL allowlist (${[...this._loadAclMap().entries()].filter(([, v]) => v.publicGateway).map(([k]) => k).join(", ") || "none"})`;
@@ -173,7 +186,7 @@ export class PublicMcpGateway {
     res.end(JSON.stringify(payload));
   }
 
-  /** @returns {Map<string, string>} agentId -> bearer token */
+  /** @returns {Map<string, { token: string, revoked: boolean, expiresMs: number|null }>} agentId -> token metadata */
   _loadTokenMap() {
     try {
       const st = fs.statSync(this.hubTokensFile);
@@ -190,13 +203,23 @@ export class PublicMcpGateway {
         } catch {
           continue;
         }
-        const tok =
-          typeof entry === "string"
-            ? entry.trim()
-            : entry && typeof entry === "object" && typeof entry.token === "string"
-              ? entry.token.trim()
-              : "";
-        if (tok) map.set(aid, tok);
+        if (typeof entry === "string") {
+          const tok = entry.trim();
+          if (tok) map.set(aid, { token: tok, revoked: false, expiresMs: null });
+        } else if (entry && typeof entry === "object" && typeof entry.token === "string") {
+          const tok = entry.token.trim();
+          if (!tok) continue;
+          const expiresAt =
+            typeof entry.expires_at === "string" && entry.expires_at.trim()
+              ? entry.expires_at.trim()
+              : null;
+          const expiresMs = expiresAt ? Date.parse(expiresAt) : null;
+          map.set(aid, {
+            token: tok,
+            revoked: Boolean(entry.revoked),
+            expiresMs: expiresAt !== null ? (Number.isFinite(expiresMs) ? expiresMs : 0) : null,
+          });
+        }
       }
       this._tokensCache = { mtimeMs: st.mtimeMs, map };
       return map;
@@ -252,22 +275,29 @@ export class PublicMcpGateway {
     }
   }
 
+  _isTokenActive(tokMeta, now) {
+    if (!tokMeta || !tokMeta.token) return false;
+    if (tokMeta.revoked) return false;
+    if (tokMeta.expiresMs !== null && now >= tokMeta.expiresMs) return false;
+    return true;
+  }
+
   /**
    * Build the active list of agents permitted to authenticate through this public gateway.
    * Internal agents (not pinned and not marked `public_gateway: true`) are excluded completely.
    * @returns {Array<{ agentId: string, token: string, allowedRooms: Set<string> }>}
    */
-  _loadAllowedGatewayAgents() {
+  _loadAllowedGatewayAgents(now = Date.now()) {
     const tokenMap = this._loadTokenMap();
     const aclMap = this._loadAclMap();
     const list = [];
 
     if (this.pinnedAgentId) {
-      const token = tokenMap.get(this.pinnedAgentId);
-      if (token) {
+      const tokMeta = tokenMap.get(this.pinnedAgentId);
+      if (this._isTokenActive(tokMeta, now)) {
         list.push({
           agentId: this.pinnedAgentId,
-          token,
+          token: tokMeta.token,
           allowedRooms: aclMap.get(this.pinnedAgentId)?.allowedRooms || new Set(),
         });
       }
@@ -276,11 +306,11 @@ export class PublicMcpGateway {
 
     for (const [agentId, policy] of aclMap.entries()) {
       if (!policy.publicGateway) continue;
-      const token = tokenMap.get(agentId);
-      if (!token) continue;
+      const tokMeta = tokenMap.get(agentId);
+      if (!this._isTokenActive(tokMeta, now)) continue;
       list.push({
         agentId,
-        token,
+        token: tokMeta.token,
         allowedRooms: policy.allowedRooms,
       });
     }
@@ -452,14 +482,269 @@ export class PublicMcpGateway {
     return { ok: true };
   }
 
+  _resolvePublicBaseUrl(req) {
+    if (this.publicBaseUrl) return this.publicBaseUrl;
+    const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "")
+      .split(",")[0]
+      .trim();
+    const hostOnly = rawHost.replace(/:\d+$/, "").toLowerCase();
+    const isLoopbackHost =
+      !hostOnly || hostOnly === "localhost" || hostOnly === "127.0.0.1" || hostOnly === "[::1]";
+    if (!isLoopbackHost && /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(rawHost)) {
+      const xfProto = String(req.headers["x-forwarded-proto"] || "")
+        .split(",")[0]
+        .trim()
+        .toLowerCase();
+      const proto =
+        xfProto === "https" || hostOnly.endsWith(".ts.net") ? "https" : "http";
+      return `${proto}://${rawHost}${this.path}`;
+    }
+    return this.fallbackPublicBaseUrl || null;
+  }
+
+  async _handleTransferTicketRequest(req, res, kind, ticketId, ip, now) {
+    // 1. Method allowlist
+    if (kind === "upload" && req.method !== "PUT" && req.method !== "POST") {
+      this._sendJson(res, 405, { error: "Method not allowed" }, { Allow: "PUT, POST" });
+      return;
+    }
+    if (kind === "download" && req.method !== "GET") {
+      this._sendJson(res, 405, { error: "Method not allowed" }, { Allow: "GET" });
+      return;
+    }
+
+    // 2. Per-IP failed-auth & request rate limits
+    if (this._isAuthRateLimited(ip, now)) {
+      this.logger?.warn(`Rate limited (auth failures) ticket ${kind} IP=${ip}`);
+      this._sendJson(
+        res,
+        429,
+        { error: "Too many authentication failures. Try again later." },
+        { "Retry-After": "60" }
+      );
+      return;
+    }
+    if (!this._recordAuthedRequest(ip, now)) {
+      this._sendJson(
+        res,
+        429,
+        { error: "Rate limit exceeded. Slow down." },
+        { "Retry-After": "60" }
+      );
+      return;
+    }
+
+    // 3. Enforce maxUploadBytes on Content-Length upfront
+    if (kind === "upload") {
+      const contentLen = Number(req.headers["content-length"] || 0);
+      if (Number.isFinite(contentLen) && contentLen > this.maxUploadBytes) {
+        req.resume();
+        this._sendJson(
+          res,
+          413,
+          { error: `Payload exceeds upload limit of ${this.maxUploadBytes} bytes` },
+          { Connection: "close" }
+        );
+        return;
+      }
+    }
+
+    const upstreamBase = new URL(this.upstreamUrl);
+    const upstreamPath =
+      kind === "upload"
+        ? `/files/ticket-upload/${ticketId}`
+        : `/files/ticket-download/${ticketId}`;
+
+    // Strip all caller auth / internal headers; inject trusted loopback gateway scope
+    const forwardHeaders = {
+      "X-AgentChat-Gateway": "public_gateway",
+      Connection: "close",
+    };
+    if (kind === "upload") {
+      forwardHeaders["Content-Type"] = req.headers["content-type"] || "application/octet-stream";
+      if (req.headers["content-length"] !== undefined) {
+        forwardHeaders["Content-Length"] = String(req.headers["content-length"]);
+      }
+      // Pause incoming body until Hub confirms ticket/ACL/size via 100 Continue
+      forwardHeaders.Expect = "100-continue";
+      req.pause();
+    }
+
+    await new Promise((resolve) => {
+      let finished = false;
+      let reqEnded = kind !== "upload";
+      let stopReading = false;
+      let streamingStarted = false;
+      const done = () => {
+        if (!finished) {
+          finished = true;
+          resolve();
+        }
+      };
+
+      const upstreamReq = http.request(
+        {
+          hostname: upstreamBase.hostname,
+          port: upstreamBase.port || 80,
+          path: upstreamPath,
+          method: kind === "upload" ? "PUT" : "GET",
+          headers: forwardHeaders,
+        },
+        (upstreamRes) => {
+          const status = upstreamRes.statusCode || 502;
+          if (status === 401) {
+            this._recordAuthFailure(ip, Date.now());
+            this.logger?.warn(`Rejected invalid/expired ${kind} ticket from IP=${ip}`);
+          }
+          const outHeaders = {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+            "X-Frame-Options": "DENY",
+          };
+          if (kind === "upload" && !reqEnded) {
+            stopReading = true;
+            req.resume();
+            outHeaders.Connection = "close";
+          }
+          for (const key of [
+            "content-type",
+            "content-length",
+            "content-disposition",
+            "x-swarm-infohash",
+            "x-swarm-sha256",
+          ]) {
+            if (upstreamRes.headers[key] !== undefined) {
+              outHeaders[key] = upstreamRes.headers[key];
+            }
+          }
+          if (!res.headersSent) {
+            res.writeHead(status, outHeaders);
+          }
+          upstreamRes.pipe(res);
+          upstreamRes.on("end", done);
+          upstreamRes.on("error", () => {
+            if (!res.writableEnded) res.end();
+            done();
+          });
+        }
+      );
+
+      upstreamReq.on("error", (err) => {
+        if (!finished) {
+          this.logger?.error(`Upstream Hub error on ticket ${kind}: ${err.message}`);
+          if (!res.headersSent) {
+            this._sendJson(res, 502, { error: "Upstream AgentChat Hub unavailable" }, { Connection: "close" });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+          done();
+        }
+      });
+
+      res.on("close", () => {
+        if (!res.writableEnded && !upstreamReq.destroyed) {
+          upstreamReq.destroy();
+        }
+        done();
+      });
+
+      if (kind === "upload") {
+        let streamed = 0;
+        const startBodyStream = () => {
+          if (streamingStarted || stopReading) return;
+          streamingStarted = true;
+          req.on("data", (chunk) => {
+            if (stopReading) return;
+            streamed += chunk.length;
+            if (streamed > this.maxUploadBytes) {
+              stopReading = true;
+              upstreamReq.destroy();
+              if (!res.headersSent) {
+                this._sendJson(
+                  res,
+                  413,
+                  { error: `Payload exceeds upload limit of ${this.maxUploadBytes} bytes` },
+                  { Connection: "close" }
+                );
+              }
+              req.destroy();
+              done();
+              return;
+            }
+            if (!upstreamReq.destroyed && !upstreamReq.writableEnded) {
+              if (!upstreamReq.write(chunk)) {
+                req.pause();
+                upstreamReq.once("drain", () => {
+                  if (!stopReading) req.resume();
+                });
+              }
+            }
+          });
+          req.on("end", () => {
+            reqEnded = true;
+            if (!stopReading && !upstreamReq.destroyed && !upstreamReq.writableEnded) {
+              upstreamReq.end();
+            }
+          });
+          req.on("error", () => {
+            stopReading = true;
+            if (!upstreamReq.destroyed) upstreamReq.destroy();
+            done();
+          });
+          if (req.readableEnded) {
+            reqEnded = true;
+            if (!stopReading && !upstreamReq.destroyed && !upstreamReq.writableEnded) {
+              upstreamReq.end();
+            }
+          } else {
+            req.resume();
+          }
+        };
+
+        upstreamReq.on("continue", startBodyStream);
+        // Send headers immediately so Hub receives Expect: 100-continue and validates the ticket
+        upstreamReq.flushHeaders();
+      } else {
+        upstreamReq.end();
+      }
+    });
+  }
+
   async _handleRequest(req, res) {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const pathname = url.pathname.endsWith("/") && url.pathname.length > 1
       ? url.pathname.slice(0, -1)
       : url.pathname;
 
-    // 1. Strict path allowlist: ONLY /mcp
-    if (pathname !== "/mcp") {
+    const ip = getClientIp(req);
+    const now = Date.now();
+
+    // 0. Optional hardened single-use transfer ticket routes (disabled by default)
+    if (this.enableTransferTickets) {
+      const uploadPrefix = `${this.path}/upload/`;
+      const downloadPrefix = `${this.path}/download/`;
+      if (pathname.startsWith(uploadPrefix)) {
+        const ticketId = pathname.slice(uploadPrefix.length);
+        if (/^[a-f0-9]{64}$/.test(ticketId)) {
+          await this._handleTransferTicketRequest(req, res, "upload", ticketId, ip, now);
+          return;
+        }
+        this._sendJson(res, 404, { error: "Not found" });
+        return;
+      }
+      if (pathname.startsWith(downloadPrefix)) {
+        const ticketId = pathname.slice(downloadPrefix.length);
+        if (/^[a-f0-9]{64}$/.test(ticketId)) {
+          await this._handleTransferTicketRequest(req, res, "download", ticketId, ip, now);
+          return;
+        }
+        this._sendJson(res, 404, { error: "Not found" });
+        return;
+      }
+    }
+
+    // 1. Strict path allowlist: ONLY `this.path`
+    if (pathname !== this.path) {
       this._sendJson(res, 404, { error: "Not found" });
       return;
     }
@@ -469,9 +754,6 @@ export class PublicMcpGateway {
       this._sendJson(res, 405, { error: "Method not allowed" }, { Allow: "POST, GET, DELETE" });
       return;
     }
-
-    const ip = getClientIp(req);
-    const now = Date.now();
 
     // 3. Per-IP failed-auth rate limit check BEFORE touching token/upstream
     if (this._isAuthRateLimited(ip, now)) {
@@ -486,7 +768,7 @@ export class PublicMcpGateway {
     }
 
     // 4. Allowlisted public-gateway Bearer token authentication (rejects all internal agents' tokens!)
-    const allowedAgents = this._loadAllowedGatewayAgents();
+    const allowedAgents = this._loadAllowedGatewayAgents(now);
     if (allowedAgents.length === 0) {
       this.logger?.error(`No public_gateway agents configured in ${this.agentAclFile} + ${this.hubTokensFile}`);
       this._sendJson(res, 503, { error: "Gateway authentication not configured" });
@@ -575,6 +857,13 @@ export class PublicMcpGateway {
       Authorization: `Bearer ${matched.token}`,
       Accept: req.headers["accept"] || "application/json, text/event-stream",
     };
+    if (this.enableTransferTickets) {
+      forwardHeaders["X-AgentChat-Gateway"] = "public_gateway";
+      const pubBase = this._resolvePublicBaseUrl(req);
+      if (pubBase) {
+        forwardHeaders["X-AgentChat-Public-Base"] = pubBase;
+      }
+    }
     if (req.headers["content-type"]) {
       forwardHeaders["Content-Type"] = req.headers["content-type"];
     }

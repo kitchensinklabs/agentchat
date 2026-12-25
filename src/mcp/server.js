@@ -53,8 +53,9 @@ export class McpServer {
    * Handle a single JSON-RPC 2.0 message (request or notification).
    * Returns a JSON-RPC response object, or `null` for notifications (no `id`).
    * @param {any} message
+   * @param {Record<string, any>|null} [context]
    */
-  async handleMessage(message) {
+  async handleMessage(message, context = null) {
     if (!message || typeof message !== "object" || message.jsonrpc !== "2.0") {
       return {
         jsonrpc: "2.0",
@@ -84,7 +85,7 @@ export class McpServer {
     }
 
     try {
-      const result = await this._dispatch(method, params || {});
+      const result = await this._dispatch(method, params || {}, context);
       return { jsonrpc: "2.0", id, result };
     } catch (err) {
       const code = err?.rpcCode ?? -32603;
@@ -96,7 +97,7 @@ export class McpServer {
     }
   }
 
-  async _dispatch(method, params) {
+  async _dispatch(method, params, context = null) {
     switch (method) {
       case "initialize": {
         const requested = params.protocolVersion;
@@ -139,7 +140,7 @@ export class McpServer {
           throw err;
         }
         try {
-          const data = await executeTool(this.node, toolName, toolArgs);
+          const data = await executeTool(this.node, toolName, toolArgs, context);
           const { sanitized, images } = extractInlineImages(data);
           const content = [
             {
