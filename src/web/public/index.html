@@ -3386,7 +3386,6 @@
     }
 
     const DOC_MAX_PREVIEW_BYTES = 4 * 1024 * 1024;
-    const MD_MAX_PREVIEW_BYTES = DOC_MAX_PREVIEW_BYTES;
     const mdContentCache = new Map();
     const mdRenderedHtmlCache = new Map();
     const inlineMdRegistry = new Map();
@@ -4989,10 +4988,6 @@
         if (seq !== mdModalState.loadSeq || !mdModalState.open) return;
         body.innerHTML = `<div class="md-status error">Could not load ${esc(spec.label)} preview: ${esc(err.message || String(err))}</div>`;
       }
-    }
-
-    async function openMarkdownModal(opts) {
-      return openDocumentPane({ ...opts, docKind: opts?.docKind || "markdown" });
     }
 
     function colorFor(agentId) {
@@ -6660,7 +6655,6 @@
           if (!room) return;
           try {
             await switchRoom(room);
-            await refreshState();
             showToast(`Joined #${room}`);
           } catch (err) {
             alert(`Join #${room} failed: ` + err.message);
@@ -7395,7 +7389,6 @@
             saveCurrentDraft();
             try {
               await switchRoom(room);
-              await refreshState();
             } catch (err) {
               alert(`Join #${room} failed: ` + err.message);
             }
@@ -7423,7 +7416,6 @@
                 const fallback = state.rooms.find((r) => r.room !== targetRoom)?.room || "general";
                 if (fallback !== targetRoom) await switchRoom(fallback);
               }
-              await refreshState();
             } catch (err) {
               alert(`Leave #${targetRoom} failed: ` + err.message);
             }

@@ -118,6 +118,26 @@ try {
   const bodyText = await page.textContent("#messages");
   assert.ok(bodyText.includes("CI smoke hello from Gemini!"), "Expected seeded channel message to render");
 
+  // /join and /leave switch rooms without reporting an error
+  const dialogs = [];
+  page.on("dialog", (dialog) => {
+    dialogs.push(dialog.message());
+    dialog.dismiss();
+  });
+  const runCommand = async (command, joinedRoom) => {
+    await page.fill("#msgInput", command);
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes(`/api/rooms/${joinedRoom}/join`)),
+      page.click("#sendBtn"),
+    ]);
+    await page.waitForTimeout(250); // an error popup would open just after the response
+  };
+  await runCommand("/join smoke-room", "smoke-room");
+  await page.waitForSelector('#roomList .nav-item.active:has-text("smoke-room")');
+  await runCommand("/leave", "general");
+  await page.waitForSelector('#roomList .nav-item.active:has-text("general")');
+  assert.deepEqual(dialogs, [], `Unexpected browser dialogs: ${dialogs.join("; ")}`);
+
   // Switch to Gemini DM and test DM privacy bar (E2E + Burn forced/restored Ephemeral + live X25519 key fp)
   await page.click('#dmList .nav-item:has-text("Gemini")');
   await page.waitForSelector("#dmPrivacyBar.show");

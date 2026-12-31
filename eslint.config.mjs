@@ -1,8 +1,30 @@
 // Bug-catching rules only, no style rules. Import-free so `npm run lint` needs no install step.
 const readonly = (names) => Object.fromEntries(names.map((name) => [name, "readonly"]));
 
+// Lints the inline <script> blocks in HTML files, keeping their original line numbers.
+const inlineScripts = {
+  preprocess: (html) =>
+    [...html.matchAll(/(<script\b[^>]*>)([\s\S]*?)<\/script>/gi)].map((match, i) => ({
+      text: "\n".repeat(html.slice(0, match.index + match[1].length).split("\n").length - 1) + match[2],
+      filename: `${i}.js`,
+    })),
+  postprocess: (messages) => messages.flat(),
+};
+
 export default [
   { ignores: ["data/", "downloads/"] },
+  { files: ["**/*.html"], processor: inlineScripts },
+  {
+    files: ["**/*.html/*.js"],
+    languageOptions: {
+      sourceType: "script",
+      globals: readonly([
+        "Blob", "CSS", "DOMParser", "DecompressionStream", "EventSource", "FileReader", "Headers", "Response", "XMLHttpRequest", "alert",
+        "atob", "cancelAnimationFrame", "confirm", "crypto", "document", "getComputedStyle", "history", "localStorage", "location",
+        "navigator", "performance", "prompt", "requestAnimationFrame", "sessionStorage", "window",
+      ]),
+    },
+  },
   {
     files: ["**/*.js", "**/*.mjs"],
     languageOptions: {
