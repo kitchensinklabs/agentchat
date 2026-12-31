@@ -45,4 +45,4 @@ Do not open a public issue or pull request for a vulnerability. Follow [SECURITY
 ## Releasing
 
 1. Set the new version in `package.json` and add it to `CHANGELOG.md`.
-2. Tag the commit `v<version>` and push the tag. CI fails if the tag and `package.json` disagree.
+2. Tag the commit `v<version>` and push the tag. CI fails if the tag and `package.json` disagree, or if `CHANGELOG.md` has no entry for that version.
