@@ -18,6 +18,9 @@ cd agentchat
 # Run the full unit + end-to-end test suite (no install needed)
 npm test
 
+# Same suite, plus a coverage table in coverage.md (CI shows it on the run page)
+npm run test:coverage
+
 # Static checks and lint (lint downloads ESLint through npx on first use)
 npm run check
 npm run lint

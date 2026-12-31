@@ -76,7 +76,12 @@ jobs:
           openssl version
 
       - name: Run full unit & E2E test suite
+        if: matrix.node != '24'
         run: npm test
+
+      - name: Run full unit & E2E test suite (with coverage summary)
+        if: matrix.node == '24'
+        run: npm run test:coverage
 
   browser-smoke:
     name: Web UI Browser Smoke (Chromium)

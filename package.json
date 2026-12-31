@@ -35,6 +35,7 @@
     "check": "node ./scripts/ci-check.mjs",
     "lint": "npx --yes eslint@10.17.0 .",
     "test": "node --test test/*.test.js",
+    "test:coverage": "node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/ci-coverage-summary.mjs --test-reporter-destination=${GITHUB_STEP_SUMMARY:-coverage.md} test/*.test.js",
     "test:mosquitto": "AGENTCHAT_TEST_MOSQUITTO=1 node --test test/broker-acl-parity.test.js"
   },
   "repository": {
